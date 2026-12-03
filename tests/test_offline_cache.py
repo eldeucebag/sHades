@@ -77,9 +77,13 @@ class _CacheApp(kc.sHadesClientApp):
         pass
 
     def _mount_fake_root(self, grid):
+        # The v0.36.26 fetch path computes span = grid.height -
+        # scroll.height before rendering; mirror the grid's height so the
+        # fake root keeps span at 0 and the real scroll restorer is never
+        # invoked on this SimpleNamespace shell.
         self.root = SimpleNamespace(get_screen=lambda name: SimpleNamespace(
             ids=SimpleNamespace(message_grid=grid, scroll=SimpleNamespace(
-                scroll_y=1.0))))
+                scroll_y=1.0, height=grid.height))))
 
 
 def wait_for(pred, cap=5.0):

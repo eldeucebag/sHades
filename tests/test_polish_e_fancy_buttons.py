@@ -20,7 +20,7 @@ _update(dt) calls, so no real time has to elapse.
   raises (empty theme_colors falls back to DESIGN.md hex); an unknown
   variant falls back to primary
 - KV wiring: kv_md.kv converts 27 buttons to FancyMDButton and leaves
-  exactly the 5 deliberate plain MDButtons (text-style People / site
+  exactly the 3 deliberate plain MDButtons (text-style People / site
   nav Back+Forward / reply cancel, and the add-channel button whose
   visibility is an opacity binding)
 - attach dialogs build on FancyMDButton (source check) and the site
@@ -295,10 +295,10 @@ def run_checks(app):
              if ln.strip() == "FancyMDButton:"]
     check("kv converts 28 buttons to FancyMDButton",
           len(fancy) == 28, "got %d" % len(fancy))
-    check("kv leaves exactly 5 plain MDButtons", len(plain) == 5,
+    check("kv leaves exactly 3 plain MDButtons", len(plain) == 3,
           "got %d" % len(plain))
-    check("kv keeps 4 text-style plain buttons",
-          kv.count("style: 'text'") == 4,
+    check("kv keeps 2 text-style plain buttons",
+          kv.count("style: 'text'") == 2,
           "got %d" % kv.count("style: 'text'"))
     check("kv keeps the add-channel button plain (opacity visibility)",
           "id: add_channel_btn" in kv

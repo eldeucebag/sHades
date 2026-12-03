@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""fixes.md #10: msg_input grows with multi-line text (up to dp(160))
+"""fixes.md #10: msg_input grows with multi-line text (up to dp(144))
 and the composer bar grows with it, instead of capping at one line.
 
 Boots the real app to the main screen, sets 1-line then 5-line text,
@@ -47,10 +47,10 @@ class Fix10Probe(sHadesClientApp):
 
     def check_1line_settled(self, dt):
         field, bar, scroll = self._field_and_bar()
-        self.check(abs(field.height - dp(40)) <= 1,
-                   "1-line input stays dp(40) (got %.1f)" % field.height)
-        self.check(abs(bar.height - dp(56)) <= 1,
-                   "composer bar stays dp(56) for 1 line (got %.1f)"
+        self.check(abs(field.height - dp(48)) <= 1,
+                   "1-line input stays dp(48) (got %.1f)" % field.height)
+        self.check(abs(bar.height - dp(64)) <= 1,
+                   "composer bar stays dp(64) for 1 line (got %.1f)"
                    % bar.height)
         self.check(field.y >= bar.y - 1 and field.top <= bar.top + 1,
                    "1-line field stays inside the composer bar")
@@ -60,13 +60,13 @@ class Fix10Probe(sHadesClientApp):
 
     def check_5line(self, dt):
         field, bar, scroll = self._field_and_bar()
-        self.check(field.height > dp(40),
-                   "5-line input grows past dp(40) (got %.1f)"
+        self.check(field.height > dp(48),
+                   "5-line input grows past dp(48) (got %.1f)"
                    % field.height)
-        self.check(field.height <= dp(160) + 1,
-                   "5-line input stays within the dp(160) cap (got %.1f)"
+        self.check(field.height <= dp(144) + 1,
+                   "5-line input stays within the dp(144) cap (got %.1f)"
                    % field.height)
-        self.check(bar.height > dp(56),
+        self.check(bar.height > dp(64),
                    "composer bar grows with the field (got %.1f)"
                    % bar.height)
         self.check(field.y >= bar.y - 1 and field.top <= bar.top + 1,
@@ -83,10 +83,10 @@ class Fix10Probe(sHadesClientApp):
 
     def finish(self, dt):
         field, bar, scroll = self._field_and_bar()
-        self.check(abs(field.height - dp(40)) <= 1,
-                   "clearing the input shrinks the field back to dp(40)")
-        self.check(abs(bar.height - dp(56)) <= 1,
-                   "clearing the input shrinks the bar back to dp(56)")
+        self.check(abs(field.height - dp(48)) <= 1,
+                   "clearing the input shrinks the field back to dp(48)")
+        self.check(abs(bar.height - dp(64)) <= 1,
+                   "clearing the input shrinks the bar back to dp(64)")
         print("PASS: %d  FAIL: %d" % (self.passes, len(self.failures)),
               flush=True)
         self.stop()

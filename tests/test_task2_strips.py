@@ -89,11 +89,16 @@ class Probe(kc.sHadesClientApp):
         path = sorted(glob.glob("/tmp/t2b-hidden*.png"))[-1]
         im = Image.open(path).convert("RGB")
         px = im.load()
-        # window (x, y) -> image (x, 480 - y); band is window y 314-346
+        # the strips live directly above the composer bar; locate the band
+        # from the live widget instead of hardcoded window coordinates
+        # (the v0.36.26 kv grew the composer, shifting everything above it)
+        main = self.root.get_screen("main")
+        bar = main.ids.composer_bar
+        band_bottom = int(bar.top) + 2
         bad = []
         for wx in (80, 150, 220, 270):
-            for wy in (320, 330, 340):
-                got = px[wx, 480 - wy]
+            for wy in range(band_bottom, band_bottom + 28, 5):
+                got = px[wx, im.height - wy]
                 if any(abs(got[i] - (14, 21, 31)[i]) > 4 for i in range(3)):
                     bad.append(((wx, wy), got))
         self.check(not bad, "strip band is plain sidebar background "

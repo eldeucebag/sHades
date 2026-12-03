@@ -199,9 +199,13 @@ def main():
         _kapp.App._running_app = prev
 
     # --- hooks exist on the lifecycle sites -------------------------------
+    # v0.36.26 rework: the closed/dead link handlers share one recover
+    # closure that re-reads the mesh state and schedules re-establishment.
+    seg = inspect_source("kivy_client.py")
+    seg = seg[seg.index("def _on_guild_link_dead"):]
+    seg = seg[:seg.index("\n    def ", 1)]
     check("closed-hook schedules the offline update",
-          "lambda dt: self._update_mesh(False)"
-          in inspect_source("kivy_client.py"),
+          "self._update_mesh()" in seg and "self._do_reestablish()" in seg,
           None)
 
     print("\nPASS: %d  FAIL: %d" % (len(PASS), len(FAIL)))
