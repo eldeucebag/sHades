@@ -163,7 +163,13 @@ def download_with_dm(apk_url, apk_name, sha_hex, dm=None, sha_bytes=None):
         finally:
             descriptor.close()
         with os.fdopen(fd, "rb") as stream:
-            _check_sha(hashlib.file_digest(stream, "sha256").hexdigest(), sha_hex)
+            # hashlib.file_digest is py3.11+; the build workflow's lint+import
+            # job runs an older python (and p4a's device python may too), so
+            # digest in chunks instead.
+            digest = hashlib.sha256()
+            for chunk in iter(lambda: stream.read(65536), b""):
+                digest.update(chunk)
+            _check_sha(digest.hexdigest(), sha_hex)
         uri = dm.getUriForDownloadedFile(download_id)
         if uri is None or uri.getScheme() != "content":
             raise HttpError("Android did not return a readable APK URI")
