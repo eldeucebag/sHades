@@ -1435,7 +1435,7 @@ def test_announce_composer_contract():
         encoding="utf-8").read()
     assert "disabled: app.composer_readonly" in kvs, "input not read-locked"
     assert "app.composer_send_label" in kvs, "send label not mirrored"
-    assert "'announcements only'" in kvs, "hint missing"
+    assert "'Read-only channel' if app.composer_readonly" in kvs, "hint missing"
 
     # static: the client's can_post stamp store + the fetch guard
     src = open(os.path.join(os.path.dirname(os.path.dirname(
@@ -1462,8 +1462,8 @@ def test_announce_fetch_guard_contract():
     # and the stream slot must NOT release for announce
     seg2 = src[src.index("def _switch_channel"):]
     seg2 = seg2[:seg2.index("def ", 1)]
-    assert 'kind not in ("chat", "announce")' in seg2, \
-        "announce channels keep live push (the stream slot stays)"
+    assert 'if kind == "site":' in seg2 and 'self._start_streamer()' in seg2, \
+        "only site channels release the live subscription"
     assert 'self._sync_composer_props(name, cid)' in seg2, \
         "channel switch never skips the composer sync"
     print("PASS  announce ledger flow (fetch + push + composer sync)")

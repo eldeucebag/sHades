@@ -6,7 +6,6 @@ stack model carries it cleanly: Back shelves the current page (with
 its scroll position) on a forward stack, Forward pops it back, and a
 fresh navigation clears the forward stack. Empty stacks are no-ops.
 """
-import base64
 import os
 import sys
 import types
@@ -45,11 +44,10 @@ class FakeApi(object):
     def __init__(self, pages):
         self.pages = pages
 
-    def site_get(self, channel, path, offset=0, length=None):
+    def site_get_all(self, channel, path):
         if path in self.pages:
             return {"ok": True,
-                    "data_b64": base64.b64encode(
-                        self.pages[path].encode()).decode("ascii"),
+                    "data": self.pages[path].encode(),
                     "can_edit": False}
         return {"ok": False, "error": "resource not found",
                 "can_edit": False}

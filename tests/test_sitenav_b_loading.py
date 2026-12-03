@@ -7,7 +7,6 @@ now renders a loading line synchronously on the main thread, inside
 the page area, without blocking the UI thread. A fetch for a channel
 the viewer has already left must not clobber the new channel's grid.
 """
-import base64
 import os
 import sys
 import threading
@@ -38,13 +37,12 @@ class FakeApi(object):
         self.pages = pages
         self.gate = gate
 
-    def site_get(self, channel, path, offset=0, length=None):
+    def site_get_all(self, channel, path):
         if path == "/second.mu":
             self.gate.wait(5)
         if path in self.pages:
             return {"ok": True,
-                    "data_b64": base64.b64encode(
-                        self.pages[path].encode()).decode("ascii"),
+                    "data": self.pages[path].encode(),
                     "can_edit": False}
         return {"ok": False, "error": "resource not found",
                 "can_edit": False}

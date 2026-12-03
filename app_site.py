@@ -7,7 +7,6 @@ as before). The app class inherits this mixin, so every method stays
 reachable as ``app.<name>`` and ``kc.sHadesClientApp.<name>``.
 """
 
-import base64
 from micron import (micron_media_target, micron_page_bg, micron_parse, runs_to_markup)
 import re
 import threading
@@ -100,6 +99,7 @@ class SiteMixin:
         self._site_stack = []
         self._site_forward = []
         self._site_current = None
+        self._site_src_text = None
         self._site_pending_scroll = 1.0
         self._refresh_site_nav(visible=True)
         self.site_nav_path = "#%s" % name
@@ -112,18 +112,29 @@ class SiteMixin:
             grid.add_widget(self._micron_label("[i]loading site…[/i]"))
         except Exception as e:
             print("site open error:", repr(e))
+            return
+
+        api = self.guild_api
+        stack = self._site_stack
+
+        def finish(manifest):
+            if self.guild_api is not api or self._site_stack is not stack:
+                return
+            if (self._site_current is not None
+                    or self._channel_cid(getattr(main, "_current_channel", name)) != cid):
+                return
+            self._site_theme = manifest.get("theme") or {}
+            self._site_load_page(cid, manifest.get("index") or "/index.mu")
 
         def work():
             manifest = {}
             try:
-                res = self.guild_api.channels_info(cid)
+                res = api.channels_info(cid) if api is not None else {}
                 if res.get("ok"):
                     manifest = (res.get("channel") or {}).get("manifest") or {}
             except Exception as e:
                 print("site manifest error:", repr(e))
-            self._site_theme = manifest.get("theme") or {}
-            index = manifest.get("index") or "/index.mu"
-            Clock.schedule_once(lambda dt: self._site_load_page(cid, index), 0)
+            Clock.schedule_once(lambda dt: finish(manifest), 0)
         threading.Thread(target=work, daemon=True).start()
 
     def _site_load_page(self, cid, path, push=False, restore_y=None):
@@ -139,14 +150,17 @@ class SiteMixin:
             fwd = getattr(self, "_site_forward", None)
             if fwd is not None:
                 fwd.clear()
-        self._site_current = (cid, path)
+        request = (cid, path)
+        self._site_current = request
+        self._site_src_text = None
+        api = self.guild_api
         self._site_pending_scroll = 1.0 if restore_y is None else restore_y
         # (d) the breadcrumb shows the target path at once, even while
         # the fetch is still running.
         _refresh_nav = getattr(self, "_refresh_site_nav", None)
         if _refresh_nav is not None:
             _refresh_nav()
-        if not self.guild_api:
+        if not api:
             return
         # (b) loading state: show it synchronously, on the main thread,
         # before the worker fetch starts -- otherwise the old page sits
@@ -157,16 +171,15 @@ class SiteMixin:
             text, err, can_edit = None, "unknown", False
             try:
                 if path.startswith("/page/"):
-                    raw = self.guild_api.fetch_file(path)
+                    raw = api.fetch_file(path)
                     if raw is not None:
                         text = raw.decode("utf-8", "replace")
                     else:
                         err = "no response"
                 else:
-                    res = self.guild_api.site_get(cid, path)
+                    res = api.site_get_all(cid, path)
                     if res.get("ok"):
-                        text = base64.b64decode(
-                            res.get("data_b64") or "").decode("utf-8", "replace")
+                        text = res["data"].decode("utf-8", "replace")
                         can_edit = bool(res.get("can_edit"))
                     else:
                         err = res.get("error", "not found")
@@ -174,14 +187,15 @@ class SiteMixin:
             except Exception as e:
                 err = repr(e)
                 print("site page fetch failed:", err)
-            if text is not None:
-                Clock.schedule_once(
-                    lambda dt: self._render_site_page(cid, text,
-                                                      can_edit=can_edit), 0)
-            else:
-                Clock.schedule_once(
-                    lambda dt: self._site_empty_page(cid, err,
-                                                     can_edit=can_edit), 0)
+
+            def finish(dt):
+                if self._site_current is not request or self.guild_api is not api:
+                    return
+                if text is not None:
+                    self._render_site_page(cid, text, can_edit=can_edit)
+                else:
+                    self._site_empty_page(cid, err, can_edit=can_edit)
+            Clock.schedule_once(finish, 0)
         threading.Thread(target=work, daemon=True).start()
 
     def _site_scroll_y(self):
@@ -429,10 +443,9 @@ class SiteMixin:
             def work():
                 txt, err = None, "fetch failed"
                 try:
-                    res2 = self.guild_api.site_get(cid, path)
+                    res2 = self.guild_api.site_get_all(cid, path)
                     if res2.get("ok"):
-                        txt = base64.b64decode(res2.get("data_b64") or "").decode(
-                            "utf-8", "replace")
+                        txt = res2["data"].decode("utf-8", "replace")
                     else:
                         err = res2.get("error", "fetch failed")
                 except Exception as e2:
@@ -553,9 +566,9 @@ class SiteMixin:
                 if target.startswith("/file/sites/"):
                     parts = target.split("/", 4)
                     if len(parts) == 5:
-                        res = self.guild_api.site_get(parts[3], "/" + parts[4])
+                        res = self.guild_api.site_get_all(parts[3], "/" + parts[4])
                         if res.get("ok"):
-                            blob = base64.b64decode(res.get("data_b64") or "")
+                            blob = res["data"]
                 else:
                     raw = self.guild_api.fetch_file(target)
                     if raw:
@@ -691,9 +704,9 @@ class SiteMixin:
         def work():
             blob = None
             try:
-                res = self.guild_api.site_get(cid, path)
+                res = self.guild_api.site_get_all(cid, path)
                 if res.get("ok"):
-                    blob = base64.b64decode(res.get("data_b64") or "")
+                    blob = res["data"]
             except Exception as e:
                 print("site resource download failed:", repr(e))
             if blob:
@@ -717,9 +730,9 @@ class SiteMixin:
                 if target.startswith("/file/sites/"):
                     parts = target.split("/", 4)
                     if len(parts) == 5:
-                        res = self.guild_api.site_get(parts[3], "/" + parts[4])
+                        res = self.guild_api.site_get_all(parts[3], "/" + parts[4])
                         if res.get("ok"):
-                            blob = base64.b64decode(res.get("data_b64") or "")
+                            blob = res["data"]
                 else:
                     raw = self.guild_api.fetch_file(target)
                     if raw:

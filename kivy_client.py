@@ -39,7 +39,7 @@ import client_util
 # ---------------------------------------------------------------------------
 # P11 version bridge: the running build knows its own version.
 # ---------------------------------------------------------------------------
-APP_VERSION = "0.36.25"
+APP_VERSION = "0.36.26"
 
 # buildozer.spec, kivy_client.APP_VERSION and sHades.SERVER_VERSION must all
 # match (tests/test_update_meta.py keeps them in lockstep). On-device the
@@ -99,7 +99,7 @@ try:
     from kivy.uix.button import Button
     from kivy.uix.textinput import TextInput
     from kivy.uix.widget import Widget
-    from kivy.graphics import Color, Ellipse, Line, Rectangle
+    from kivy.graphics import Color, Ellipse, Line, Rectangle, RoundedRectangle
     from kivy.metrics import dp, sp
     KIVY = True
 except Exception as _e:  # pragma: no cover - Kivy missing at import time
@@ -488,6 +488,10 @@ def _register_ui_fonts():
                        fn_regular=os.path.join(fonts, "IBMPlexMono-400.ttf"))
     LabelBase.register(name="MeshIcons",
                        fn_regular=os.path.join(fonts, "Phosphor.ttf"))
+
+
+if KIVY:
+    _register_ui_fonts()
 
 
 # ---------------------------------------------------------------------------
@@ -911,61 +915,43 @@ if KIVY:
 
         def __init__(self, **kw):
             super().__init__(**kw)
-            self.orientation = "vertical"
             self.size_hint = (None, None)
-            self.width = dp(56)
-            self.height = dp(60)
-            self.icon_widget = Image(size_hint=(None, None),
-                                     width=dp(44), height=dp(44),
-                                     allow_stretch=True, keep_ratio=True,
-                                     pos_hint={"center_x": 0.5})
-            self.letter_tile = Label(font_size=sp(20), bold=True,
-                                     pos_hint={"center_x": 0.5})
-            self.disc = Widget(size_hint=(None, None), size=(dp(48), dp(48)),
-                               pos_hint={"center_x": 0.5, "center_y": 0.5})
-            with self.disc.canvas.before:
-                self._bg_color = Color(rgba=self._rail_bg())
-                self._bg_ellipse = Ellipse(pos=(0, 0), size=(dp(48), dp(48)))
-            self._inner = BoxLayout(size_hint_y=None, height=dp(48),
-                                    padding=[dp(4)] * 2)
-            self._inner.add_widget(self.icon_widget)
-            self._inner.add_widget(self.letter_tile)
-            self.add_widget(self._inner)
+            self.size = (dp(56), dp(54))
+            centered = {"center_x": 0.5, "center_y": 0.5}
+            inner = FloatLayout()
+            with inner.canvas.before:
+                self._bg_color = Color()
+                self._tile = RoundedRectangle(size=(dp(44), dp(44)), radius=[dp(14)])
+            inner.bind(pos=self._sync_tile, size=self._sync_tile)
+            self._sync_tile(inner)
+            self.icon_widget = Image(size_hint=(None, None), size=(dp(36), dp(36)),
+                                     fit_mode="contain", pos_hint=centered)
+            self.letter_tile = Label(font_name="MeshDisplay", font_size=sp(17), bold=True)
+            inner.add_widget(self.icon_widget)
+            inner.add_widget(self.letter_tile)
+            self.add_widget(inner)
             self.bind(icon_path=self._apply_visual, active=self._apply_visual,
-                      display_name=self._apply_visual,
-                      size=self._sync_ellipse, pos=self._sync_ellipse)
+                      display_name=self._apply_visual, state=self._apply_visual)
+            app = App.get_running_app()
+            if app is not None:
+                app.bind(theme_colors=self._apply_visual)
             self._apply_visual()
 
-        def _rail_bg(self):
-            app = App.get_running_app()
-            active = (app.theme_colors["primary"] if app
-                      else (0.36, 0.41, 0.59, 1))
-            idle = (app.theme_colors["sidebar_ctrl"] if app
-                    else (0.24, 0.26, 0.3, 1))
-            return list(active if self.active else idle) + [1]
+        def _sync_tile(self, inner, *_):
+            self._tile.pos = (inner.center_x - dp(22), inner.center_y - dp(22))
 
-        def _sync_ellipse(self, *a):
-            x, y = self.disc.x, self.disc.y
-            w, h = self.disc.width, self.disc.height
-            self._bg_ellipse.pos = (x + dp(2), y + dp(2))
-            self._bg_ellipse.size = (w - dp(4), h - dp(4))
-
-        def _apply_visual(self, *a):
+        def _apply_visual(self, *_):
             app = App.get_running_app()
-            self._bg_color.rgba = self._rail_bg()
-            if self.icon_path and os.path.isfile(self.icon_path):
-                self.icon_widget.source = self.icon_path
-                self.icon_widget.opacity = 1
-                self.letter_tile.opacity = 0
-            else:
-                self.icon_widget.source = ""
-                self.icon_widget.opacity = 0
-                self.letter_tile.text = (self.display_name or "S")[:1].upper()
-                self.letter_tile.color = (
-                    (1, 1, 1, 1) if self.active
-                    else (app.theme_colors["text"] if app else (0.9, 0.9, 0.9, 1)))
-                self.letter_tile.opacity = 1
-            self.letter_tile.font_size = sp(18)
+            colors = app.theme_colors if app else DEFAULT_THEME_COLORS
+            active_fill = "primary" if self.active else "input_bg_focus"
+            self._bg_color.rgba = colors[active_fill if self.active or self.state == "down"
+                                         else "sidebar_ctrl"]
+            has_icon = bool(self.icon_path and os.path.isfile(self.icon_path))
+            self.icon_widget.source = self.icon_path if has_icon else ""
+            self.icon_widget.opacity = 1 if has_icon else 0
+            self.letter_tile.text = (self.display_name or "S")[:1].upper()
+            self.letter_tile.color = colors["btn_text" if self.active else "text_muted"]
+            self.letter_tile.opacity = 0 if has_icon else 1
 
         def build_context_menu(self):
             """open / copy invite / server settings (admins) / remove server."""
@@ -998,17 +984,20 @@ if KIVY:
         def __init__(self, **kw):
             super().__init__(**kw)
             self.size_hint = (None, None)
-            self.size = (dp(40), dp(40))
+            self.size = (dp(48), dp(48))
             # Default to theme text color if available
             if not self.color:
                 app = App.get_running_app()
                 self.color = app.theme_colors.get('text', (1, 1, 1, 1)) if app else (1, 1, 1, 1)
-            self.bind(pos=self._redraw, size=self._redraw, color=self._redraw)
+            self.bind(pos=self._redraw, size=self._redraw, color=self._redraw, state=self._redraw)
             Clock.schedule_once(lambda dt: self._redraw(), 0)
 
         def _redraw(self, *a):
             self.canvas.clear()
             with self.canvas:
+                if self.state == "down":
+                    Color(*self.color[:3], 0.13)
+                    RoundedRectangle(pos=self.pos, size=self.size, radius=[dp(14)])
                 Color(*self.color)
                 self.render_icon()
 
@@ -1019,20 +1008,33 @@ if KIVY:
         """Sidebar toggle: three horizontal bars."""
 
         def render_icon(self):
+            size = dp(36)
             for px, py, bw, bh in ui_geom.hamburger_bars(
-                    self.x, self.y, self.width, self.height):
+                    self.center_x - size / 2, self.center_y - size / 2, size, size):
                 Rectangle(pos=(px, py), size=(bw, bh))
 
     class SearchIcon(IconBase):
         """Search: a circle outline with a handle."""
 
         def render_icon(self):
-            cx, cy, r = ui_geom.search_circle(self.x, self.y,
-                                              self.width, self.height)
-            Line(circle=(cx, cy, r))
-            Line(points=list(ui_geom.search_handle(self.x, self.y,
-                                                   self.width, self.height)),
-                 width=dp(1.5))
+            size = dp(36)
+            x, y = self.center_x - size / 2, self.center_y - size / 2
+            cx, cy, r = ui_geom.search_circle(x, y, size, size)
+            Line(circle=(cx, cy, r), width=dp(1.35))
+            Line(points=list(ui_geom.search_handle(x, y, size, size)), width=dp(1.35))
+
+    class PeopleIcon(IconBase):
+        """Two people, with the foreground figure centered on the control."""
+        def render_icon(self):
+            cx, cy = self.center
+            Line(circle=(cx - dp(2), cy + dp(4), dp(3.2)), width=dp(1.3))
+            Line(ellipse=(cx - dp(8), cy - dp(7), dp(12), dp(8), 0, 180),
+                 width=dp(1.3))
+            Line(circle=(cx + dp(6), cy + dp(3), dp(2.4), -15, 195),
+                 width=dp(1.3))
+            Line(ellipse=(cx + dp(3), cy - dp(6.5), dp(8), dp(6), 0, 115),
+                 width=dp(1.3))
+
 
     class GearIcon(IconBase):
         """Settings: toothed ring around a hub dot."""
@@ -1298,6 +1300,8 @@ if KIVY:
         left_width = NumericProperty(0)
         right_width = NumericProperty(0)
         _current_channel = StringProperty("general")
+        channel_mode = StringProperty("chat")
+        timeline_active = BooleanProperty(True)
 
         def __init__(self, **kw):
             super().__init__(**kw)
@@ -1317,6 +1321,9 @@ if KIVY:
             import ui_fx
             prop = "left_width" if side == "left" else "right_width"
             target = self._drawer_target(side) if opened else 0
+            if self.width >= dp(720):
+                setattr(self, prop, target)
+                return
             anim = ui_fx.slide_property(self, prop, target)
             if anim is not None:
                 anim.bind(on_complete=lambda *_: self._sync_drawer_widths())
@@ -1344,103 +1351,60 @@ if KIVY:
         def toggle_right(self):
             self.right_open = not self.right_open
 
+        def close_drawers(self):
+            self.left_open = False
+            self.right_open = False
+
         def on_left_open(self, instance, opened):
             if opened:
                 self.right_open = False
-                Clock.schedule_once(self._log_left_panel_width, 0.2)
             self._slide_drawer("left", opened)
-
-        def _log_left_panel_width(self, *_dt):
-            try:
-                left = self.ids["left_sidebar"]
-                _boot_file("SWIPE panel left_open=%s left.x=%s %s"
-                           % (self.left_open, round(left.x, 1),
-                              round(left.width, 1)))
-            except Exception:
-                _boot_file("SWIPE panel width log failed")
 
         def on_right_open(self, instance, opened):
             if opened:
                 self.left_open = False
             self._slide_drawer("right", opened)
 
-        # -- swipe gestures (edge bands + drawn-panel travel) ------------
-        # Kivy routes on_touch_down to parent before children, so we only
-        # CLASSIFY here (never consume): returning super()'s result lets
-        # buttons and scrolls behave normally. A drag fires at most once.
-        _SWIPE_EDGE = None   # "left_open" / "left_close" / right_*
-        _SWIPE_FIRE = False
-
         def _swipe_plan(self, touch):
-            """Classify a new touch into a drawer gesture or None.
-
-            Left edge band (in from the screen's left) opens the channels
-            drawer on rightward travel; with that drawer open, a band just
-            inside its right border closes it on leftward travel. Mirrored
-            for the members drawer on the right side.
-            """
-            try:
-                left = self.ids["left_sidebar"]
-                right = self.ids["right_sidebar"]
-            except Exception:
+            """Start a drawer gesture only at a visible edge."""
+            left = self.ids.get("left_sidebar")
+            right = self.ids.get("right_sidebar")
+            if left is None or right is None:
                 return None
-            x, w = touch.x, self.width
+            x = touch.x
             band = dp(24)
-            if x <= band:
-                return None if self.left_open else "left_open"
-            if x >= w - band:
-                return None if self.right_open else "right_open"
-            # closing bands: inside an open drawer near its inner border
-            if self.left_open and left.width > dp(0) and \
-                    abs(x - (left.x + left.width)) <= band:
-                return "left_close"
-            if self.right_open and right.width > dp(0) and \
-                    abs(x - right.x) <= band:
-                return "right_close"
+            if self.left_open and abs(x - left.right) <= band:
+                return "left_open", False, -1
+            if self.right_open and abs(x - right.x) <= band:
+                return "right_open", False, 1
+            if not self.left_open and x <= self.x + band:
+                return "left_open", True, 1
+            if not self.right_open and x >= self.right - band:
+                return "right_open", True, -1
             return None
 
         def on_touch_down(self, touch):
-            self._SWIPE_EDGE = self._swipe_plan(touch)
-            self._SWIPE_FIRE = False
-            self._swipe_x = touch.x
-            _boot_file("SWIPE down x=%s edge=%s" % (
-                round(touch.x, 1), self._SWIPE_EDGE))
+            if not getattr(touch, "is_mouse_scrolling", False):
+                plan = self._swipe_plan(touch)
+                if plan is not None:
+                    touch.ud[self] = (touch.pos, plan)
             return super().on_touch_down(touch)
 
         def on_touch_move(self, touch):
-            if self._SWIPE_EDGE and not self._SWIPE_FIRE and \
-                    abs(touch.x - self._swipe_x) >= dp(24):
-                _boot_file("SWIPE move x=%s dx=%s edge=%s" % (
-                    round(touch.x, 1),
-                    round(touch.x - self._swipe_x, 1),
-                    self._SWIPE_EDGE))
-            if self._SWIPE_EDGE and not self._SWIPE_FIRE and \
-                    abs(touch.x - self._swipe_x) >= dp(48):
-                self._SWIPE_FIRE = True
-                opening = self._SWIPE_EDGE.endswith("_open")
-                rightward = touch.x > self._swipe_x
-                on_right = self._SWIPE_EDGE.startswith("right")
-                # open = drag toward center; close = drag away
-                if (rightward if not on_right else not rightward):
-                    if opening:
-                        target = ("right_open" if on_right else "left_open")
-                        _boot_file("SWIPE firing %s=True (dir ok)" % target)
-                        setattr(self, target, True)
-                else:
-                    closing_left = self._SWIPE_EDGE == "left_close"
-                    closing_right = self._SWIPE_EDGE == "right_close"
-                    if closing_left:
-                        self.left_open = False
-                    elif closing_right:
-                        self.right_open = False
+            gesture = touch.ud.get(self)
+            if gesture:
+                (x, y), (prop, opened, direction) = gesture
+                dx, dy = touch.x - x, touch.y - y
+                if abs(dy) > dp(18) and abs(dy) > abs(dx):
+                    touch.ud.pop(self, None)
+                elif dx * direction >= dp(56) and abs(dx) > 1.35 * abs(dy):
+                    touch.ud.pop(self, None)
+                    setattr(self, prop, opened)
+                    return True
             return super().on_touch_move(touch)
 
         def on_touch_up(self, touch):
-            if self._SWIPE_EDGE:
-                _boot_file("SWIPE up x=%s fired=%s" % (
-                    round(touch.x, 1), self._SWIPE_FIRE))
-            self._SWIPE_EDGE = None
-            self._SWIPE_FIRE = False
+            touch.ud.pop(self, None)
             return super().on_touch_up(touch)
 
     class ConfigScreen(Screen):
@@ -1706,6 +1670,8 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
     banner_config_path = StringProperty("")
     # P5: letter tile shown inside the banner strip when unset
     banner_letter = StringProperty("S")
+    active_guild_title = StringProperty("sHades")
+    composer_feedback = StringProperty("")
     # P6: the server's message-of-the-day; "" = the strip stays hidden
     server_motd = StringProperty("")
     # P11 arrow 5: "0.36.22"-shaped hint from the server's whoami; ""
@@ -1793,6 +1759,8 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
         self._stream_cid = None
         self._stream_cursor = None
         self._stream_tick_event = None
+        self._stream_generation = 0
+        self._stream_subscribing = False
         # site channels: kind per cid, the rendered page stack, the page
         # currently shown, and the active theme from the manifest
         self._channel_kinds = {}     # cid -> chat|site|term|voice|announce
@@ -1911,7 +1879,6 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
         from kivymd.uix.textfield import MDTextField  # noqa: F401
         from kivymd.uix.appbar import MDTopAppBar  # noqa: F401
         from kivy.lang import Builder
-        _register_ui_fonts()
         if not _KV_LOADED:
             Builder.load_file(os.path.join(_app_dir(), "kv_md.kv"))
             _KV_LOADED = True
@@ -3481,6 +3448,9 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
         active = (self._servers[self._active_server_idx]
                   if 0 <= self._active_server_idx < len(self._servers)
                   else None)
+        self.active_guild_title = (
+            (active.get("display_name") or active.get("host") or "sHades")
+            if active else "sHades")
         if active is not None:
             bpath = active.get("banner_path") or ""
             self.banner_channel_path = (bpath
@@ -3500,7 +3470,7 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
                                   icon_path=s.get("icon_path") or "",
                                   active=(idx == self._active_server_idx),
                                   index=idx)
-            btn.bind(on_press=lambda inst, i=idx: self._select_server(i))
+            btn.bind(on_release=lambda inst, i=idx: self._select_server(i))
             grid.add_widget(btn)
 
     def _ingest_guild_icon(self, blob_id, srv):
@@ -3631,6 +3601,8 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
         """Switch to a different server."""
         if idx == self._active_server_idx:
             return
+        previous_guild = self.guild_node_hash
+        self._timeline_view = object()
         self._set_active_server(idx)
         self._update_mesh(False)
         self._refresh_server_sidebar()
@@ -3666,9 +3638,14 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
         # Clear UI
         try:
             main = self.root.get_screen("main")
+            previous = main._current_channel
+            main._current_channel = "general"
+            main.channel_mode = "chat"
+            main.timeline_active = True
+            self._activate_composer_draft(main, (previous_guild, previous),
+                                          (self.guild_node_hash, "general"))
             main.ids.channel_grid.clear_widgets()
             main.ids.message_grid.clear_widgets()
-            main.ids.channel_header.text = "#general"
         except Exception:
             pass
         self._channels_added = False
@@ -3747,15 +3724,31 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
         return link
 
     def _on_guild_link_closed(self, link, reason=None):
-        print("[link] guild link closed (%r) — scheduling re-establish" % (reason,))
-        Clock.schedule_once(lambda dt: self._update_mesh(False), 0)
-        Clock.schedule_once(self._do_reestablish, 1.0)
+        self._on_guild_link_dead(reason, link=link)
 
-    def _on_guild_link_dead(self, state=None):
-        # Request-path signal (GuildAPI saw a non-ACTIVE link or a raise).
-        print("[link] guild link dead (%r) — scheduling re-establish" % (state,))
-        Clock.schedule_once(lambda dt: self._update_mesh(False), 0)
-        Clock.schedule_once(self._do_reestablish, 0.5)
+    def _on_guild_link_dead(self, state=None, link=None):
+        def recover(dt):
+            if link is not None and link is not self.link:
+                return
+            dlog("[link] guild link unavailable (%r)" % (state,))
+            self._update_mesh()
+            self._do_reestablish()
+        Clock.schedule_once(recover, 0.5)
+
+    def _bind_guild_link(self, link):
+        self.link = link
+        self.guild_api = GuildAPI(
+            self.reticulum, link,
+            on_dead=lambda state: self._on_guild_link_dead(state, link=link),
+            log=dlog)
+
+        def on_packet(plaintext, packet):
+            if self.link is link:
+                self._on_push_frame(plaintext, packet)
+        try:
+            link.set_packet_callback(on_packet)
+        except Exception as e:
+            print("push callback registration failed: %s" % e)
 
     def _update_mesh(self, active=None):
         """Read the known RNS path. Unknown hop count stays a generic mesh link."""
@@ -3771,58 +3764,54 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
         self.mesh_mode, self.mesh_label, self.mesh_hops = link_state(active, hops)
 
     def _do_reestablish(self, dt=None):
-        """One guarded re-establish attempt; any caller can schedule it.
-
-        Idempotency: concurrent triggers (request-path on_dead, link
-        closed callback, keepalive zombie counter) all funnel here;
-        the flag guarantees a single in-flight attempt and a failure
-        reschedules once. On success the fresh link replaces the old
-        one everywhere (self.link, GuildAPI, push callback) and the
-        stream subscription is re-primed from the watermark (the
-        server binds one subscription per link; a new link has none).
-
-        H2: the blocking work runs on a daemon worker, not the main
-        thread -- _establish_guild_link sleeps up to 60s and the old
-        Clock-scheduled call froze the UI for the whole attempt.
-        """
-        if getattr(self, "_reestablishing", False):
+        """Keep link discovery and establishment off the Kivy thread."""
+        worker = getattr(self, "_connect_worker", None)
+        if ((worker is not None and worker.is_alive())
+                or getattr(self, "_reestablishing", False)):
+            return
+        old = self.link
+        target = self.guild_node_hash
+        if not target:
+            return
+        force = (old is getattr(self, "_unresponsive_link", None)
+                 and not self._up_active)
+        self._unresponsive_link = None
+        if old is not None and old.status == RNS.Link.ACTIVE and not force:
             return
         self._reestablishing = True
-        threading.Thread(target=self._do_reestablish_work,
-                         daemon=True).start()
 
-    def _do_reestablish_work(self):
-        """Worker half of _do_reestablish (see its docstring)."""
-        try:
-            old = getattr(self, "link", None)
-            if old is not None and getattr(old, "status", None) == RNS.Link.ACTIVE:
-                # Someone already restored an ACTIVE link (or the signal
-                # was stale); only a non-ACTIVE link needs replacing.
-                Clock.schedule_once(
-                    lambda dt2: self._start_streamer(), 0)
-                return
-            print("[link] re-establishing guild link...")
-            try:
-                old.teardown()
-            except Exception:
-                pass
-            link = self._establish_guild_link()
-            self.link = link
-            self.guild_api = GuildAPI(self.reticulum, link,
-                                      on_dead=self._on_guild_link_dead,
-                                      log=dlog)
-            try:
-                link.set_packet_callback(self._on_push_frame)
-            except Exception as e:
-                print("push callback registration failed: %s" % e)
-            print("[link] guild link re-established")
-            Clock.schedule_once(lambda dt2: self._start_streamer(), 0)
-            Clock.schedule_once(lambda dt2: self._update_mesh(), 0)
-        except Exception as e:
-            print("[link] re-establish failed: %r — retrying in 8s" % (e,))
-            Clock.schedule_once(self._do_reestablish, 8.0)
-        finally:
+        def finish(link, error):
             self._reestablishing = False
+            if self.link is not old or self.guild_node_hash != target:
+                if link is not None:
+                    link.teardown()
+                return
+            if error is not None:
+                print("[link] re-establish failed: %r" % (error,))
+
+                def retry(dt):
+                    if self.link is old and self.guild_node_hash == target:
+                        self._do_reestablish()
+                Clock.schedule_once(retry, 8.0)
+                return
+            self._bind_guild_link(link)
+            self._update_mesh()
+            self._start_streamer()
+
+        def work():
+            link, error = None, None
+            if old is not None and old.status != RNS.Link.CLOSED:
+                try:
+                    old.teardown()
+                except Exception as exc:
+                    dlog("previous link teardown failed: %r" % (exc,))
+            try:
+                link = self._establish_guild_link()
+            except Exception as exc:
+                error = exc
+            Clock.schedule_once(lambda dt: finish(link, error), 0)
+
+        threading.Thread(target=work, daemon=True).start()
 
     def _init_reticulum(self):
         """Main thread only: create RNS instance (signal handlers), then
@@ -4105,6 +4094,12 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
                 if link is not None and getattr(link, "status", None) \
                         not in (None, RNS.Link.ACTIVE):
                     Clock.schedule_once(self._do_reestablish, 0)
+                elif getattr(self, "_stream_cid", None):
+                    if (self._channel_kind(self._stream_cid) == "term"
+                            and not self._term_sessions.get(self._stream_cid)):
+                        self._start_streamer()
+                    else:
+                        self._stream_tick(0)
         except Exception as e:
             print("resume heal error:", repr(e))
 
@@ -4261,31 +4256,28 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
             # link to guild node -- extracted so the self-heal path
             # (v0.31.2) re-establishes through the exact same routine.
             link = self._establish_guild_link()
-            self.link = link
-            self.guild_api = GuildAPI(self.reticulum, link,
-                                      on_dead=self._on_guild_link_dead,
-                                      log=dlog)
+            old_link = self.link
+            self._bind_guild_link(link)
+            if old_link is not None and old_link.status != RNS.Link.CLOSED:
+                try:
+                    old_link.teardown()
+                except Exception as e:
+                    dlog("previous link teardown failed: %r" % (e,))
             Clock.schedule_once(lambda dt: self._update_mesh(), 0)
-            # v0.28 push: stream frames arrive on this link the moment
-            # events exist. The callback is the client's entire intake;
-            # no polling loops exist anywhere in the client.
-            try:
-                link.set_packet_callback(self._on_push_frame)
-            except Exception as e:
-                print("push callback registration failed: %s" % e)
             self._save_session()
 
             # Create this client's own nomadnetwork.node destination
             # for serving profile pages to other clients.
-            self.node_destination = RNS.Destination(
-                self.client_identity, RNS.Destination.IN,
-                RNS.Destination.SINGLE, "nomadnetwork", "node")
-            self.node_destination.register_request_handler(
-                "/page/profile", self.page_profile_handler,
-                allow=RNS.Destination.ALLOW_ALL)
-            self.node_destination.register_request_handler(
-                "/file", self._file_handler,
-                allow=RNS.Destination.ALLOW_ALL)
+            if getattr(self, "node_destination", None) is None:
+                destination = RNS.Destination(
+                    self.client_identity, RNS.Destination.IN,
+                    RNS.Destination.SINGLE, "nomadnetwork", "node")
+                destination.register_request_handler(
+                    "/page/profile", self.page_profile_handler,
+                    allow=RNS.Destination.ALLOW_ALL)
+                destination.register_request_handler(
+                    "/file", self._file_handler, allow=RNS.Destination.ALLOW_ALL)
+                self.node_destination = destination
             self.node_hash = hexstr(self.node_destination.hash)
             print(f"My node_hash: {self.node_hash}")
 
@@ -4351,32 +4343,40 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
         print("[link] keepalive miss %d/2" % misses)
         if misses >= 2:
             self._ka_fail = 0
+            self._unresponsive_link = getattr(self, "link", None)
             Clock.schedule_once(self._do_reestablish, 0)
 
     def _fetch_messages(self, channel, since_id=None, since_ts=None,
                         before=None, limit=50, prepend=False):
-        # site/term channels don't have a message ledger — their grid is a
-        # rendered micron page; never stomp it with chat fetches
-        if self._channel_kinds.get(self._channel_cid(channel), "chat") \
-                not in ("chat", "announce"):
+        cid = self._channel_cid(channel)
+        api = self.guild_api
+        if not api or self._channel_kinds.get(cid, "chat") not in ("chat", "announce"):
             return
-        # Network call must not block the main thread — run it in background,
-        # schedule UI updates via Clock.schedule_once.
+        guild = self._cache_guild()
+        view = getattr(self, "_timeline_view", None)
+
+        def is_current():
+            main = self.root.get_screen("main")
+            return (api is self.guild_api and view is getattr(self, "_timeline_view", None)
+                    and getattr(main, "_current_channel", channel) == channel)
 
         def work():
-            cid = self._channel_cid(channel)
-            res = self.guild_api.messages(cid, since_id=since_id, since_ts=since_ts,
-                                          before=before, limit=limit)
+            res = api.messages(cid, since_id=since_id, since_ts=since_ts,
+                               before=before, limit=limit)
             if not res.get("ok"):
                 err = res.get("error", "unknown")
-                Clock.schedule_once(
-                    lambda dt: self._set_status("fetch failed: %s" % err), 0)
-                Clock.schedule_once(
-                    lambda dt: self._remove_skeleton(cid), 0)
+
+                def failed(dt):
+                    if is_current():
+                        older = self._older.get(cid)
+                        if prepend and older:
+                            older["loading"] = False
+                        self._set_status("fetch failed: %s" % err)
+                        self._remove_skeleton(cid)
+                Clock.schedule_once(failed, 0)
                 return
             msgs = res.get("messages", []) or []
             try:
-                guild = self._cache_guild()
                 if guild:
                     with self._cache_write_lock:
                         offline_store.put(
@@ -4392,15 +4392,35 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
                 newest = msgs[-1].get("msg_id")
                 if newest:
                     try:
-                        self.guild_api.receipts(cid, newest)
+                        api.receipts(cid, newest)
                     except Exception as e:
                         print("receipt send failed:", repr(e))
 
             def apply(dt):
                 try:
+                    if not is_current():
+                        return
                     main = self.root.get_screen("main")
                     grid = main.ids.message_grid
+                    scroll = getattr(main.ids, "scroll", None)
+                    span = max(0, grid.height - scroll.height) if scroll else 0
+                    previous_y = scroll.scroll_y if scroll else 0
                     self._remove_skeleton(cid)
+
+                    def restore_view(dt2):
+                        if not scroll or not is_current() or scroll.scroll_y != previous_y:
+                            return
+                        if prepend:
+                            offset = span * previous_y
+                            from_top = False
+                        else:
+                            offset = span * (1 - previous_y)
+                            from_top = True
+                            if span * previous_y <= dp(72):
+                                scroll.scroll_y = 0
+                                return
+                        sHadesClientApp._restore_timeline_scroll(scroll, grid, offset, from_top)
+
                     # H6: a later success clears a stale fetch-failure
                     # status -- the old code only ever set it. getattr:
                     # minimal test stubs bind _fetch_messages without
@@ -4417,26 +4437,18 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
                                       "loading": False})
                             st["loading"] = False
                             return
-                        # Scroll-triggered pagination: insert older messages
-                        # at the top of the grid while keeping the viewport
-                        # anchored on the content that was already visible.
-                        scroll = main.ids.scroll
-                        viewport_h = scroll.height
-                        old_content = grid.height
-                        old_sy = scroll.scroll_y
-                        offset = (1 - old_sy) * max(0, old_content - viewport_h)
+                        # Insert at the visual top; GridLayout draws children in reverse order.
                         for m in reversed(msgs):
+                            msg_id = m.get("msg_id")
+                            if msg_id in self._msg_widgets:
+                                continue
                             self._render_message(grid, m)
-
-                        def restore(dt2):
-                            new_content = grid.height
-                            span = max(0, new_content - viewport_h)
-                            sy = 1.0 - offset / span if span > 0 else 1.0
-                            try:
-                                scroll.scroll_y = min(1.0, max(0.0, sy))
-                            except Exception:
-                                pass
-                        Clock.schedule_once(restore, 0)
+                            row = self._msg_widgets.get(msg_id)
+                            if row is not None and row.parent == grid:
+                                grid.remove_widget(row)
+                                grid.add_widget(row, index=len(grid.children))
+                        self._regroup_messages(grid)
+                        Clock.schedule_once(restore_view, 0)
                         st = self._older.setdefault(
                             cid, {"oldest_id": None, "has_older": True,
                                   "loading": False})
@@ -4472,9 +4484,14 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
                                     self._render_message(grid, m)
                                 else:
                                     raise
-                        self._regroup_messages(grid)
-                        Clock.schedule_once(
-                            lambda dt: self._scroll_to_bottom(), 0.1)
+                        if msgs:
+                            if not live:
+                                page = self._older.setdefault(
+                                    cid, {"oldest_id": None, "has_older": True, "loading": False})
+                                if page["oldest_id"] is None:
+                                    page["oldest_id"] = msgs[0].get("msg_id")
+                                    page["has_older"] = len(msgs) == limit
+                            Clock.schedule_once(restore_view, 0)
                     # H7b: a fetch that returns nothing leaves an empty
                     # grid -- show the placeholder (a later render or
                     # push removes it via _render_message). getattr: see
@@ -4525,7 +4542,9 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
         st = self._older.get(cid)
         if not st or st.get("loading") or not st.get("has_older"):
             return
-        if value < 0.97:
+        scroll = main.ids.scroll
+        span = max(0, main.ids.message_grid.height - scroll.height)
+        if span * (1 - value) > dp(72):
             return
         oldest = st.get("oldest_id")
         if not oldest:
@@ -4624,6 +4643,8 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
         )
         row._message_meta = {"author_hash": author, "ts": m.get("ts", 0)}
         self._msg_widgets[msg_id] = row
+        previous = grid.children[0] if grid.children else None
+        row.grouped = grouped_with(getattr(previous, "_message_meta", None), row._message_meta)
         grid.add_widget(row)
         if animate:
             # Polish group 2: live arrivals fade in; bulk history renders
@@ -4631,8 +4652,7 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
             # opacity-only, so layout never moves, and reduced motion
             # lands the row at opacity 1 at once.
             import ui_fx
-            ui_fx.reveal(row)
-        sHadesClientApp._regroup_messages(grid)
+            ui_fx.reveal(row, duration=0.15)
 
         # attachment embeds (files uploaded with the message)
         for att in m.get("attachments") or []:
@@ -4821,6 +4841,13 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
             # (RNS-fetched bytes rendered at post time), never from URLs in
             # the text, so a text edit cannot add or remove one.
 
+    @staticmethod
+    def _restore_timeline_scroll(scroll, grid, offset, from_top):
+        """Keep the viewport on the same content after an append or prepend."""
+        span = max(0, grid.height - scroll.height)
+        distance = min(1.0, max(0.0, offset / span)) if span else 0.0
+        scroll.scroll_y = 1.0 - distance if from_top and span else distance
+
     def _scroll_to_bottom(self):
         try:
             sv = self.root.get_screen("main").ids.scroll
@@ -4990,10 +5017,11 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
         ask.bind(width=lambda inst, w: setattr(inst, "text_size",
                                                (w, None)))
         box.add_widget(ask)
-        status = Label(markup=True, font_size=sp(12),
+        status = Label(font_size=sp(12),
                        color=self.theme_colors.get(
                            "text_dim", (0.7, 0.72, 0.75, 1)))
-        status.text = ""
+        status.text = self.update_status
+        status.bind(width=lambda inst, width: setattr(inst, "text_size", (width, None)))
         box.add_widget(status)
         row = BoxLayout(size_hint_y=None, height=dp(40), spacing=dp(8))
         # tay (2026-11-20): accounts must transfer between clients during
@@ -5013,25 +5041,46 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
         cancel.bind(on_press=lambda inst: popup.dismiss())
         kit.bind(on_press=lambda inst: Clock.schedule_once(
             lambda dt: self.open_recovery_sheet(), 0))
-        go.bind(on_press=lambda inst: (
-            popup.dismiss(),
-            Clock.schedule_once(
-                lambda dt: self._update_start(inst), 0)))
-        self._update_status_label = status
+        go.bind(on_press=self._update_start)
+        status_binding = self.fbind(
+            "update_status", lambda app, text: setattr(status, "text", text))
+        popup.bind(on_dismiss=lambda inst: self.unbind_uid("update_status", status_binding))
         import ui_fx
         ui_fx.popup_entrance(popup)
 
     def _update_start(self, *a):
-        """The consented path, on a worker thread; every leg reports
-        into update_status (the popup is closed; the status shows on
-        the next open)."""
+        """Download on a worker and hand off to Android from the UI thread."""
         import client_update
+
+        if getattr(self, "_update_in_progress", False):
+            return
+        self._update_in_progress = True
+
+        def install(uri, name):
+            try:
+                if client_update.install_intent(uri, name):
+                    self._pending_apk = None
+                    note("Android installer opened")
+                else:
+                    self._pending_apk = (uri, name)
+                    note("Allow sHades to install apps, then tap Download and install again.")
+            except client_update.HttpError as exc:
+                self._pending_apk = None
+                note("update failed: %s" % exc)
+            finally:
+                self._update_in_progress = False
 
         def note(txt):
             Clock.schedule_once(lambda dt: setattr(self, "update_status",
                                                    txt), 0)
 
+        pending = getattr(self, "_pending_apk", None)
+        if pending is not None:
+            install(*pending)
+            return
+
         def work():
+            handoff = False
             try:
                 note("checking the release...")
                 manifest = json.loads(
@@ -5047,18 +5096,18 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
                     client_update.fetch(pick["sha_url"]))
                 note("downloading %s (DownloadManager)..."
                      % pick["apk_name"])
-                blob = client_update.download_with_dm(
+                uri = client_update.download_with_dm(
                     pick["apk_url"], pick["apk_name"], sha_hex)
-                note("sha ok; parking %s..." % pick["apk_name"])
-                path = client_update.save_candidate(
-                    blob, pick["apk_name"], cache_dir())
-                note("handing %s to the installer..." % path)
-                client_update.install_intent(path, pick["apk_name"])
-                note("installer handed off")
+                Clock.schedule_once(lambda dt: install(uri, pick["apk_name"]), 0)
+                handoff = True
             except client_update.HttpError as e:
                 note("update failed: %s" % e)
             except Exception as e:
                 note("update failed: %s" % e)
+            finally:
+                if not handoff:
+                    Clock.schedule_once(
+                        lambda dt: setattr(self, "_update_in_progress", False), 0)
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -5400,9 +5449,26 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
                     lambda dt: self._set_status("send failed: %s" % err), 0)
         threading.Thread(target=work, daemon=True).start()
 
+    def _activate_composer_draft(self, main, previous, current):
+        inp = getattr(main.ids, "msg_input", None)
+        if inp is None or previous == current:
+            return
+        drafts = getattr(self, "_composer_drafts", None)
+        if drafts is None:
+            drafts = self._composer_drafts = {}
+        if inp.text:
+            drafts[previous] = inp.text
+        inp.text = drafts.pop(current, "")
+        self.cancel_reply()
+        self.composer_feedback = ""
+
     def _switch_channel(self, name):
         main = self.root.get_screen("main")
+        self._timeline_view = object()
+        previous = main._current_channel
         main._current_channel = name
+        guild = getattr(self, "guild_node_hash", None)
+        sHadesClientApp._activate_composer_draft(self, main, (guild, previous), (guild, name))
         if getattr(main, "width", dp(720)) < dp(720):
             main.left_open = False
         channel_grid = getattr(main.ids, "channel_grid", None)
@@ -5417,12 +5483,17 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
             pass
         grid = main.ids.message_grid
         grid.clear_widgets()
+        scroll = getattr(main.ids, "scroll", None)
+        if scroll is not None:
+            scroll.scroll_y = 0
         self._remove_skeleton(getattr(self, "_skeleton_cid", None))
         self._msg_widgets.clear()
         self._seq = 0
         self._last_ts = 0.0
         cid = self._channel_cid(name)
         kind = self._channel_kind(cid)
+        main.channel_mode = kind
+        main.timeline_active = kind in ("chat", "announce")
         # sitenav (d): leaving a site channel hides the nav bar; the
         # site opener shows it again.
         if kind != "site":
@@ -5434,20 +5505,18 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
         # reroute the stream: only the visible channel flows
         self._stream_cid = cid
         self._stream_cursor = None
-        if kind not in ("chat", "announce"):
-            # site/term channels carry no live push: release the stream
-            # slot (one subscription per link) so the previous channel
-            # stops flowing into a channel nobody is watching
+        if kind == "site":
             self._stream_cid = None
-            threading.Thread(target=self._release_stream,
-                             daemon=True).start()
-            if kind == "site":
-                self._open_site_channel(name, cid)
-                return
-            self._open_term_channel(name, cid)
+            self._start_streamer()
+            self._open_site_channel(name, cid)
             return
-        self._older.setdefault(cid, {"oldest_id": None, "has_older": True,
-                                     "loading": False})
+        if kind == "term":
+            self._open_term_channel(name, cid)
+            self._start_streamer()
+            return
+        previous_page = self._older.setdefault(
+            cid, {"oldest_id": None, "has_older": True, "loading": False})
+        previous_page["loading"] = False
         cached = self._show_cached_channel(grid, cid)
         if self.guild_api:
             if not cached:
@@ -5465,7 +5534,7 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
         # v0.31: re-subscribe NOW. The server binds the channel at
         # subscribe time; setting _stream_cid alone changed nothing on
         # the wire, and live updates died after the first switch.
-        Clock.schedule_once(lambda dt: self._start_streamer(), 0)
+        self._start_streamer()
 
     # -- site channels (micron pages over RNS; no HTML anywhere) ---------
 
@@ -5615,9 +5684,15 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
         main = self.root.get_screen("main")
         inp = main.ids.msg_input
         text = (inp.text or "").strip()
-        if not self.guild_api:
+        api = self.guild_api
+        if not api:
+            if text or getattr(self, "_pending_attachment", None):
+                self.composer_feedback = "No guild connection. Draft kept."
             return
-        cid = getattr(main, "_current_channel", "general")
+        self.composer_feedback = ""
+        channel = getattr(main, "_current_channel", "general")
+        cid = channel
+        guild = getattr(self, "guild_node_hash", None)
         # term channels: the input bar drives the guild console instead
         if self._channel_kind(self._channel_cid(cid)) == "term":
             if text:
@@ -5647,6 +5722,10 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
         # worker's flight must not mutate what this one posts.
         att = getattr(self, "_pending_attachment", None)
 
+        def current_channel():
+            return (getattr(self, "guild_node_hash", None) == guild
+                    and getattr(main, "_current_channel", "general") == channel)
+
         def _send_failed(reason):
             """No send failure costs the member their words (P11g):
 
@@ -5657,16 +5736,23 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
             attachment stays pending, and the status line says so. The
             field write rides the Clock (worker-thread law)."""
             def restore(dt=None):
-                try:
-                    inp.text = raw_text
-                except Exception:
-                    pass
-                if old_reply:
+                details = str(reason)[:80]
+                if not current_channel():
+                    drafts = getattr(self, "_composer_drafts", None)
+                    if drafts is None:
+                        drafts = self._composer_drafts = {}
+                    saved = drafts.get((guild, channel), "")
+                    drafts[(guild, channel)] = "\n\n".join(filter(None, (raw_text, saved)))
+                    self._set_status("send failed: %s (draft kept in #%s)" % (details, channel))
+                    return
+                had_draft = bool(inp.text)
+                inp.text = "\n\n".join(filter(None, (raw_text, inp.text)))
+                if old_reply and not had_draft:
                     self._pending_reply = old_reply
                     self.reply_draft = "Replying to @%s · %s" % (
                         old_reply[0], " ".join(old_reply[1].split())[:80])
-                self._set_status(
-                    "send failed: %s (text restored)" % str(reason)[:80])
+                self.composer_feedback = "Couldn’t send. Draft restored."
+                self._set_status("send failed: %s (text restored)" % details)
             Clock.schedule_once(restore, 0)
 
         def work():
@@ -5701,8 +5787,7 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
 
                 self._up_active = True
                 try:
-                    up = self.guild_api.blobs_put(name, mime, blob,
-                                                  on_progress=_up_progress)
+                    up = api.blobs_put(name, mime, blob, on_progress=_up_progress)
                 finally:
                     self._up_active = False
                 if not up.get("ok"):
@@ -5713,14 +5798,14 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
                 atts_req = [{"blob_id": up.get("blob_id"),
                              "name": name, "mime": mime}]
             if atts_req:
-                res = self.guild_api.post_v1(cid, text, attachments=atts_req)
+                res = api.post_v1(cid, text, attachments=atts_req)
                 # the server answers with stored metadata (name, mime,
                 # size, path) and no bytes -- the optimistic render is the
                 # same shape push delivers to everyone else, so it renders
                 # lazily through _fetch_attachment just like received rows
                 atts_render = res.get("attachments") or None
             else:
-                res = self.guild_api.post(cid, text)
+                res = api.post(cid, text)
             if res.get("ok"):
                 # optimistically show
                 msg_id = res.get("msg_id")
@@ -5728,9 +5813,13 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
                      "username": self.username, "content": text,
                      "ts": now(), "channel_id": cid,
                      "attachments": atts_render}
-                Clock.schedule_once(lambda dt: self._render_message(
-                    main.ids.message_grid, m, animate=True), 0)
-                self._pending_attachment = None
+
+                def land(dt):
+                    if current_channel():
+                        self._render_message(main.ids.message_grid, m, animate=True)
+                    if self._pending_attachment is att:
+                        self._pending_attachment = None
+                Clock.schedule_once(land, 0)
             else:
                 err = res.get("error", "unknown")
                 _send_failed(err)

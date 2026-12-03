@@ -1275,6 +1275,8 @@ class ChannelButton(ContextMenuMixin, ButtonBehavior, BoxLayout):
     # logic, never to the drawer) and reorders the grid live; on release
     # the final order goes to /api/v1/channels/reorder once.
     def on_touch_down(self, touch):
+        if not self.collide_point(*touch.pos):
+            return False
         touch.ud["shades_drag_origin"] = (touch.x, touch.y)
         self._dragging = False
         return super().on_touch_down(touch)
@@ -1320,8 +1322,8 @@ class ChannelButton(ContextMenuMixin, ButtonBehavior, BoxLayout):
 
     def on_touch_up(self, touch):
         was_dragging = getattr(self, "_dragging", False)
-        self._dragging = False
         result = super().on_touch_up(touch)
+        self._dragging = False
         if was_dragging:
             app = App.get_running_app()
             if app is not None:

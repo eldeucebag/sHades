@@ -120,7 +120,7 @@ try:
                                    sha_bytes=b"apkbytes")
     check("dm: sha mismatch refuses", False)
 except client_update.HttpError as e:
-    check("dm: sha mismatch refuses", "disagrees" in str(e), str(e))
+    check("dm: sha mismatch refuses", "checksum does not match" in str(e), str(e))
 check("dm: mismatch ran no installer", inst_calls == [])
 blob = client_update.download_with_dm("u", "n.apk", SHA_OK,
                                       sha_bytes=b"apkbytes")
@@ -136,6 +136,120 @@ p2 = client_update.save_candidate(b"apkbytes", "x.apk", "/tmp",
                                   writer=fake_writer)
 check("save seam: parks via writer",
       write_calls == [("/tmp", "x.apk")] and p2.endswith("x.apk"))
+
+def test_android_download_and_install():
+    import tempfile
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    class Uri(str):
+        parse = staticmethod(lambda value: Uri(value))
+
+        def getScheme(self):
+            return self.split(":", 1)[0]
+
+    class Request:
+        def __init__(self, uri):
+            self.uri = uri
+
+        def setTitle(self, title):
+            self.title = title
+
+        def setMimeType(self, mime):
+            self.mime = mime
+
+    class Query:
+        def setFilterById(self, ids):
+            assert ids == [6]
+            return self
+
+    class Cursor:
+        closed = False
+
+        def moveToFirst(self):
+            return True
+
+        def getInt(self, column):
+            assert column == "status"
+            return 8
+
+        def getColumnIndexOrThrow(self, column):
+            return column
+
+        def close(self):
+            self.closed = True
+
+    class Intent:
+        ACTION_VIEW = "view"
+        FLAG_GRANT_READ_URI_PERMISSION = 1
+
+        def __init__(self, action):
+            self.action = action
+
+        def setDataAndType(self, uri, mime):
+            self.uri, self.mime = uri, mime
+
+        def setData(self, uri):
+            self.uri = uri
+
+        def addFlags(self, flags):
+            self.flags = flags
+
+    uri = Uri("content://downloads/my_downloads/6")
+    cursors, launches, removed = [], [], []
+    allowed = False
+
+    def query(_):
+        cursor = Cursor()
+        cursors.append(cursor)
+        return cursor
+
+    def open_download(download_id):
+        assert download_id == 6
+        with tempfile.TemporaryFile() as fp:
+            fp.write(b"apkbytes")
+            fp.seek(0)
+            fd = os.dup(fp.fileno())
+            return SimpleNamespace(detachFd=lambda: fd, close=lambda: None)
+
+    manager = SimpleNamespace(
+        enqueue=lambda request: 6, query=query, openDownloadedFile=open_download,
+        getUriForDownloadedFile=lambda download_id: uri, remove=removed.extend)
+    activity = SimpleNamespace(
+        getSystemService=lambda name: manager, getPackageName=lambda: "io.eldeucebag.shades",
+        getPackageManager=lambda: SimpleNamespace(canRequestPackageInstalls=lambda: allowed),
+        startActivity=launches.append)
+    classes = {
+        "org.kivy.android.PythonActivity": SimpleNamespace(mActivity=activity),
+        "android.net.Uri": Uri, "android.content.Intent": Intent,
+        "android.app.DownloadManager$Request": Request, "android.app.DownloadManager$Query": Query,
+        "android.app.DownloadManager": SimpleNamespace(COLUMN_STATUS="status", STATUS_SUCCESSFUL=8,
+                                                      STATUS_FAILED=16),
+        "android.content.Context": SimpleNamespace(DOWNLOAD_SERVICE="download"),
+        "android.provider.Settings": SimpleNamespace(ACTION_MANAGE_UNKNOWN_APP_SOURCES="settings"),
+    }
+    bridge = SimpleNamespace(autoclass=classes.__getitem__, cast=lambda name, service: service)
+    with patch.dict(sys.modules, {"jnius": bridge}):
+        apk = client_update.download_with_dm("https://example.org/shades.apk", "shades.apk", SHA_OK)
+        check("Android verifies the descriptor before returning a content URI",
+              apk == uri and cursors[0].closed and not removed)
+        check("Android opens per-app settings when install permission is missing",
+              not client_update.install_intent(apk, "shades.apk")
+              and launches[-1].action == "settings")
+        allowed = True
+        check("Android hands off the APK with a content URI read grant",
+              client_update.install_intent(apk, "shades.apk")
+              and launches[-1].action == "view" and launches[-1].uri == uri
+              and launches[-1].flags == Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        try:
+            client_update.download_with_dm("https://example.org/shades.apk", "shades.apk", "0" * 64)
+        except client_update.HttpError:
+            check("Android removes the invalid download", removed == [6])
+        else:
+            check("Android removes the invalid download", False)
+
+
+test_android_download_and_install()
 
 # ------------------------------------------------------- the server half
 import json    # noqa: E402

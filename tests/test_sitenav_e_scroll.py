@@ -8,7 +8,6 @@ the next clock tick, because the layout pass can move the ScrollView
 after the widgets land). A fresh navigation still goes to the top, and
 the error page always renders at the top.
 """
-import base64
 import os
 import sys
 import types
@@ -47,11 +46,10 @@ class FakeApi(object):
     def __init__(self, pages):
         self.pages = pages
 
-    def site_get(self, channel, path, offset=0, length=None):
+    def site_get_all(self, channel, path):
         if path in self.pages:
             return {"ok": True,
-                    "data_b64": base64.b64encode(
-                        self.pages[path].encode()).decode("ascii"),
+                    "data": self.pages[path].encode(),
                     "can_edit": False}
         return {"ok": False, "error": "resource not found",
                 "can_edit": False}

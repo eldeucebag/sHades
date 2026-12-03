@@ -25,11 +25,6 @@ Scoping rules (each grounded in the live tree, not guessed):
   - The profile screen's content is taller than the viewport and scrolls
     (ScrollView wrap); the config rows are the same. Both are covered by
     the ScrollView rule above, not by an exemption.
-  - One known exception: the reply-cancel MDButton is 40px tall (the
-    minimum touch target) inside the 32px reply bar, so it overhangs the
-    bar 4px top and bottom. The 32px bar is pinned by
-    tests/test_reply_cards.py, so that single parent/child pair is
-    tolerated here rather than fixed by growing the bar.
 
 Run: xvfb-run -a python tests/test_uix_layout_overflow.py
 """
@@ -42,13 +37,12 @@ os.chdir(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from kivy.clock import Clock  # noqa: E402
 from kivy.core.window import Window  # noqa: E402
 from kivy.uix.scrollview import ScrollView  # noqa: E402
-from kivymd.uix.button import MDButton  # noqa: E402
 from kivymd.uix.textfield import MDTextField  # noqa: E402
 from kivy_client import sHadesClientApp  # noqa: E402
 
 SCREENS = ["connect", "onboarding", "main", "profile", "config",
            "site_editor", "server_config"]
-DRAWER_IDS = ("left_sidebar", "right_sidebar")
+DRAWER_IDS = ("left_sidebar", "right_sidebar", "drawer_scrim")
 TOL = 1.0
 
 
@@ -134,11 +128,6 @@ class OverflowProbe(sHadesClientApp):
     def scan(self, screen):
         over, lap = [], []
         in_drawer = make_in_drawer(screen)
-        # The 32px reply bar (pinned by test_reply_cards.py) holds a
-        # 40px cancel button; that one pair is a known tolerated
-        # overhang -- see the module docstring.
-        reply_bar = screen.ids.get("reply_bar")
-
         def walk(w, parent):
             if w is not screen and invisible(w):
                 return
@@ -146,9 +135,7 @@ class OverflowProbe(sHadesClientApp):
                 if (w.width > 0 and w.height > 0
                         and not has_zero_ancestor(w)
                         and not isinstance(parent, MDTextField)
-                        and not isinstance(parent, ScrollView)
-                        and not (reply_bar is not None and parent == reply_bar
-                                 and isinstance(w, MDButton))):
+                        and not isinstance(parent, ScrollView)):
                     px, py, px2, py2 = wrect(parent)
                     x, y, x2, y2 = wrect(w)
                     if (x < px - TOL or y < py - TOL

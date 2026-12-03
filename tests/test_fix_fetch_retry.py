@@ -75,7 +75,7 @@ class FakeLink:
         self.calls = {}  # path -> count
         self.status = None  # _check_dead: None means "not known dead"
 
-    def request(self, path, data=None):
+    def request(self, path, data=None, **options):
         self.calls[path] = self.calls.get(path, 0) + 1
         n = self.calls[path]
         if path == "/api/messages":

@@ -17,7 +17,7 @@ icon.filename = icon_512.png
 # buildozer that honors it.
 android.window_soft_input_mode = adjustResize
 
-version = 0.36.25
+version = 0.36.26
 # Bump version on every android-facing fix so the installed build can be
 # verified on-device (Settings > Apps > sHades) without adb.
 # wasmtime runs the micron applet sandbox on-device (applet_bridge.py).
@@ -72,7 +72,7 @@ requirements = python3,kivy,kivymd==2.0.0,pillow==12.2.0,qrcode==8.2,materialyou
 # carries libopus.so") refuses any APK without it.
 orientation = portrait
 fullscreen = 0
-android.permissions = INTERNET,ACCESS_NETWORK_STATE,READ_EXTERNAL_STORAGE,WRITE_EXTERNAL_STORAGE,CAMERA,RECORD_AUDIO,MODIFY_AUDIO_SETTINGS
+android.permissions = INTERNET,ACCESS_NETWORK_STATE,READ_EXTERNAL_STORAGE,WRITE_EXTERNAL_STORAGE,CAMERA,REQUEST_INSTALL_PACKAGES,RECORD_AUDIO,MODIFY_AUDIO_SETTINGS
 android.api = 33
 # minapi must equal ndk_api: p4a (develop) refuses --minsdk != the API the
 # dist was compiled against ("You must pass --allow-minsdk-ndkapi-mismatch",

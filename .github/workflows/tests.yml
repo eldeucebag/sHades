@@ -83,6 +83,7 @@ jobs:
           # (kivy_client import needs kivy+pillow = this job's env)
           xvfb-run -a python tests/test_update_meta.py
           xvfb-run -a python tests/test_client_regressions.py
+          xvfb-run -a python tests/test_client_update.py
           xvfb-run -a python tests/test_embed_features.py
           xvfb-run -a python tests/test_embed_layout.py
           xvfb-run -a python tests/test_pfp_crop.py

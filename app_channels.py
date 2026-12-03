@@ -109,7 +109,7 @@ class ChannelsMixin:
         grid = main.ids.channel_grid
         btn = ChannelButton(channel_name=name,
                             selected=name == main._current_channel)
-        btn.bind(on_press=lambda inst: self._switch_channel(name))
+        btn.bind(on_release=lambda inst: self._switch_channel(name) if not inst._dragging else None)
         # task 7: build in server order. channels/list carries position;
         # Kivy layouts fill rows in reversed-children order, so the child
         # index of visual row i is (visible_count - i). Insert into the

@@ -9,7 +9,6 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 from kivy.clock import Clock  # noqa: E402
 from kivy.core.window import Window  # noqa: E402
 from kivy.metrics import dp  # noqa: E402
-from kivy.uix.widget import Widget  # noqa: E402
 from kivy_client import sHadesClientApp  # noqa: E402
 
 
@@ -59,54 +58,34 @@ class LayoutProbe(sHadesClientApp):
         main = self.root.get_screen("main")
         self.check(main.ids.left_sidebar.width <= main.width * 0.8 + 1,
                    "channel drawer leaves a visible chat edge")
-        self.check(main.ids.msg_input.height <= dp(40) + 1,
-                   "composer stays inside its toolbar")
+        header = main.ids.chat_header
+        self.check(main.ids.channel_header.width >= dp(120),
+                   "channel title has room on a 360dp screen")
+        for key in ("channels_toggle", "chat_search", "people_toggle"):
+            button = main.ids[key]
+            self.check(button.width >= dp(48) and button.height >= dp(48)
+                       and header.x <= button.x and button.right <= header.right,
+                       "%s fits the header at a 48dp touch target" % key)
 
-        # ---- task 9 composer geometry (additive, tay's file) ----
-        def walk(w):
-            yield w
-            for c in w.children:
-                yield from walk(c)
-        bar = main.ids.msg_input.parent
-        self.check(abs(bar.height - dp(56)) <= 1,
-                   "composer bar grew to hold the pfp (got %r)" % bar.height)
-        pfp = main.ids.composer_pfp
-        self.check(pfp is not None and pfp.width == dp(42),
-                   "composer pfp occupies the rail slot (got " +
-                   repr(None if pfp is None else (pfp.width, pfp.height)) + ")")
+        bar = main.ids.composer_bar
         field = main.ids.msg_input
-        helper_ok = getattr(field, "helper_text_mode", "") == "persistent"
-        self.check(helper_ok, "attach-progress helper line stays visible")
+        pfp = main.ids.composer_pfp
         holder = main.ids.composer_pfp_holder
+        attach = main.ids.attach_btn
+        send = main.ids.send_btn
+        self.check(field.height >= dp(48) and field.height <= bar.height - dp(16) + 1,
+                   "composer field stays inside its toolbar")
         self.check(pfp.x >= bar.x and pfp.right <= holder.right
                    and pfp.y >= bar.y and pfp.top <= bar.top,
-                   "pfp stays inside the bar")
-        flat = None
-        for w in walk(bar):
-            if isinstance(w, Widget) and w is not bar and w.width == dp(38):
-                flat = w
-                break
-        self.check(flat is not None and flat.x < field.x,
-                   "flat '+' extension sits left of the field")
-        self.check(flat is not None and pfp.x < flat.x < field.x,
-                   "composer order: pfp, flat '+', field (got %s)" %
-                   repr((None if pfp is None else pfp.x,
-                         None if flat is None else flat.x, field.x)))
-        # v0.32 (tay device note): the plate must match the field
-        # height and the '+' glyph must live INSIDE the plate (an
-        # unbound Label defaults to a 100x100 box and its glyph
-        # floats past the plate edge).
-        self.check(flat is not None
-                   and abs(flat.height - field.height) <= 1,
-                   "attach plate matches the field height (got %r)"
-                   % (None if flat is None else flat.height))
-        glyph = None if flat is None else flat.children[0]
-        self.check(glyph is not None
-                   and glyph.x >= flat.x - 1
-                   and glyph.right <= flat.right + 1
-                   and glyph.y >= flat.y - 1
-                   and glyph.top <= flat.top + 1,
-                   "attach '+' glyph stays inside its plate")
+                   "profile avatar stays inside the composer")
+        self.check(holder.right <= attach.x and attach.right <= field.x
+                   and field.right <= send.x and send.right <= bar.right,
+                   "profile, attachment, message field, and send fit without overlap")
+        self.check(all(w.width >= dp(48) and w.height >= dp(48)
+                       for w in (holder, attach, send)),
+                   "composer actions meet the 48dp touch target")
+        self.check(field.helper_text_mode == "persistent",
+                   "attach-progress helper line stays visible")
 
         # ---- v0.32: drawers are overlay windows on one body ----
         # (kivy ids return WeakProxy handles: compare with ==, never is)
@@ -163,8 +142,40 @@ class LayoutProbe(sHadesClientApp):
         self.check(drawer.width >= overlay_width
                    and drawer.x >= 0 and drawer.right >= pfp.x,
                    "open drawer covers the composer rail")
-        main.left_open = False
+        scrim = main.ids.drawer_scrim
+        self.check(scrim.opacity > 0 and not scrim.disabled,
+                   "phone drawer dims the chat and intercepts outside taps")
+        scrim.dispatch("on_release")
+        self.check(not main.left_open and not main.right_open,
+                   "tapping outside closes the drawer")
+        Window.size = (1024, 768)
+        main.left_open = True
+        Clock.schedule_once(self.check_wide_chat, 0.6)
 
+    def check_wide_chat(self, dt):
+        main = self.root.get_screen("main")
+        drawer = main.ids.left_sidebar
+        chat = main.ids.chat_screen
+        self.check(chat.x >= drawer.right - 1 and chat.width + drawer.width <= main.width + 1,
+                   "desktop drawer leaves a fully visible, interactive chat column")
+        self.check(not main.ids.drawer_scrim.opacity, "desktop chat has no modal scrim")
+        field = main.ids.msg_input
+        field.text = "general draft"
+        self._activate_composer_draft(main, ("hub", "general"), ("hub", "lounge"))
+        self.check(field.text == "", "switching channels opens the destination draft")
+        field.text = "lounge draft"
+        self._activate_composer_draft(main, ("hub", "lounge"), ("hub", "general"))
+        self.check(field.text == "general draft", "returning to a channel restores its draft")
+        field.text = ""
+        main.channel_mode = "site"
+        self.check(not main.ids.composer_bar.opacity and main.ids.composer_bar.disabled,
+                   "Micron pages have no chat composer")
+        main.channel_mode = "term"
+        self.check(main.ids.composer_bar.opacity and main.ids.attach_btn.disabled,
+                   "console mode keeps input and disables attachments")
+        main.channel_mode = "chat"
+        main.close_drawers()
+        Window.size = (360, 640)
         self.root.current = "config"
         Clock.schedule_once(self.check_config, 0.3)
 

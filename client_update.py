@@ -2,18 +2,13 @@
 """P11 arrow 5: the CLIENT updater. The one file that talks HTTPS on the
 client, and only toward the release host for its own APK.
 
-Flow: the server's whoami payload carries guild.app_version (what the
-server runs) and guild.update_channel (its toggle). The client decides
-update_decision() -> if newer, the kv strip shows -> the user consents
--> download_with_dm() runs the system DownloadManager (the bytes land
-in public Downloads, MediaStore-backed) -> the sha gate compares against
-the release's .sha256 companion -> install_intent() hands the file to
-the package installer. No update path touches the protocol surfaces.
-
-Lanes: dm/installer/fetch arrive as arguments (shims), so every leg is
-provable without jnius or a device.
+GitHub hosts the APK and its checksum. Android's DownloadManager stages
+the APK, and the installer receives a read grant for the verified content
+URI. Guild communication uses the separate Reticulum protocol.
 """
 import hashlib
+import os
+import time
 import re
 import urllib.request
 
@@ -113,81 +108,100 @@ def parse_sha_file(body):
     raise HttpError("sha companion body carries no digest")
 
 
-def download_with_dm(apk_url, apk_name, sha_hex,
-                     dm=None, fetcher=fetch, sha_bytes=None):
-    """The system DownloadManager: enqueue + wait + dig out the bytes.
-    `dm` is the seam (a shim in lanes; the jnius DownloadManager in
-    prod); `sha_bytes` lets a lane hand the bytes straight over. The
-    sha gate refuses BEFORE anything install-shaped happens."""
-    if sha_bytes is None:
+def _check_sha(digest, expected):
+    if digest.lower() != (expected or "").lower():
+        raise HttpError("downloaded APK checksum does not match the release")
+
+
+def _android_activity(autoclass):
+    return autoclass("org.kivy.android.PythonActivity").mActivity
+
+
+def download_with_dm(apk_url, apk_name, sha_hex, dm=None, sha_bytes=None):
+    """Return a verified content URI, or verify bytes passed by a test caller."""
+    if sha_bytes is not None:
+        _check_sha(hashlib.sha256(sha_bytes).hexdigest(), sha_hex)
+        return sha_bytes
+
+    download_id = None
+    try:
+        from jnius import autoclass, cast
+
+        Uri = autoclass("android.net.Uri")
+        Manager = autoclass("android.app.DownloadManager")
+        Request = autoclass("android.app.DownloadManager$Request")
+        Query = autoclass("android.app.DownloadManager$Query")
         if dm is None:
-            raise HttpError("no DownloadManager and no lane bytes")
+            Context = autoclass("android.content.Context")
+            service = _android_activity(autoclass).getSystemService(Context.DOWNLOAD_SERVICE)
+            dm = cast("android.app.DownloadManager", service)
+        request = Request(Uri.parse(apk_url))
+        request.setTitle(apk_name)
+        request.setMimeType("application/vnd.android.package-archive")
+        download_id = dm.enqueue(request)
+        query = Query().setFilterById([download_id])
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            cursor = dm.query(query)
+            try:
+                status = (cursor.getInt(cursor.getColumnIndexOrThrow(Manager.COLUMN_STATUS))
+                          if cursor.moveToFirst() else None)
+                if status == Manager.STATUS_FAILED:
+                    reason = cursor.getInt(cursor.getColumnIndexOrThrow(Manager.COLUMN_REASON))
+                    raise HttpError("Android APK download failed (reason %s)" % reason)
+            finally:
+                cursor.close()
+            if status == Manager.STATUS_SUCCESSFUL:
+                break
+            time.sleep(1)
+        else:
+            raise HttpError("Android APK download timed out")
+
+        descriptor = dm.openDownloadedFile(download_id)
         try:
-            from jnius import autoclass
-            env = autoclass("android.os.Environment")
-            req = dm.Request(apk_url)
-            req.setDestinationInExternalPublicDir(
-                env.DIRECTORY_DOWNLOADS, apk_name)
-            req.setTitle("sHades " + apk_name.split("-", 1)[-1])
-            req.setMimeType("application/vnd.android.package-archive")
-            req.setNotificationVisibility(req.VISIBILITY_VISIBLE_NOTIFY_DOWNLOADED)
-            sid = dm.enqueue(req)
-            q = autoclass("android.app.DownloadManager").Query()
-            q.setFilterById(sid)
-            import time
-            for _ in range(120):
-                cur = dm.query(q)
-                if cur.moveToFirst():
-                    st = cur.getInt(cur.getColumnIndex(
-                        "status"))
-                    if st == dm.STATUS_SUCCESSFUL:
-                        break
-                    if st == dm.STATUS_FAILED:
-                        raise HttpError("DownloadManager failed the apk")
-                time.sleep(1.0)
-            else:
-                raise HttpError("DownloadManager timed out")
-            opened = dm.openDownloadedFile(sid)
-            sha_bytes = opened.openInputStream().readBytes()
-        except HttpError:
+            fd = descriptor.detachFd()
+        finally:
+            descriptor.close()
+        with os.fdopen(fd, "rb") as stream:
+            _check_sha(hashlib.file_digest(stream, "sha256").hexdigest(), sha_hex)
+        uri = dm.getUriForDownloadedFile(download_id)
+        if uri is None or uri.getScheme() != "content":
+            raise HttpError("Android did not return a readable APK URI")
+        return uri
+    except Exception as exc:
+        if download_id is not None:
+            try:
+                dm.remove([download_id])
+            except Exception:
+                pass
+        if isinstance(exc, HttpError):
             raise
-        except Exception as e:
-            raise HttpError("download leg failed: %s" % e)
-    got = hashlib.sha256(sha_bytes).hexdigest()
-    if got.lower() != (sha_hex or "").lower():
-        raise HttpError("downloaded apk sha disagrees with the release "
-                        ".sha256 (%s != %s)" % (got[:12], sha_hex[:12]))
-    return sha_bytes
+        raise HttpError("download failed: %s" % exc) from exc
 
 
-def install_intent(local_path, apk_name,
-                   installer=None, activity=None):
-    """Hand the downloaded apk to the package installer. The PROD leg
-    writes the cached bytes into the app's own files dir (a file:// uri
-    from app-private storage is what the debug installer accepts) and
-    fires ACTION_VIEW with the apk mime. Lanes pass `installer` and
-    assert the args."""
+def install_intent(apk_uri, apk_name, installer=None, activity=None):
+    """Open the package installer with temporary access to the verified APK."""
+    mime = "application/vnd.android.package-archive"
     if installer is not None:
-        return installer(local_path, "application/vnd.android."
-                                     "package-archive")
+        return installer(apk_uri, mime)
     try:
         from jnius import autoclass
         Intent = autoclass("android.content.Intent")
         Uri = autoclass("android.net.Uri")
-        act = activity
-        if act is None:
-            act = autoclass(
-                "org.kivy.android.PythonActivity").mActivity
+        act = activity if activity is not None else _android_activity(autoclass)
+        if not act.getPackageManager().canRequestPackageInstalls():
+            Settings = autoclass("android.provider.Settings")
+            intent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES)
+            intent.setData(Uri.parse("package:" + act.getPackageName()))
+            act.startActivity(intent)
+            return False
         intent = Intent(Intent.ACTION_VIEW)
-        intent.setDataAndType(Uri.parse("file://" + str(local_path)),
-                              "application/vnd.android.package-archive")
-        intent.addFlags(0x10000000)  # FLAG_ACTIVITY_NEW_TASK
+        intent.setDataAndType(apk_uri, mime)
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         act.startActivity(intent)
         return True
-    except HttpError:
-        raise
-    except Exception as e:
-        raise HttpError("install leg failed: %s" % e)
+    except Exception as exc:
+        raise HttpError("installer handoff failed: %s" % exc) from exc
 
 
 def save_candidate(bytes_, apk_name, dest_dir, writer=None):

@@ -23,6 +23,7 @@ Run: /usr/bin/python tests/test_client_regressions.py
 import os
 import sys
 import time
+import threading
 
 # Use the real SDL window on DISPLAY (including CI's Xvfb).
 
@@ -345,6 +346,30 @@ def test_stream_lifecycle():
           app2.unsubscribed and app2._stream_cid is None,
           (repr(app2.unsubscribed), repr(app2._stream_cid)))
 
+    # A slow unsubscribe must finish before the next subscribe is sent.
+    app_race = _StreamApp()
+    race_api = app_race.guild_api
+    unsub_started = threading.Event()
+    release_unsub = threading.Event()
+
+    def slow_unsubscribe():
+        unsub_started.set()
+        release_unsub.wait(2)
+        return {"ok": 1}
+
+    race_api.stream_unsubscribe = slow_unsubscribe
+    app_race._start_streamer()
+    try:
+        assert unsub_started.wait(1), "unsubscribe did not reach the worker"
+        app_race._switch_channel("lounge")
+        assert not app_race.subscribe_calls, app_race.subscribe_calls
+    finally:
+        release_unsub.set()
+    ok = tick_until(app_race, lambda: app_race._stream_cursor == 7)
+    check("slow unsubscribe cannot race the replacement subscription",
+          ok and app_race.subscribe_calls == [(app_race._channels["lounge"], None)],
+          app_race.subscribe_calls)
+
     # 3. keepalive 409 -> resubscribe FROM THE WATERMARK (gap replays).
     app3 = _StreamApp()
     app3._stream_cid = app3._channels["general"]
@@ -371,6 +396,41 @@ def test_stream_lifecycle():
     check("keepalive advances the cursor on raced events",
           app4._stream_cursor == 9 and app4.fetched == "general",
           (repr(app4._stream_cursor), repr(app4.fetched)))
+
+    # A terminal must subscribe before opening its session, and ticket
+    # payloads arrive on poll after the console input is acknowledged.
+    terminal_id = "t" + "0" * 31
+    term = _StreamApp(kinds={terminal_id: "term"})
+    term._channels["console"] = terminal_id
+    lines = []
+    statuses = []
+    term._set_status = statuses.append
+
+    def send(session, text):
+        lines.append((session, text))
+        term.poll_script.append({
+            "ok": 1, "channel": terminal_id, "cursor": 8, "events": [
+                {"seq": 8, "kind": "term_data",
+                 "data": {"session": session, "text": "console result"}}]})
+        return {"ok": 1}
+
+    term.guild_api.term_open = lambda cid: {"ok": 1, "session": "local"}
+    term.guild_api.term_data = send
+    term._switch_channel("console")
+    ok = tick_until(term, lambda: term._term_sessions.get(terminal_id) == "local")
+    check("terminal subscribes before establishing its Reticulum session",
+          ok and term.subscribe_calls == [(terminal_id, None)], term.subscribe_calls)
+
+    output = []
+    term._term_page.append = output.append
+    term._send_term_input("help")
+    ok = tick_until(term, lambda: "console result" in output)
+    check("terminal sends once and renders the polled output",
+          ok and lines == [("local", "help\n")] and not statuses,
+          (lines, output, statuses))
+    term._apply_stream_events([{"kind": "term_data",
+                                "data": {"session": "other", "text": "other"}}])
+    check("terminal ignores another session's output", "other" not in output)
 
     # 5. keepalive start is idempotent (one interval, not two).
     app5 = _StreamApp()
@@ -420,6 +480,7 @@ def test_ticket_push():
     handle = kc.sHadesClientApp._handle_stream_frame
 
     app = _TicketApp()
+    app._stream_cid = app._channels["ticket-ch"]
     handle(app, {"k": "stream", "ticket": True,
                  "channel": "t" + "0" * 31, "seq": 9})
     ok = tick_until(lambda: app.fetched)
@@ -439,6 +500,127 @@ def test_ticket_push():
           app2.applied == [ev] and app2._stream_cursor == 11
           and not app2.fetched,
           (repr(app2.applied), repr(app2.fetched)))
+
+
+def test_reestablish_unresponsive_link_on_worker():
+    from kivy.clock import Clock
+
+    class Link:
+        status = kc.RNS.Link.ACTIVE
+
+        def teardown(self):
+            self.status = kc.RNS.Link.CLOSED
+
+        def set_packet_callback(self, callback):
+            self.callback = callback
+
+    app = _StubApp()
+    old, fresh = Link(), Link()
+    app.guild_node_hash = "ab" * 16
+    app.link = old
+    app._unresponsive_link = old
+    working = threading.Event()
+    release = threading.Event()
+    threads = []
+
+    def establish():
+        threads.append(threading.current_thread())
+        working.set()
+        release.wait(2)
+        return fresh
+
+    app._establish_guild_link = establish
+    app._update_mesh = lambda: None
+    app._start_streamer = lambda: None
+    app._do_reestablish()
+    try:
+        assert working.wait(1), "replacement did not reach the worker"
+        assert app.link is old
+        assert len(threads) == 1 and threads[0] is not threading.current_thread()
+    finally:
+        release.set()
+    for _ in range(60):
+        Clock.tick()
+        if app.link is fresh:
+            break
+    check("an unresponsive ACTIVE link is replaced off the UI thread",
+          app.link is fresh and app.guild_api.link is fresh
+          and old.status == kc.RNS.Link.CLOSED)
+
+
+def test_native_request_receipts():
+    from types import SimpleNamespace
+
+    class Link:
+        def __init__(self):
+            self.calls = []
+            self.reply = True
+
+        def request(self, path, *, data, timeout, response_callback, failed_callback):
+            self.calls.append((path, data, timeout))
+            if isinstance(self.reply, bool):
+                return self.reply
+            if self.reply is None:
+                receipt = SimpleNamespace(response=None, status=kc.RNS.RequestReceipt.FAILED)
+                failed_callback(receipt)
+                return receipt
+            receipt = SimpleNamespace(response=self.reply)
+            response_callback(receipt)
+            return receipt
+
+    link = Link()
+    api = kc.GuildAPI(None, link)
+    result = api.post_v1("channel", "one post")
+    check("a write with no response receipt is sent exactly once",
+          len(link.calls) == 1 and not result["ok"] and result["unconfirmed"], result)
+    check("Reticulum receives the post deadline", link.calls[0][2] == 30)
+
+    link.reply = b'{"ok":1}'
+    check("a completed receipt returns the decoded response",
+          api._request_json("/api/v1/test", {}) == {"ok": 1})
+    link.reply = b'[]'
+    check("a non-object response is reported to the caller",
+          not api._request_json("/api/v1/test", {})["ok"])
+    link.reply = None
+    started = time.monotonic()
+    failure = api._request_json("/api/v1/test", {}, timeout=2)
+    check("a failed receipt returns before the local deadline",
+          failure.get("receipt_state") == "0" and time.monotonic() - started < 1,
+          failure)
+
+
+def test_site_get_all():
+    import base64
+
+    api = kc.GuildAPI(None, None)
+    data = "Micron page 🎨 with media".encode()
+    calls = []
+
+    def site_get(channel, path, offset):
+        calls.append(offset)
+        chunk = data[offset:offset + 14]
+        return {"ok": 1, "offset": offset, "total": len(data),
+                "eof": offset + len(chunk) == len(data), "can_edit": True,
+                "data_b64": base64.b64encode(chunk).decode("ascii")}
+
+    api.site_get = site_get
+    result = api.site_get_all("site", "/index.mu")
+    check("Micron resources assemble before UTF-8 decoding",
+          calls == [0, 14] and result == {"ok": 1, "data": data, "can_edit": True},
+          result)
+
+    def wrong_offset(channel, path, offset):
+        return dict(site_get(channel, path, offset), offset=0)
+
+    api.site_get = wrong_offset
+    result = api.site_get_all("site", "/index.mu")
+    check("out-of-order site slices never return partial bytes",
+          not result["ok"] and "data" not in result, result)
+
+    missing = {"ok": 0, "error": "resource not found", "can_edit": True}
+    api.site_get = lambda *args, **kwargs: missing
+    check("missing pages keep the edit permission returned by the guild",
+          api.site_get_all("site", "/index.mu") == missing)
 
 
 def test_blobs_put_mobile_receipts():
@@ -537,6 +719,27 @@ def test_blobs_put_mobile_receipts():
           not up2.get("ok") and up2.get("phase") == "chunk@0"
           and n_inits == 2 and n_chunks == 2,
           (up2.get("phase"), up2.get("error"), n_inits, n_chunks))
+
+    # The first staging session expires after it accepted a full chunk.
+    api_restart = _ScriptedApi()
+    handles = iter(("expired", "fresh"))
+    chunks = []
+
+    def restart_chunk(path, data):
+        upload_id, offset = data["upload_id"], data["offset"]
+        chunks.append((upload_id, offset))
+        if upload_id == "expired" and offset:
+            return {"ok": 0, "error": "unknown upload_id"}
+        return chunk_acks(path, data)
+
+    api_restart.script = [
+        ("/api/v1/blobs/put/init", lambda p, d: init_resp(next(handles), 4)(p, d)),
+        ("/api/v1/blobs/put/chunk", restart_chunk),
+        ("/api/v1/blobs/put/finish", {"ok": 1})]
+    result = api_restart.blobs_put("f.txt", "text/plain", b"abcdefgh")
+    check("an expired upload starts the new staging session at byte zero",
+          result["ok"] and chunks == [("expired", 0), ("expired", 4),
+                                      ("fresh", 0), ("fresh", 4)], chunks)
 
     # ---- path (c): persistent timeout dies bounded, phase reported -----
     api3 = _ScriptedApi()
@@ -924,6 +1127,18 @@ def test_send_failure_restores_compose():
               and "send failed:" in app4.statuses[-1], app4.statuses)
         check("the uploader raise clears _up_active",
               app4._up_active is False, app4._up_active)
+
+        del kc.Clock.scheduled[:]
+        app5 = _App()
+        app5.guild_api = _Api("raise")
+        inp5 = app5.root.get_screen("main").ids.msg_input
+        inp5.text = "first text"
+        app5.send_message()
+        inp5.text = "next draft"
+        _flush()
+        check("a delayed send failure preserves text typed after tapping send",
+              inp5.text == "first text\n\nnext draft" and bool(app5.composer_feedback),
+              inp5.text)
     finally:
         kc.Clock = real_clock
         kc.threading = real_kc_threading
@@ -993,6 +1208,9 @@ def main():
                test_attachment_kind_classifier,
                test_stream_lifecycle,
                test_ticket_push,
+               test_reestablish_unresponsive_link_on_worker,
+               test_native_request_receipts,
+               test_site_get_all,
                test_blobs_put_mobile_receipts,
                test_admin_panel_not_blocking,
                test_roles_popup_not_blocking,

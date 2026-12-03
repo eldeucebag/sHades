@@ -51,39 +51,40 @@ class StreamMixin:
         Clock.schedule_once(bootstrap, 0)
 
     def _start_streamer(self):
-        """Establish (or re-establish) the stream subscription on the link.
+        """Queue the latest channel selection on the Kivy thread."""
+        self._stream_generation += 1
+        self._sync_stream_subscription()
 
-        v0.31 truth: the server binds the channel AT SUBSCRIBE TIME and
-        replaces the binding on every call (one subscription per link,
-        api_v1_stream_subscribe) -- pointing _stream_cid alone changes
-        nothing on the wire. Callers:
-
-        - connect / guild-link attach: prime the entry channel;
-        - _switch_channel: re-point at the newly opened channel, letting
-          the server replace the binding;
-        - keepalive self-heal: after SUB_TTL_S of quiet the subscription
-          is purged server-side; the 45s keepalive sees {ok: 0, code:
-          409} and calls this again. _stream_cursor still holds the
-          watermark then, so the subscribe replays the gap from the
-          event log instead of jumping to head.
-
-        Setting the cursor here follows the same rule as upload offsets:
-        a subscribe with a kept cursor cannot lose or double-deliver
-        what the push path already rendered (render dedupes by msg_id).
-        """
-        if not self.guild_api or not self._stream_cid:
+    def _sync_stream_subscription(self):
+        api = self.guild_api
+        if api is None or self._stream_subscribing:
             return
-        try:
-            res = self.guild_api.stream_subscribe(
-                self._stream_cid, cursor=self._stream_cursor)
-            if res.get("ok"):
+        generation = self._stream_generation
+        cid, cursor = self._stream_cid, self._stream_cursor
+        self._stream_subscribing = True
+
+        def finish(result):
+            self._stream_subscribing = False
+            if generation != self._stream_generation or api is not self.guild_api:
+                self._sync_stream_subscription()
+            elif cid and result.get("ok"):
                 if self._stream_cursor is None:
-                    self._stream_cursor = res.get("seq", 0)
-            else:
-                self._stream_cursor = None
-        except Exception as e:
-            print("stream subscribe failed:", repr(e))
-            self._stream_cursor = None
+                    self._stream_cursor = result.get("seq", 0)
+                if self._channel_kind(cid) == "term":
+                    self._start_term_session(cid)
+
+        def work():
+            try:
+                if cid is None:
+                    result = api.stream_unsubscribe()
+                else:
+                    result = api.stream_subscribe(cid, cursor=cursor)
+            except Exception as e:
+                dlog("stream subscription failed: %r" % (e,))
+                result = {}
+            Clock.schedule_once(lambda dt: finish(result), 0)
+
+        threading.Thread(target=work, daemon=True).start()
 
     def _start_stream_keepalive(self):
         """v0.31: keep the stream subscription alive through quiet minutes.
@@ -106,49 +107,59 @@ class StreamMixin:
             self._stream_tick, 45)
 
     def _stream_tick(self, dt):
-        # the network call goes on a thread; the tick itself is instant
-        threading.Thread(target=self._stream_keepalive_once,
-                         daemon=True).start()
+        if getattr(self, "_stream_polling", False):
+            self._stream_poll_again = True
+            return
+        self._stream_polling = True
+
+        def done(dt):
+            self._stream_polling = False
+            if getattr(self, "_stream_poll_again", False):
+                self._stream_poll_again = False
+                self._stream_tick(dt)
+
+        def work():
+            try:
+                self._stream_keepalive_once()
+            finally:
+                Clock.schedule_once(done, 0)
+        threading.Thread(target=work, daemon=True).start()
 
     def _stream_keepalive_once(self):
         api = self.guild_api
-        if not api or not self._stream_cid:
+        cid = self._stream_cid
+        if api is None or cid is None or self._stream_subscribing:
             return
+        generation = self._stream_generation
+        cursor = self._stream_cursor
         try:
-            res = api.stream_poll(cursor=self._stream_cursor, timeout_s=0)
+            res = api.stream_poll(cursor=cursor, timeout_s=0)
         except Exception:
-            self._ka_miss()
-            return
-        if res.get("ok"):
-            self._ka_fail = 0
-            self._stream_cursor = res.get("cursor", self._stream_cursor)
-            events = res.get("events") or []
-            if events:
-                # a quiet-channel poll can win a race with the push; the
-                # application is idempotent (render dedupes by msg_id)
-                self._apply_stream_events(events)
-        elif res.get("code") == 409:
-            # subscription expired (two quiet minutes): re-subscribe from
-            # the watermark so the TTL-eaten gap replays
-            Clock.schedule_once(lambda dt: self._start_streamer(), 0)
-        else:
-            # v0.31.2 zombie detection: a non-ok poll that is NOT the 409
-            # subscribe-expiry is a dead-or-zombie link. One miss stays a
-            # miss (uploads can legitimately tie up a link); two in a row
-            # through the 45s keepalive = the link no longer answers.
-            self._ka_miss()
+            res = {}
 
-    def _release_stream(self):
-        """Drop this link's stream subscription: switching to a push-less
-        channel kind (site/term) releases the one-subscription-per-link
-        slot instead of letting the old channel flow into the void."""
-        api = self.guild_api
-        if not api:
-            return
-        try:
-            api.stream_unsubscribe()
-        except Exception as e:
-            dlog("stream unsubscribe failed: %r" % (e,))
+        def finish(dt):
+            if (api is not self.guild_api or cid != self._stream_cid
+                    or generation != self._stream_generation
+                    or res.get("channel", cid) != cid):
+                return
+            if res.get("ok"):
+                self._ka_fail = 0
+                seen = self._stream_cursor or 0
+                next_cursor = res.get("cursor")
+                if isinstance(next_cursor, int):
+                    self._stream_cursor = max(seen, next_cursor)
+                if res.get("reset"):
+                    self._resync_stream_channel()
+                elif res.get("events"):
+                    events = [event for event in res["events"]
+                              if event.get("seq", seen + 1) > seen]
+                    self._apply_stream_events(events)
+            elif res.get("code") == 409:
+                self._start_streamer()
+            elif res.get("code") != 403:
+                self._ka_miss()
+
+        Clock.schedule_once(finish, 0)
 
     def _resync_stream_channel(self):
         """Fetch the subscribed channel's history after a gap/reset."""
@@ -184,13 +195,24 @@ class StreamMixin:
                 return
             if frame.get("k") != "stream":
                 return
-            self._handle_stream_frame(frame)
+            api = self.guild_api
+
+            def apply(dt):
+                if api is self.guild_api:
+                    try:
+                        self._handle_stream_frame(frame)
+                    except Exception as e:
+                        dlog("push frame failed: %r" % (e,))
+            Clock.schedule_once(apply, 0)
         except Exception as e:
             print("push frame failed:", repr(e))
 
     def _handle_stream_frame(self, frame):
         """v0.31: the push-receive path, split out of the raw callback so
         frame handling is directly testable."""
+        channel = frame.get("channel")
+        if channel is not None and channel != self._stream_cid:
+            return
         if frame.get("reset"):
             # replay window rotated past our cursor: resync
             self._stream_cursor = None
@@ -198,13 +220,18 @@ class StreamMixin:
                 lambda dt: self._resync_stream_channel(), 0)
             return
         if frame.get("ticket"):
+            if channel and self._channel_kind(channel) == "term":
+                if self._term_sessions.get(channel):
+                    self._stream_tick(0)
+                return
             # ticket push (v0.31): the frame carries seq + refs only, so
             # no MTU ceiling exists above it. Pull the delta now through
             # the resource path -- the same path poll and history use --
             # instead of receiving bodies that can overflow the packet.
-            self._stream_cursor = frame.get("seq", self._stream_cursor)
-            cid = frame.get("channel")
-            Clock.schedule_once(lambda dt: self._ticket_pull(cid), 0)
+            seq = frame.get("seq")
+            if isinstance(seq, int):
+                self._stream_cursor = max(self._stream_cursor or 0, seq)
+            self._ticket_pull(channel)
             events = frame.get("events") or []
             if events:                     # legacy frame: still applies
                 self._apply_stream_events(events)
@@ -289,15 +316,12 @@ class StreamMixin:
                         pass
                 Clock.schedule_once(apply_del, 0)
             elif kind == "term_data":
-                # console output (server-sanitised); "clear" wipes the buffer
-                def apply_term(dt):
-                    if not self._term_page:
-                        return
+                page = self._term_page
+                if page and data.get("session") == self._term_sessions.get(cid):
                     if data.get("clear"):
-                        self._term_page.clear()
-                    elif data.get("text"):
-                        self._term_page.append(data["text"])
-                Clock.schedule_once(apply_term, 0)
+                        page.clear()
+                    if data.get("text"):
+                        page.append(data["text"])
             elif kind == "channels_changed":
                 # v0.28: channel create/rename/topic arrive as pushes; the
                 # 3s state poller that used to notice them is deleted.
@@ -353,48 +377,81 @@ class StreamMixin:
             self._msg_widgets.clear()
             page = TermPage()
             self._term_page = page
-            page.append("(connecting to the guild console…)\n")
+            if self._term_sessions.get(cid):
+                page.append("(guild console session resumed)\n")
+            else:
+                page.append("(connecting to the guild console…)\n")
             grid.add_widget(page)
         except Exception as e:
             print("term open error:", repr(e))
+
+    def _start_term_session(self, cid):
+        api = self.guild_api
+        page = self._term_page
+        if not api or not page or self._stream_cid != cid:
+            return
         if self._term_sessions.get(cid):
-            return   # session survives channel switches until idle expiry
+            self._stream_tick(0)
+            return
+        if getattr(self, "_term_opening", None) == (api, cid):
+            return
+        self._term_opening = (api, cid)
+
+        def finish(result):
+            if self._term_opening == (api, cid):
+                self._term_opening = None
+            if api is not self.guild_api or self._stream_cid != cid:
+                if result.get("ok"):
+                    threading.Thread(target=api.term_close,
+                                     args=(result["session"],), daemon=True).start()
+                return
+            if result.get("ok"):
+                self._term_sessions[cid] = result["session"]
+                self._term_page.clear()
+                self._stream_tick(0)
+            else:
+                self._set_status("console: %s" % result.get("error", "unknown"))
 
         def work():
             try:
-                res = self.guild_api.term_open(cid)
-            except Exception as e:
-                print("term open failed:", repr(e))
-                res = {"ok": 0, "error": repr(e)}
-            if res.get("ok"):
-                self._term_sessions[cid] = res["session"]
-            else:
-                err = res.get("error", "unknown")
-                Clock.schedule_once(lambda dt: self._set_status(
-                    "console: %s" % err), 0)
+                result = api.term_open(cid)
+            except Exception as exc:
+                result = {"ok": 0, "error": str(exc)}
+            Clock.schedule_once(lambda dt: finish(result), 0)
+
         threading.Thread(target=work, daemon=True).start()
 
     def _send_term_input(self, text):
-        """Send one console line; echo it locally, output rides the stream."""
+        """Send a line once through the active Reticulum console session."""
         cid = self._stream_cid
-        sid = self._term_sessions.get(cid) if cid else None
-        if not sid:
+        sid = self._term_sessions.get(cid)
+        api = self.guild_api
+        if not sid or not api:
             self._set_status("console not connected")
             return
         if self._term_page:
             self._term_page.append("> " + text + "\n")
 
+        def finish(result):
+            if api is not self.guild_api or self._stream_cid != cid:
+                return
+            if result.get("ok"):
+                self._stream_tick(0)
+                return
+            error = result.get("error", "unknown")
+            if error in ("unknown session", "session closed"):
+                if self._term_sessions.get(cid) == sid:
+                    self._term_sessions.pop(cid)
+                self._start_term_session(cid)
+            self._set_status("console: %s" % error)
+
         def work():
             try:
-                res = self.guild_api.term_data(sid, text + "\n")
-                if not res.get("ok"):
-                    err = res.get("error", "unknown")
-                    if err == "unknown session":
-                        self._term_sessions.pop(cid, None)
-                    Clock.schedule_once(lambda dt: self._set_status(
-                        "console: %s" % err), 0)
-            except Exception as e:
-                print("term data failed:", repr(e))
+                result = api.term_data(sid, text + "\n")
+            except Exception as exc:
+                result = {"ok": 0, "error": str(exc)}
+            Clock.schedule_once(lambda dt: finish(result), 0)
+
         threading.Thread(target=work, daemon=True).start()
 
     def _apply_update(self, u):

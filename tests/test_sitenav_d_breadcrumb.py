@@ -8,7 +8,6 @@ updates on every navigation -- forward, Back, Forward, and the error
 page -- and hides when the viewer leaves the site channel. The bar
 itself (geometry, buttons) is covered live by test_sitenav_g_navchrome.
 """
-import base64
 import os
 import sys
 import types
@@ -47,11 +46,10 @@ class FakeApi(object):
     def __init__(self, pages):
         self.pages = pages
 
-    def site_get(self, channel, path, offset=0, length=None):
+    def site_get_all(self, channel, path):
         if path in self.pages:
             return {"ok": True,
-                    "data_b64": base64.b64encode(
-                        self.pages[path].encode()).decode("ascii"),
+                    "data": self.pages[path].encode(),
                     "can_edit": False}
         return {"ok": False, "error": "resource not found",
                 "can_edit": False}

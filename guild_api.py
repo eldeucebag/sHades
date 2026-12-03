@@ -16,6 +16,7 @@ sites in sHadesClientApp (which pass log=dlog).
 import base64
 import json
 import time
+import threading
 
 import RNS
 from RNS.vendor import umsgpack as msgpack
@@ -76,42 +77,62 @@ class GuildAPI:
             return res
         return self._request_once(path, data, timeout)
 
-    def _request_once(self, path, data, timeout=10):
-        if not isinstance(data, dict):
-            data = {}
+    def _exchange(self, path, data, timeout):
+        """Send once and wait for the Reticulum receipt on the calling worker."""
         if self._check_dead():
-            return {"ok": 0, "error": "link dead"}
+            return None, {"ok": 0, "error": "link dead"}
+        finished = threading.Event()
+        deadline = time.monotonic() + timeout
+
+        def conclude(_receipt):
+            finished.set()
+
         try:
-            receipt = self.link.request(path, data=data)
+            receipt = self.link.request(path, data=data, timeout=timeout,
+                                        response_callback=conclude,
+                                        failed_callback=conclude)
         except Exception as e:
-            print("request on link failed: %r" % (e,))
+            self._log("request on link failed: %r" % (e,))
             try:
                 self.on_dead("raise")
             except Exception:
                 pass
-            return {"ok": 0, "error": "link dead"}
-        # link.request() may return a Receipt object (with .response) or
-        # True/False (bool) depending on RNS version. Handle both.
-        if isinstance(receipt, bool):
-            if not receipt:
-                return {"ok": 0, "error": "request failed"}
-            # v0.26: the old fallback RE-ISSUED the same call with empty
-            # data "to poll for a response" -- which double-sent posts
-            # and re-ran side-effecting calls (register, avatar). A bool
-            # receipt carries nothing pollable; report unconfirmed and
-            # let the caller decide.
-            return {"ok": 1, "unconfirmed": True}
-        deadline = time.time() + timeout
-        while (hasattr(receipt, "response")
-               and receipt.response is None
-               and time.time() < deadline):
-            time.sleep(0.05)
-        if not hasattr(receipt, "response") or receipt.response is None:
-            return {"ok": 0, "error": "timeout"}
+            return None, {"ok": 0, "error": "link dead"}
+        if receipt is False:
+            if self._check_dead():
+                return None, {"ok": 0, "error": "link dead"}
+            return None, {"ok": 0, "error": "request failed"}
+        if receipt is True:
+            return None, {"ok": 0, "error": "no response receipt",
+                          "unconfirmed": True}
+        if (hasattr(receipt, "response") and receipt.response is None
+                and getattr(receipt, "status", None) != RNS.RequestReceipt.FAILED):
+            finished.wait(max(0, deadline - time.monotonic()))
+        response = getattr(receipt, "response", None)
+        if response is not None:
+            return response, None
+        if self._check_dead():
+            return None, {"ok": 0, "error": "link dead"}
+        error = {"ok": 0, "error": "timeout"}
+        status = getattr(receipt, "status", None)
+        if status is not None:
+            error["receipt_state"] = str(status)
+        return None, error
+
+    def _request_once(self, path, data, timeout=10):
+        response, error = self._exchange(
+            path, data if isinstance(data, dict) else {}, timeout)
+        if error is not None:
+            if error.get("unconfirmed"):
+                return {"ok": 1, "unconfirmed": True}
+            return error
         try:
-            return msgpack.unpackb(receipt.response, raw=False)
+            result = msgpack.unpackb(response, raw=False)
+            if isinstance(result, dict):
+                return result
         except Exception as e:
             return {"ok": 0, "error": "bad response: %s" % e}
+        return {"ok": 0, "error": "bad response: expected an object"}
 
     def state(self, channel):
         return self._request("/api/state", {"channel": channel})
@@ -194,46 +215,16 @@ class GuildAPI:
 
     def _request_json_once(self, path, data, timeout=10.0):
         payload = json.dumps(data if data is not None else {}).encode("utf-8")
-        if self._check_dead():
-            return {"ok": 0, "error": "link dead"}
+        response, error = self._exchange(path, payload, timeout)
+        if error is not None:
+            return error
         try:
-            receipt = self.link.request(path, data=payload)
-        except Exception as e:
-            print("json request on link failed: %r" % (e,))
-            try:
-                self.on_dead("raise")
-            except Exception:
-                pass
-            return {"ok": 0, "error": "link dead"}
-        # link.request() may return a Receipt object or True/False depending
-        # on the RNS version (see _request). Re-issue with the SAME payload.
-        if isinstance(receipt, bool):
-            if not receipt:
-                return {"ok": 0, "error": "request failed"}
-            receipt = self.link.request(path, data=payload)
-        deadline = time.time() + timeout
-        while (hasattr(receipt, "response")
-               and receipt.response is None
-               and time.time() < deadline):
-            time.sleep(0.05)
-        if not hasattr(receipt, "response") or receipt.response is None:
-            # v0.31.1 diag: a deadline without a response means different
-            # things -- "the wire transfer died" (receipt concluded FAILED)
-            # vs "still moving, we gave up early" (receipt unsettled; the
-            # resource outlives us client-side and RNS's watchdog owns
-            # it). Distinguish, do not guess.
-            try:
-                st = getattr(receipt, "status", None)
-                if st is not None:
-                    return {"ok": 0, "error": "timeout",
-                            "receipt_state": str(st)}
-            except Exception:
-                pass
-            return {"ok": 0, "error": "timeout"}
-        try:
-            return json.loads(receipt.response.decode("utf-8"))
+            result = json.loads(response.decode("utf-8"))
+            if isinstance(result, dict):
+                return result
         except Exception as e:
             return {"ok": 0, "error": "bad response: %s" % e}
+        return {"ok": 0, "error": "bad response: expected an object"}
 
     def channels_list(self):
         return self._request_json("/api/v1/channels/list", {})
@@ -356,6 +347,8 @@ class GuildAPI:
                         timeout=15)
                     if res2.get("ok"):
                         upload_id = res2["upload_id"]
+                        offset = 0
+                        fails = 0
                         continue
                 # receipt timeout on a slow/high-RTT pipe: shrink the chunk
                 # and resume from the last acked offset (bounded)
@@ -373,7 +366,11 @@ class GuildAPI:
                 res["phase"] = "chunk@%d" % offset
                 return res
             fails = 0
-            offset = int(res.get("next_offset") or (offset + len(piece)))
+            next_offset = offset + len(piece)
+            if res.get("next_offset", next_offset) != next_offset:
+                return {"ok": 0, "error": "invalid chunk acknowledgement",
+                        "phase": "chunk@%d" % offset}
+            offset = next_offset
         res = self._request_json("/api/v1/blobs/put/finish",
                                  {"upload_id": upload_id}, timeout=15)
         if not res.get("ok"):
@@ -451,6 +448,35 @@ class GuildAPI:
         if length is not None:
             data["len"] = length
         return self._request_json("/api/v1/site/get", data)
+
+    def site_get_all(self, channel, path):
+        """Assemble a complete site resource before decoding or rendering it."""
+        content = bytearray()
+        total = None
+        for _ in range(64):
+            offset = len(content)
+            res = self.site_get(channel, path, offset=offset)
+            if not res.get("ok"):
+                return res
+            if total is None:
+                total = res.get("total")
+            if (not isinstance(total, int) or not 0 <= total <= BLOB_ASSEMBLE_MAX
+                    or res.get("offset") != offset or res.get("total") != total):
+                break
+            try:
+                chunk = base64.b64decode(res["data_b64"], validate=True)
+            except (KeyError, TypeError, ValueError):
+                break
+            end = offset + len(chunk)
+            if end > total or bool(res.get("eof")) != (end == total):
+                break
+            if not chunk and end < total:
+                break
+            content.extend(chunk)
+            if end == total:
+                return {"ok": 1, "data": bytes(content),
+                        "can_edit": bool(res.get("can_edit"))}
+        return {"ok": 0, "error": "incomplete site resource"}
 
     def site_put(self, channel, path, data_b64, mime=None):
         """Store one site resource (P7b: moderator or channel SITE_EDIT)."""
@@ -612,21 +638,8 @@ class GuildAPI:
         return self._request_json("/api/v1/invites", data)
 
     def fetch_file(self, path):
-        """Fetch raw bytes from a /file/... request handler on the guild."""
-        self._log(f"fetch_file: requesting {path}")
-        receipt = self.link.request(path, data={})
-        # link.request() may return a Receipt object (with .response) or
-        # True/False (bool) depending on RNS version. Handle both.
-        if isinstance(receipt, bool):
-            if not receipt:
-                self._log(f"fetch_file: link.request returned False for {path}")
-                return None
-            receipt = self.link.request(path, data={})
-        deadline = time.time() + 15
-        while receipt.response is None and time.time() < deadline:
-            time.sleep(0.05)
-        if receipt.response is None:
-            self._log(f"fetch_file: timeout for {path}")
-            return None
-        self._log(f"fetch_file: received {len(receipt.response)} bytes for {path}")
-        return receipt.response
+        """Fetch raw bytes from a guild request handler."""
+        response, error = self._exchange(path, {}, timeout=15)
+        if error is not None:
+            self._log("fetch_file %s: %s" % (path, error["error"]))
+        return response

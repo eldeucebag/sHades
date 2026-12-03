@@ -8,7 +8,6 @@ gates, the breadcrumb label shows the current page path, and pressing
 the bar's Back/Forward buttons navigates. The in-page < Back link is
 covered by test_sitenav_a_broken_link / test_sitenav_c_forward.
 """
-import base64
 import os
 import sys
 
@@ -29,11 +28,10 @@ class FakeApi(object):
         manifest = {"index": "/index.mu", "theme": {}}
         return {"ok": True, "channel": {"manifest": manifest}}
 
-    def site_get(self, channel, path, offset=0, length=None):
+    def site_get_all(self, channel, path):
         if path in CID_PAGES:
             return {"ok": True,
-                    "data_b64": base64.b64encode(
-                        CID_PAGES[path].encode()).decode("ascii"),
+                    "data": CID_PAGES[path].encode(),
                     "can_edit": False}
         return {"ok": False, "error": "resource not found",
                 "can_edit": False}

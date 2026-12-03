@@ -14,7 +14,6 @@
   so an anchor target stays an unknown link (status line, no invented
   behaviour). Verified by grep over sHades.py / micron.py / md_to_micron.
 """
-import base64
 import os
 import sys
 import types
@@ -217,11 +216,10 @@ def main():
 
     # --- the site-resource download itself ----------------------------
     class FakeApi(object):
-        def site_get(self, channel, path, offset=0, length=None):
+        def site_get_all(self, channel, path):
             if path == "/doc.pdf":
                 return {"ok": True,
-                        "data_b64": base64.b64encode(b"%PDF-1.4").decode(
-                            "ascii")}
+                        "data": b"%PDF-1.4"}
             return {"ok": False, "error": "resource not found"}
 
     real_clock, real_thread = app_site.Clock, app_site.threading.Thread

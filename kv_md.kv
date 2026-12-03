@@ -4,6 +4,7 @@
 #:import MDApp kivymd.app.MDApp
 #:import scaled ui_scale.scaled
 #:import AuroraBackground ui_fx.AuroraBackground
+#:import drawer_open_width ui_fx.drawer_open_width
 #:import FancyMDButton client_widgets.FancyMDButton
 #:import MDLinearProgressIndicator kivymd.uix.progressindicator.MDLinearProgressIndicator
 
@@ -43,26 +44,21 @@
     orientation: 'horizontal'
     size_hint_y: None
     height: self.minimum_height
-    padding: [dp(12), dp(5) if root.grouped else dp(10)]
-    spacing: dp(10)
+    padding: [dp(12), dp(3) if root.grouped else dp(10)]
+    spacing: dp(11)
     canvas.before:
         Color:
             rgba: app.theme_colors['msg_own'] if root.is_own else (0, 0, 0, 0)
         RoundedRectangle:
             pos: self.pos
             size: self.size
-            radius: [dp(8), dp(8), dp(8), dp(8)]
-        Color:
-            rgba: app.theme_colors['primary'] if root.is_own else app.theme_colors['border_subtle']
-        RoundedRectangle:
-            pos: self.x, self.y + dp(6)
-            size: dp(2), self.height - dp(12)
-            radius: [dp(1), dp(1), dp(1), dp(1)]
+            radius: [dp(12)]
 
     PfpImage:
         id: pfp
         size_hint: None, None
-        size: dp(32), 0 if root.grouped else dp(32)
+        pos_hint: {'top': 1}
+        size: dp(34), 0 if root.grouped else dp(34)
         opacity: 0 if root.grouped else 1
         source: root.avatar_source or ""
         fallback_letter: root.username[:1]
@@ -71,36 +67,34 @@
 
     BoxLayout:
         orientation: 'vertical'
-        size_hint_x: 1
         size_hint_y: None
         height: self.minimum_height
-        spacing: dp(2)
+        spacing: 0
         BoxLayout:
             orientation: 'horizontal'
             size_hint_y: None
-            height: 0 if root.grouped else dp(18)
+            height: 0 if root.grouped else dp(21)
             opacity: 0 if root.grouped else 1
             ClickableLabel:
                 text: root.username
                 target_hash: root.author_hash
-                # Warm white carries the conversation; amber identifies
-                # your own posts without tinting every line of body text.
                 color: app.theme_colors['primary'] if root.is_own else app.theme_colors['text']
+                font_name: 'MeshBody'
+                font_size: sp(15)
                 bold: True
-                font_size: sp(13)
-                text_size: self.width, None
-                size_hint_x: 1
                 halign: 'left'
                 valign: 'middle'
+                text_size: self.size
                 shorten: True
                 on_press: app.open_profile(root.author_hash, root.username)
             Label:
                 text: root.ts
                 color: app.theme_colors['text_dim']
-                font_size: sp(11)
-                text_size: self.width, None
+                font_name: 'MeshMono'
+                font_size: sp(10)
+                text_size: self.size
                 size_hint_x: None
-                width: dp(50)
+                width: dp(44)
                 halign: 'right'
                 valign: 'middle'
 
@@ -112,30 +106,34 @@
             padding: [dp(10), dp(4)]
             canvas.before:
                 Color:
-                    rgba: app.theme_colors['border_subtle']
+                    rgba: app.theme_colors['sidebar_ctrl']
                 RoundedRectangle:
                     pos: self.pos
                     size: self.size
-                    radius: [dp(10), dp(10), dp(10), dp(10)]
+                    radius: [dp(8)]
+                Color:
+                    rgba: app.theme_colors['accent']
+                Rectangle:
+                    pos: self.x + dp(2), self.y + dp(6)
+                    size: dp(2), max(0, self.height - dp(12))
             Label:
-                text: '> @' + root.reply_author
+                text: '@' + root.reply_author
                 color: app.theme_colors['accent']
+                font_name: 'MeshBody'
                 bold: True
-                font_size: sp(11)
-                text_size: self.width, None
+                font_size: sp(12)
+                text_size: self.size
                 halign: 'left'
+                shorten: True
             Label:
                 text: root.reply_excerpt
                 color: app.theme_colors['text_muted']
-                font_size: sp(11)
+                font_name: 'MeshBody'
+                font_size: sp(12)
                 shorten: True
-                text_size: self.width, None
+                text_size: self.size
                 halign: 'left'
 
-        # Embed container - holds image embeds for this message.
-        # Placed directly under the username header so embeds are top-left,
-        # next to the sender, and the row expands to contain them so the
-        # following message lands beneath (not overlapping).
         BoxLayout:
             id: embed_container
             orientation: 'vertical'
@@ -148,58 +146,60 @@
             text: root.content_markup
             markup: True
             color: app.theme_colors['text']
-            font_size: sp(14)
+            font_name: 'MeshBody'
+            font_size: sp(15)
             text_size: self.width, None
             size_hint_y: None
             height: self.texture_size[1]
             halign: 'left'
             valign: 'top'
 
-    Widget:
-        size_hint_x: None
-        width: dp(4)
-
 <ChannelButton>:
-    orientation: 'vertical'
+    orientation: 'horizontal'
     size_hint_y: None
     height: dp(48)
-    padding: [dp(14), 0]
-    spacing: dp(4)
+    padding: [dp(10), dp(6)]
+    spacing: dp(6)
     canvas.before:
         Color:
-            rgba: app.theme_colors['sidebar_ctrl'] if root.selected else (0, 0, 0, 0)
+            rgba: app.theme_colors['sidebar_ctrl'] if root.selected or root.state == 'down' else (0, 0, 0, 0)
         RoundedRectangle:
             pos: self.pos
             size: self.size
-            radius: [dp(7), dp(7), dp(7), dp(7)]
-        Color:
-            rgba: app.theme_colors['primary'] if root.selected else (0, 0, 0, 0)
-        Rectangle:
-            pos: self.x, self.y + dp(8)
-            size: dp(3), self.height - dp(16)
-    BoxLayout:
-        orientation: 'horizontal'
-        size_hint_y: 1
-        Label:
-            text: '#   ' + root.channel_name
-            color: app.theme_colors['text'] if root.selected else app.theme_colors['text_muted']
-            bold: root.selected
-            font_size: sp(14)
-            halign: 'left'
-            valign: 'middle'
-            text_size: self.width, self.height
-            size_hint_x: 1
-        Label:
-            id: badge
-            text: str(root.badge) if root.badge else ''
-            color: app.theme_colors['text']
-            bold: True
-            font_size: sp(12)
-            size_hint_x: None
-            width: dp(40) if root.badge else 0
-            halign: 'right'
-            valign: 'middle'
-            text_size: self.width, self.height
+            radius: [dp(10)]
+    Label:
+        text: '#'
+        color: app.theme_colors['primary'] if root.selected else app.theme_colors['text_dim']
+        font_name: 'MeshMono'
+        font_size: sp(14)
+        size_hint_x: None
+        width: dp(16)
+    Label:
+        text: root.channel_name
+        color: app.theme_colors['text'] if root.selected or root.badge else app.theme_colors['text_muted']
+        bold: root.selected or bool(root.badge)
+        font_name: 'MeshBody'
+        font_size: sp(16)
+        halign: 'left'
+        valign: 'middle'
+        shorten: True
+        text_size: self.size
+    Label:
+        id: badge
+        text: ('99+' if root.badge > 99 else str(root.badge)) if root.badge else ''
+        color: app.theme_colors['btn_text']
+        bold: True
+        font_name: 'MeshBody'
+        font_size: sp(12)
+        size_hint_x: None
+        width: max(dp(20), self.texture_size[0] + dp(10)) if root.badge else 0
+        canvas.before:
+            Color:
+                rgba: app.theme_colors['accent'] if root.badge else (0, 0, 0, 0)
+            RoundedRectangle:
+                pos: self.x, self.center_y - dp(10)
+                size: self.width, dp(20)
+                radius: [dp(10)]
 
 <MessageEmbed>:
     size_hint_y: None
@@ -523,67 +523,72 @@
                 pos: self.pos
                 size: self.size
         BoxLayout:
+            id: chat_header
             orientation: 'horizontal'
             size_hint_y: None
-            height: dp(56)
-            padding: [dp(10), dp(6)]
-            spacing: dp(6)
+            height: dp(64)
+            padding: [dp(8), dp(8)]
+            spacing: dp(4)
             canvas.before:
                 Color:
                     rgba: app.theme_colors['topbar']
                 Rectangle:
                     pos: self.pos
                     size: self.size
-                # 1px hairline so the header reads as a header and not as
-                # chrome floating over the chat (topbar == bg_main).
                 Color:
                     rgba: app.theme_colors['border_subtle']
                 Rectangle:
                     pos: self.x, self.y
                     size: self.width, dp(1)
             HamburgerIcon:
-                on_press: root.toggle_left()
+                id: channels_toggle
+                on_release: root.toggle_left()
                 color: app.theme_colors['primary'] if root.left_open else app.theme_colors['text_muted']
-            MeshPulse:
-                mode: app.mesh_mode
-                width: dp(40)
-            MeshConstellation:
-                mode: app.mesh_mode
-                hops: app.mesh_hops
-                width: dp(46)
-            Label:
-                text: app.mesh_label
-                color: app.theme_colors['accent'] if app.mesh_mode == 'direct' else app.theme_colors['primary'] if app.mesh_mode == 'relay' else app.theme_colors['text_dim']
-                bold: True
-                font_size: sp(9)
-                size_hint_x: None
-                width: dp(65)
-                shorten: True
-            CtxHeaderLabel:
-                id: channel_header
-                text: '#' + (root._current_channel or 'general')
-                color: app.theme_colors['text']
-                bold: True
-                font_size: sp(18)
-                size_hint_x: 1
-                halign: 'left'
-                valign: 'middle'
-                text_size: self.width, None
-                shorten: True
-            MDButton:
-                style: 'text'
-                size_hint_x: None
-                width: dp(82)
-                on_press: root.toggle_right()
-                MDButtonText:
-                    text: 'People'
-                    text_color: app.theme_colors['primary'] if root.right_open else app.theme_colors['text_muted']
+            BoxLayout:
+                orientation: 'vertical'
+                padding: [dp(5), 0]
+                CtxHeaderLabel:
+                    id: channel_header
+                    text: '#' + (root._current_channel or 'general')
+                    color: app.theme_colors['text']
+                    font_name: 'MeshDisplay'
+                    bold: True
+                    font_size: sp(20)
+                    halign: 'left'
+                    valign: 'middle'
+                    text_size: self.size
+                    shorten: True
+                BoxLayout:
+                    size_hint_y: None
+                    height: dp(16)
+                    spacing: dp(5)
+                    Widget:
+                        size_hint_x: None
+                        width: dp(6)
+                        canvas:
+                            Color:
+                                rgba: app.theme_colors['accent'] if app.mesh_mode == 'direct' else app.theme_colors['primary'] if app.mesh_mode == 'relay' else app.theme_colors['text_dim']
+                            Ellipse:
+                                pos: self.x, self.center_y - dp(3)
+                                size: dp(6), dp(6)
+                    Label:
+                        id: mesh_status
+                        text: app.mesh_label
+                        color: app.theme_colors['accent'] if app.mesh_mode == 'direct' else app.theme_colors['primary'] if app.mesh_mode == 'relay' else app.theme_colors['text_dim']
+                        font_name: 'MeshMono'
+                        font_size: sp(10)
+                        text_size: self.size
+                        valign: 'middle'
+                        halign: 'left'
+                        shorten: True
             SearchIcon:
-                on_press: app.open_search()
-                color: app.theme_colors['text']
-            GearIcon:
-                on_press: app.open_profile(app.my_hash or '', app.username or '')
-                color: app.theme_colors['text']
+                id: chat_search
+                on_release: app.open_search()
+                color: app.theme_colors['text_muted']
+            PeopleIcon:
+                id: people_toggle
+                on_release: root.toggle_right()
+                color: app.theme_colors['primary'] if root.right_open else app.theme_colors['text_muted']
         BoxLayout:
             # sitenav (g): persistent site nav chrome -- lives outside
             # the page content so Back/Forward and the breadcrumb are
@@ -651,58 +656,89 @@
             BoxLayout:
                 id: chat_screen
                 orientation: 'vertical'
-                size_hint: (1, 1)
-                pos_hint: {'x': 0, 'y': 0}
+                size_hint: (None, 1)
+                width: max(0, chat_body.width - root.left_width - root.right_width) if root.width >= dp(720) else chat_body.width
+                x: chat_body.x + root.left_width if root.width >= dp(720) else chat_body.x
+                y: chat_body.y
                 canvas.before:
                     Color:
                         rgba: app.theme_colors['panel']
                     Rectangle:
                         pos: self.pos
                         size: self.size
-                ScrollView:
-                    id: scroll
-                    do_scroll_x: False
-                    bar_width: dp(6)
-                    size_hint_y: 1
-                    GridLayout:
-                        id: message_grid
-                        cols: 1
-                        size_hint_y: None
-                        height: self.minimum_height
-                        spacing: dp(2)
-                        padding: [dp(8), dp(8)]
+                FloatLayout:
+                    ScrollView:
+                        id: scroll
+                        pos_hint: {'x': 0, 'y': 0}
+                        do_scroll_x: False
+                        bar_width: dp(3)
+                        bar_color: app.theme_colors['text_dim']
+                        bar_inactive_color: (0, 0, 0, 0)
+                        GridLayout:
+                            id: message_grid
+                            cols: 1
+                            size_hint_y: None
+                            height: self.minimum_height
+                            spacing: dp(2)
+                            padding: [dp(10) + max(0, (self.width - dp(840)) / 2), dp(12)]
+                    Button:
+                        id: jump_latest
+                        text: 'Jump to latest'
+                        font_name: 'MeshBody'
+                        bold: True
+                        font_size: sp(14)
+                        color: app.theme_colors['btn_text']
+                        size_hint: None, None
+                        width: dp(134) if self.opacity else 0
+                        height: dp(48) if self.opacity else 0
+                        pos_hint: {'right': 0.96, 'y': 0.025}
+                        opacity: int(root.timeline_active and (message_grid.height - scroll.height) * scroll.scroll_y > dp(96))
+                        disabled: not self.opacity
+                        background_normal: ''
+                        background_down: ''
+                        background_color: (0, 0, 0, 0)
+                        on_release: app._scroll_to_bottom()
+                        canvas.before:
+                            Color:
+                                rgba: app.theme_colors['primary']
+                            RoundedRectangle:
+                                pos: self.pos
+                                size: self.size
+                                radius: [dp(24)]
                 BoxLayout:
                     id: reply_bar
-                    # 32px: pinned by tests/test_reply_cards.py
-                    # ("height: dp(32) if app.reply_draft else 0").
-                    # Known 4px overhang: the cancel MDButton is 40px
-                    # tall (minimum touch target) and sticks 4px out
-                    # of this 32px bar top and bottom. The bar height
-                    # is a pinned contract, so the overflow test
-                    # explicitly tolerates this one pair instead of
-                    # growing the bar (see test_uix_layout_overflow).
                     size_hint_y: None
-                    height: dp(32) if app.reply_draft else 0
+                    height: dp(48) if app.reply_draft else 0
                     opacity: 1 if app.reply_draft else 0
-                    padding: [dp(16), dp(2)]
+                    disabled: not app.reply_draft
+                    padding: [dp(14), 0, dp(8), 0]
+                    canvas.before:
+                        Color:
+                            rgba: app.theme_colors['panel_darker']
+                        Rectangle:
+                            pos: self.pos
+                            size: self.size
                     Label:
                         text: app.reply_draft
                         color: app.theme_colors['accent']
+                        font_name: 'MeshBody'
+                        font_size: sp(14)
                         shorten: True
-                        text_size: self.width, None
+                        text_size: self.size
                         halign: 'left'
-                        font_size: sp(11)
-                    MDButton:
-                        style: 'text'
+                        valign: 'middle'
+                    Button:
+                        id: cancel_reply_btn
+                        text: 'x'
+                        font_name: 'MeshDisplay'
+                        font_size: sp(16)
                         size_hint_x: None
-                        width: dp(38)
-                        on_press: app.cancel_reply()
-                        MDButtonText:
-                            # G6 (UIX P1-1): ASCII 'x', not the
-                            # multiplication sign -- button labels must
-                            # stay ASCII (Roboto has no symbol glyphs;
-                            # the glyph test pins this).
-                            text: 'x'
+                        width: dp(48)
+                        color: app.theme_colors['text_muted']
+                        background_normal: ''
+                        background_down: ''
+                        background_color: (0, 0, 0, 0)
+                        on_release: app.cancel_reply()
                 BoxLayout:
                     # polish (g): composer upload-progress strip --
                     # a thin bar directly above the composer, visible
@@ -726,25 +762,38 @@
                         track_color: app.theme_colors['panel_darker']
                         size_hint_y: None
                         height: dp(4)
+                Label:
+                    id: composer_feedback
+                    text: app.composer_feedback
+                    opacity: 1 if self.text and root.channel_mode != 'site' else 0
+                    size_hint_y: None
+                    height: dp(28) if self.opacity else 0
+                    color: app.theme_colors['primary']
+                    font_name: 'MeshBody'
+                    font_size: sp(13)
+                    halign: 'left'
+                    valign: 'middle'
+                    shorten: True
+                    text_size: max(0, self.width - dp(28)), self.height
                 BoxLayout:
-                    # 56px (task 9): the bar contains the pfp (dp(42)) and
-                    # the field. At 48px a dp(42) pfp plus padding
-                    # overflowed upward into the message list.
-                    # G1 (fixes.md #10): the bar grows with the field --
-                    # max(dp(56), field + vertical padding) -- so a
-                    # multi-line field expands visibly and the message
-                    # list above shrinks instead of the field overflowing.
                     id: composer_bar
                     size_hint_y: None
-                    height: max(dp(56), msg_input.height + dp(12))
-                    padding: [dp(4), dp(6)]
-                    spacing: dp(4)
+                    height: 0 if root.channel_mode == 'site' else max(dp(64), msg_input.height + dp(16))
+                    opacity: 0 if root.channel_mode == 'site' else 1
+                    disabled: root.channel_mode == 'site'
+                    padding: [dp(10) + max(0, (self.width - dp(840)) / 2), dp(8)]
+                    spacing: dp(6)
                     canvas.before:
                         Color:
                             rgba: app.theme_colors['panel_darker']
                         Rectangle:
                             pos: self.pos
                             size: self.size
+                        Color:
+                            rgba: app.theme_colors['border_subtle']
+                        Rectangle:
+                            pos: self.x, self.top - dp(1)
+                            size: self.width, dp(1)
                     Button:
                         id: composer_pfp_holder
                         background_normal: ''
@@ -764,33 +813,28 @@
                             center: self.parent.center if self.parent else (0, 0)
                             allow_stretch: True
                             keep_ratio: True
-                    Widget:
-                        # task 9 (tay): the flat attach '+' reads as a
-                        # delimited extension of the field, not a second
-                        # button: body = input_bg, left corners rounded.
-                        # Height matches the field (v0.32 tay device note:
-                        # 'attach plate overlaps the pfp at 44px next to
-                        # a 40px field'); the glyph is pinned to the plate
-                        # because an unbound Label defaults to a 100x100
-                        # box and its '+' floats past the plate edge.
-                        size_hint: None, None
-                        width: dp(38)
-                        height: dp(40)
-                        canvas.before:
-                            Color:
-                                rgba: app.theme_colors['input_bg']
-                            RoundedRectangle:
-                                pos: self.pos
-                                size: self.size
-                                radius: [dp(6), 0, 0, dp(6)]
-                        on_touch_down:
-                            app.open_attach_dialog() if self.collide_point(*args[1].pos) else None
-                        Label:
+                    BoxLayout:
+                        size_hint_x: None
+                        width: dp(48)
+                        padding: [0, 0, 0, max(0, self.height - dp(48))]
+                        Button:
+                            id: attach_btn
                             text: '+'
-                            color: app.theme_colors['text']
-                            font_size: sp(18)
-                            pos: self.parent.pos
-                            size: self.parent.size
+                            font_name: 'MeshDisplay'
+                            font_size: sp(24)
+                            color: app.theme_colors['text_muted']
+                            background_normal: ''
+                            background_down: ''
+                            background_color: (0, 0, 0, 0)
+                            disabled: app.composer_readonly or root.channel_mode == 'term'
+                            on_release: app.open_attach_dialog()
+                            canvas.before:
+                                Color:
+                                    rgba: app.theme_colors['input_bg_focus'] if self.state == 'down' else app.theme_colors['input_bg']
+                                RoundedRectangle:
+                                    pos: self.pos
+                                    size: self.size
+                                    radius: [dp(14)]
                     MDTextField:
                         id: msg_input
                         disabled: app.composer_readonly
@@ -798,21 +842,17 @@
                         multiline: True
                         size_hint_x: 1
                         size_hint_y: None
-                        # G1 (fixes.md #10): the field grows with its text
-                        # up to ~4+ lines instead of capping at one line.
-                        # max(dp(40), minimum_height): bare minimum_height
-                        # is 37.5px for one line, which would shrink the
-                        # single-line field below the 40px the layout test
-                        # pins. max_height caps it at dp(160); the composer
-                        # bar grows with it (see composer_bar above).
-                        height: max(dp(40), self.minimum_height)
-                        min_height: dp(40)
-                        max_height: dp(160)
+                        # Grow with the draft before scrolling long text inside the field.
+                        height: min(dp(144), max(dp(48), self.minimum_height))
+                        min_height: dp(48)
+                        max_height: dp(144)
                         # G5 (UIX P2-4): border tokens (see hub_address).
                         theme_line_color: 'Custom'
+                        theme_bg_color: 'Custom'
+                        theme_text_color: 'Custom'
                         line_color_normal: app.theme_colors['border_subtle']
                         line_color_focus: app.theme_colors['border']
-                        radius: [0, dp(6), dp(6), 0]
+                        radius: [dp(14), dp(14), dp(14), dp(14)]
                         fill_color_normal: app.theme_colors['input_bg']
                         fill_color_focus: app.theme_colors['input_bg_focus']
                         text_color_normal: app.theme_colors['text']
@@ -825,20 +865,33 @@
                         helper_text_color: app.theme_colors['text_dim']
                         on_text_validate: app.send_message()
                         MDTextFieldHintText:
-                            text: 'announcements only' if app.composer_readonly else 'Message...'
-                            text_color_normal: app.theme_colors['text']
-                            text_color_focus: app.theme_colors['text']
+                            text: 'Read-only channel' if app.composer_readonly else ('Console command' if root.channel_mode == 'term' else 'Message')
+                            text_color_normal: app.theme_colors['text_muted']
+                            text_color_focus: app.theme_colors['accent']
                     FancyMDButton:
+                        id: send_btn
                         variant: 'primary'
                         size_hint_x: None
-                        width: dp(56)
+                        theme_width: 'Custom'
+                        width: dp(78) if app.composer_send_label == 'Announce' else dp(58)
                         size_hint_y: None
-                        height: scaled(dp(40))
+                        height: dp(48)
                         disabled: app.composer_readonly
-                        on_press: app.send_message()
+                        on_release: app.send_message()
                         MDButtonText:
                             text: app.composer_send_label
                             text_color: app.theme_colors['btn_text']
+
+            Button:
+                id: drawer_scrim
+                size_hint: (1, 1) if self.opacity else (0, 0)
+                pos_hint: {'x': 0, 'y': 0}
+                opacity: min(0.55, max(root.left_width, root.right_width) / dp(240) * 0.55) if root.width < dp(720) else 0
+                disabled: not self.opacity
+                background_normal: ''
+                background_down: ''
+                background_color: (0, 0, 0, 1)
+                on_release: root.close_drawers()
 
             # -------- left: servers + channels in ONE swipe drawer --------
             # The server rail lives INSIDE the drawer so closing the drawer
@@ -865,29 +918,27 @@
                     size_hint: 1, 1
                     BoxLayout:
                         id: left_pane
-                        # v0.36.9 (tay): StencilView clips paint, not touches --
-                        # a closed 0-width drawer still let add server swallow
-                        # composer taps; disabled propagates and gates them
                         disabled: not root.left_open
                         orientation: 'horizontal'
-                        pos: self.parent.pos
-                        size: self.parent.size
+                        pos: self.parent.right - self.width, self.parent.y
+                        size: drawer_open_width(root.width, 'left'), self.parent.height
                         # ---- server rail (guild list) ----
                         BoxLayout:
                             id: server_sidebar
                             size_hint_x: None
-                            # 0.36.25 (tay): the rail kept its 64dp box when the
-                            # drawer closed and, disabled+collide, ate every
-                            # tap in the left 64dp of the message area - the
-                            # site page's [ Edit page ] line lives there
-                            width: dp(64) if root.left_open else 0
+                            width: dp(64)
                             orientation: 'vertical'
                             canvas.before:
                                 Color:
-                                    rgba: app.theme_colors['bg_sidebar']
+                                    rgba: app.theme_colors['bg_main']
                                 Rectangle:
                                     pos: self.pos
                                     size: self.size
+                                Color:
+                                    rgba: app.theme_colors['border_subtle']
+                                Rectangle:
+                                    pos: self.right - dp(1), self.y
+                                    size: dp(1), self.height
                             ScrollView:
                                 do_scroll_x: False
                                 GridLayout:
@@ -902,8 +953,9 @@
                                 id: add_server_btn
                                 variant: 'primary'
                                 size_hint_y: None
-                                height: scaled(dp(40))
-                                on_press: app._open_add_server_popup()
+                                height: dp(48)
+                                pos_hint: {'center_x': 0.5}
+                                on_release: app._open_add_server_popup()
                                 MDButtonText:
                                     text: '+'
                                     text_color: app.theme_colors['btn_text']
@@ -912,28 +964,49 @@
                         # ---- channels column ----
                         BoxLayout:
                             orientation: 'vertical'
-                            FloatLayout:
+                            BoxLayout:
                                 id: banner_strip
+                                orientation: 'vertical'
+                                padding: [dp(12), dp(10)]
+                                spacing: dp(6)
                                 size_hint_y: None
-                                height: dp(96)
+                                height: dp(106) if app.banner_channel_path else dp(76)
                                 Image:
                                     id: banner_channel
                                     source: app.banner_channel_path or ''
-                                    size_hint: (None, None)
-                                    height: dp(96)
-                                    width: min(dp(200), banner_strip.width)
-                                    allow_stretch: False
-                                    keep_ratio: True
-                                    pos_hint: {'center_x': 0.5, 'center_y': 0.5}
+                                    size_hint_y: None
+                                    height: dp(56) if app.banner_channel_path else 0
+                                    fit_mode: 'cover'
                                     opacity: 1 if app.banner_channel_path else 0
-                                Label:
-                                    id: banner_letter
-                                    text: app.banner_letter or 'S'
-                                    font_size: sp(48)
-                                    bold: True
-                                    color: app.theme_colors['sidebar_ctrl']
-                                    pos_hint: {'center_x': 0.5, 'center_y': 0.5}
-                                    opacity: 0 if app.banner_channel_path else 1
+                                BoxLayout:
+                                    spacing: dp(8)
+                                    Label:
+                                        id: banner_letter
+                                        text: app.banner_letter or 'S'
+                                        font_name: 'MeshDisplay'
+                                        font_size: sp(20)
+                                        bold: True
+                                        color: app.theme_colors['primary']
+                                        size_hint_x: None
+                                        width: dp(36) if not app.banner_channel_path else 0
+                                        opacity: 0 if app.banner_channel_path else 1
+                                        canvas.before:
+                                            Color:
+                                                rgba: app.theme_colors['sidebar_ctrl']
+                                            RoundedRectangle:
+                                                pos: self.x, self.center_y - dp(18)
+                                                size: self.width, dp(36)
+                                                radius: [dp(10)]
+                                    Label:
+                                        text: app.active_guild_title
+                                        color: app.theme_colors['text']
+                                        font_name: 'MeshDisplay'
+                                        font_size: sp(16)
+                                        bold: True
+                                        shorten: True
+                                        text_size: self.size
+                                        halign: 'left'
+                                        valign: 'middle'
                             # Task 2: the strip text lives on the Button
                             # itself, not in a child Label. A child Label
                             # is never positioned by any layout (its
@@ -984,13 +1057,14 @@
                                 height: dp(52)
                                 padding: [dp(12), dp(6)]
                                 Label:
-                                    text: 'CHANNELS'
+                                    text: 'Channels'
+                                    font_name: 'MeshDisplay'
                                     color: app.theme_colors['text_dim']
                                     bold: True
-                                    font_size: sp(11)
+                                    font_size: sp(16)
                                     halign: 'left'
                                     valign: 'middle'
-                                    text_size: self.width, None
+                                    text_size: self.size
                                 MDButton:
                                     id: add_channel_btn
                                     style: 'outlined'
@@ -1034,10 +1108,12 @@
                     BoxLayout:
                         id: right_pane
                         orientation: 'vertical'
+                        disabled: not root.right_open
                         pos: self.parent.pos
-                        size: self.parent.size
+                        size: drawer_open_width(root.width, 'right'), self.parent.height
                         Label:
-                            text: 'PEOPLE'
+                            text: 'People'
+                            font_name: 'MeshDisplay'
                             color: app.theme_colors['text_dim']
                             bold: True
                             font_size: sp(11)

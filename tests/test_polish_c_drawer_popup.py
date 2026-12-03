@@ -73,7 +73,7 @@ def _pump_to_end(widget, prop):
 
 def make_main():
     main = kc.MainScreen()
-    main.width = 800
+    main.width = 600
     return main
 
 
@@ -204,7 +204,8 @@ def main():
     main.width = 800
     main.left_open = True
     _pump_to_end(main, "left_width")
-    check("open at 800 is 284", main.left_width == 284,
+    check("wide drawer lands in one layout update",
+          main.left_width == 284 and _anim_for(main, "left_width") is None,
           repr(main.left_width))
     main.width = 200
     check("resize to 200 re-lands the open drawer at 160",
@@ -220,20 +221,20 @@ def main():
     main.width = 800
 
     # --- swipe classifier still reads the animated width --------------
-    left_fake = types.SimpleNamespace(width=0, x=0)
+    left_fake = types.SimpleNamespace(width=0, x=0, right=0)
     right_fake = types.SimpleNamespace(width=0, x=800)
     main.ids["left_sidebar"] = left_fake
     main.ids["right_sidebar"] = right_fake
     touch = types.SimpleNamespace(x=5, y=100)
     check("closed drawer: left edge band plans left_open",
-          main._swipe_plan(touch) == "left_open",
+          main._swipe_plan(touch) == ("left_open", True, 1),
           repr(main._swipe_plan(touch)))
     main.left_open = True
     _pump_to_end(main, "left_width")
-    left_fake.width = main.left_width
+    left_fake.width = left_fake.right = main.left_width
     touch = types.SimpleNamespace(x=left_fake.width - 5, y=100)
     check("open drawer: inner-border band plans left_close",
-          main._swipe_plan(touch) == "left_close",
+          main._swipe_plan(touch) == ("left_open", False, -1),
           repr(main._swipe_plan(touch)))
     main.left_open = False
     _pump_to_end(main, "left_width")

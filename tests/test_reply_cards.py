@@ -64,16 +64,16 @@ def main():
     kv = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..",
                            "kv_md.kv"), encoding="utf-8").read()
     check("kv: grouped padding collapse",
-          "dp(5) if root.grouped else dp(10)" in kv, None)
+          "dp(3) if root.grouped else dp(10)" in kv, None)
     check("kv: grouped pfp collapse",
-          "size: dp(32), 0 if root.grouped else dp(32)" in kv, None)
+          "size: dp(34), 0 if root.grouped else dp(34)" in kv, None)
     check("kv: grouped author line collapse",
-          "height: 0 if root.grouped else dp(18)" in kv, None)
+          "height: 0 if root.grouped else dp(21)" in kv, None)
     check("kv: reply card block present",
           "dp(44) if root.reply_author else 0" in kv
-          and "'> @' + root.reply_author" in kv, None)
+          and "'@' + root.reply_author" in kv, None)
     check("kv: composer reply bar present",
-          "height: dp(32) if app.reply_draft else 0" in kv
+          "height: dp(48) if app.reply_draft else 0" in kv
           and "app.cancel_reply()" in kv, None)
 
     # --- _regroup_messages on a real grid ----------------------------------

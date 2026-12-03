@@ -238,7 +238,7 @@ def main():
         _step(row, 0.21)  # first update arms the clock; opacity still 0
         check("live row still 0 after the arming update", row.opacity == 0,
               repr(row.opacity))
-        _step(row, 0.21)  # halfway through the 0.42s fade
+        _step(row, 0.075)  # halfway through the chat row fade
         check("live row is mid-fade (0 < opacity < 1)",
               0 < row.opacity < 1, repr(row.opacity))
         check("live row animation still running at mid-fade",
@@ -312,6 +312,17 @@ def main():
               app.rendered == [("m-fetch-4", False)], str(app.rendered))
         check("prepend row is opacity 1 at once",
               _row_for(app, "m-fetch-4").opacity == 1)
+        check("prepended history sits at the visual top",
+              grid.children[-1] == _row_for(app, "m-fetch-4"))
+
+        viewport = types.SimpleNamespace(height=480, scroll_y=0.5)
+        timeline = types.SimpleNamespace(height=1600)
+        kc.sHadesClientApp._restore_timeline_scroll(viewport, timeline, 400, True)
+        check("live append keeps the reader's distance from the top",
+              abs((1 - viewport.scroll_y) * 1120 - 400) < 1)
+        kc.sHadesClientApp._restore_timeline_scroll(viewport, timeline, 400, False)
+        check("history prepend keeps the reader's distance from the bottom",
+              abs(viewport.scroll_y * 1120 - 400) < 1)
 
         # --- cached-channel bulk render does not animate -----------------
         kc.offline_store.recent = lambda *a: [msg("m-cached-1"),
