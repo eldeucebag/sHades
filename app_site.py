@@ -21,6 +21,7 @@ try:
     from kivy.properties import BooleanProperty
     from kivy.uix.boxlayout import BoxLayout
     from kivy.uix.behaviors import ButtonBehavior
+    from kivy.uix.textinput import TextInput
     from kivy.clock import Clock
     from kivy.graphics import Color
     from kivy.properties import ListProperty
@@ -137,12 +138,20 @@ class SiteMixin:
             Clock.schedule_once(lambda dt: finish(manifest), 0)
         threading.Thread(target=work, daemon=True).start()
 
-    def _site_load_page(self, cid, path, push=False, restore_y=None):
+    def _site_load_page(self, cid, path, push=False, restore_y=None,
+                        vars=None):
         """Fetch + render one micron page. /page/... targets are the guild's
         own pages (raw request); everything else is a site resource (v1).
         push records the page being left (with its scroll position) on
         the back stack and drops the forward stack; restore_y is the
-        scroll position a Back/Forward navigation restores (None = top)."""
+        scroll position a Back/Forward navigation restores (None = top).
+        vars carries the page-form payload for /page/ form submission
+        (var_<name> keys, the NomadNet Browser shape); None = plain fetch."""
+        # getattr guard: minimal test stubs bind this method onto a bare
+        # namespace without the rest of the mixin (sitenav battery)
+        _cancel_live = getattr(self, "_cancel_site_live", None)
+        if _cancel_live is not None:
+            _cancel_live()
         if push and self._site_current:
             self._site_stack.append(
                 (self._site_current[0], self._site_current[1],
@@ -171,7 +180,7 @@ class SiteMixin:
             text, err, can_edit = None, "unknown", False
             try:
                 if path.startswith("/page/"):
-                    raw = api.fetch_file(path)
+                    raw = api.fetch_file(path, data=vars or None)
                     if raw is not None:
                         text = raw.decode("utf-8", "replace")
                     else:
@@ -364,6 +373,12 @@ class SiteMixin:
         if cur and self._channel_cid(cur) != cid:
             return   # user switched away while the page was in flight
         self._site_src_text = text
+        # page-form state + live partials belong to the page being rendered
+        self._site_fields = {}
+        self._site_refmap = {}
+        _cancel_live = getattr(self, "_cancel_site_live", None)
+        if _cancel_live is not None:
+            _cancel_live()
         grid = main.ids.message_grid
         grid.clear_widgets()
         self._remove_skeleton(getattr(self, "_skeleton_cid", None))
@@ -400,10 +415,15 @@ class SiteMixin:
     def _micron_blocks_into(self, container, blocks, cid, media_ok=True):
         """The micron block loop shared by the main render and the site
         editor's preview. media_ok=False (editor preview) renders media
-        runs as text so the preview never reaches for the network."""
+        runs as text so the preview never reaches for the network, form
+        fields as inert labels, and never schedules live partials."""
         bg = micron_page_bg(blocks, self._site_theme)
         if bg and isinstance(container, SitePage):
             container.bg_color = self._hex6_to_rgba(bg)
+        if getattr(self, "_site_refmap", None) is None:
+            self._site_refmap = {}
+        if getattr(self, "_site_fields", None) is None:
+            self._site_fields = {}
         for b in blocks:
             t = b["type"]
             if t == "directive":
@@ -420,6 +440,35 @@ class SiteMixin:
                     _escape(b["text"]), code=True))
                 continue
             runs = b.get("runs") or []
+            for r in runs:
+                if r.get("link"):
+                    # ref taps deliver the escaped link text, which kivy
+                    # unescapes back to the raw target -- key the map so
+                    # _micron_link_tapped can recover the run's vars
+                    self._site_refmap.setdefault(r["link"], r)
+            if (len(runs) == 1 and runs[0].get("refresh")
+                    and (runs[0].get("link") or "").startswith("/page/")
+                    and media_ok):
+                # auto-refresh partial: the streaming leg of the AI chat.
+                # The region re-fetches its own page on a Clock and
+                # re-renders in place, under the same current-page guard
+                # as a manual navigation.
+                region = BoxLayout(orientation="vertical",
+                                   size_hint_y=None, height=dp(1))
+                region.bind(minimum_height=region.setter("height"))
+                container.add_widget(region)
+                self._schedule_site_live(cid, runs[0]["link"],
+                                         runs[0]["refresh"], region)
+                continue
+            if any("field" in r for r in runs):
+                if media_ok:
+                    self._micron_form_row(container, runs)
+                else:
+                    container.add_widget(self._micron_label(
+                        "[i][field: %s][/i]" % _escape(" ".join(
+                            r.get("field", "") for r in runs
+                            if "field" in r))))
+                continue
             if len(runs) == 1 and micron_media_target(runs[0].get("link") or ""):
                 if media_ok:
                     self._add_site_media(container, cid, runs[0])
@@ -429,6 +478,82 @@ class SiteMixin:
             else:
                 container.add_widget(self._micron_label(
                     runs_to_markup(runs, _escape), center=b.get("center")))
+
+    def _cancel_site_live(self):
+        """Stop every auto-refresh partial scheduled by the page on
+        screen; called before any navigation and every page render."""
+        for ev in getattr(self, "_site_live_clocks", None) or []:
+            try:
+                ev.cancel()
+            except Exception:
+                pass
+        self._site_live_clocks = []
+
+    def _schedule_site_live(self, cid, target, interval, region):
+        """Re-fetch one auto-refresh partial and re-render it in place
+        every `interval` seconds (the AI chat's streaming leg). The fetch
+        runs on a worker like a manual navigation; the render is dropped
+        unless the page is still the one on screen."""
+        self._site_live_clocks = getattr(self, "_site_live_clocks", None) or []
+
+        def tick(dt):
+            api = self.guild_api
+            if not api:
+                return
+            current = getattr(self, "_site_current", None)
+
+            def work():
+                text = None
+                try:
+                    raw = api.fetch_file(target)
+                    if raw is not None:
+                        text = raw.decode("utf-8", "replace")
+                except Exception:
+                    text = None
+
+                def finish(dt2):
+                    if getattr(self, "_site_current", None) is not current:
+                        return
+                    if text is None:
+                        return
+                    region.clear_widgets()
+                    try:
+                        self._micron_blocks_into(
+                            region, micron_parse(text), cid, media_ok=False)
+                    except Exception:
+                        pass
+                Clock.schedule_once(finish, 0)
+            threading.Thread(target=work, daemon=True).start()
+
+        self._site_live_clocks.append(
+            Clock.schedule_interval(tick, max(1, interval)))
+
+    def _micron_form_row(self, container, runs):
+        """One micron para carrying page-form field runs: text runs render
+        as compact labels, field runs as single-line inputs, link runs as
+        ref labels; the input values submit with the next activated link
+        (NomadNet page-form semantics -- the AI chat composer on
+        /page/sHades/llm.mu is the first consumer)."""
+        row = BoxLayout(orientation="horizontal", size_hint_y=None,
+                        height=dp(42), spacing=dp(8))
+        for r in runs:
+            name = r.get("field")
+            if name:
+                inp = TextInput(text=r.get("text") or "", multiline=False,
+                                size_hint=(1, None), height=dp(36),
+                                font_size=sp(15), write_tab=False)
+                inp.background_color = (0.08, 0.09, 0.11, 1)
+                inp.foreground_color = (0.88, 0.9, 0.93, 1)
+                inp.cursor_color = (0.62, 0.78, 0.9, 1)
+                self._site_fields[name] = inp
+                row.add_widget(inp)
+            elif r.get("link") or (r.get("text") or "").strip():
+                lbl = self._micron_label(runs_to_markup([r], _escape))
+                lbl.size_hint_x = None
+                lbl.bind(texture_size=lambda inst, ts: setattr(
+                    inst, "width", max(dp(48), ts[0])))
+                row.add_widget(lbl)
+        container.add_widget(row)
 
     def _open_site_editor(self):
         """Enter the micron editor for the page currently on screen."""
@@ -658,7 +783,38 @@ class SiteMixin:
             try:
                 main = self.root.get_screen("main")
                 name = getattr(main, "_current_channel", "general")
-                self._site_load_page(self._channel_cid(name), target, push=True)
+                # page-form submission: every field rendered on the page
+                # plus the tapped run's var list ride the request as
+                # var_<name> keys (NomadNet Browser semantics; sHades.py
+                # get_data reads them). Constants win over field values.
+                payload = {}
+                for fname, inp in (getattr(self, "_site_fields", None)
+                                   or {}).items():
+                    try:
+                        payload["var_" + fname] = inp.text
+                    except Exception:
+                        pass
+                entry = (getattr(self, "_site_refmap", None)
+                         or {}).get(target) or {}
+                for item in (entry.get("vars") or "").split("|"):
+                    if not item:
+                        continue
+                    if "=" in item:
+                        k, v = item.split("=", 1)
+                        payload["var_" + k] = v
+                    else:
+                        inp = (getattr(self, "_site_fields", None)
+                               or {}).get(item)
+                        if inp is not None:
+                            payload["var_" + item] = inp.text
+                if payload:
+                    self._site_load_page(self._channel_cid(name), target,
+                                         push=True, vars=payload)
+                else:
+                    # legacy call shape: minimal test stubs bind
+                    # _site_load_page without a vars kwarg (sitenav battery)
+                    self._site_load_page(self._channel_cid(name), target,
+                                         push=True)
             except Exception:
                 pass
             return

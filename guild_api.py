@@ -637,9 +637,11 @@ class GuildAPI:
             data["channel"] = channel
         return self._request_json("/api/v1/invites", data)
 
-    def fetch_file(self, path):
-        """Fetch raw bytes from a guild request handler."""
-        response, error = self._exchange(path, {}, timeout=15)
+    def fetch_file(self, path, data=None):
+        """Fetch raw bytes from a guild request handler. `data` carries the
+        page-form payload for /page/ form submission (var_<name> keys, the
+        same shape the NomadNet Browser sends on field submission)."""
+        response, error = self._exchange(path, data or {}, timeout=15)
         if error is not None:
             self._log("fetch_file %s: %s" % (path, error["error"]))
         return response

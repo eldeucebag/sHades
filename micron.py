@@ -114,7 +114,16 @@ def _micron_runs(s):
                 cur["text"] += "`"
                 i += 1
                 continue
-            styled(s[i + 5:end], bg=micron_hex3(s[i + 2:i + 5]))
+            # the run interior is re-scanned: NomadNet page forms nest
+            # `<name` fields inside inverse runs ("`B333`<msg`>`b" --
+            # channel.mu/settings.mu emit exactly that), and the field
+            # must survive the bg wrapper
+            hexbg = micron_hex3(s[i + 2:i + 5])
+            flush()
+            for sub in _micron_runs(s[i + 5:end]):
+                if sub.get("bg") is None:
+                    sub["bg"] = hexbg
+                runs.append(sub)
             i = end + 2
         elif nxt == "[":
             end = s.find("]", i + 2)
@@ -125,8 +134,26 @@ def _micron_runs(s):
             parts = s[i + 2:end].split("`")
             # Micron same-node targets are colon-prefixed (":/page/x");
             # node-hash targets have no colon. Strip it either way.
-            styled(parts[0], link=(parts[1] if len(parts) > 1 else "").lstrip(":"))
+            # parts[2] (when present) is the link's var list (a|b=c): the
+            # page-form contract -- on activation the client submits the
+            # named fields plus these constants as var_/field_ request data.
+            styled(parts[0], link=(parts[1] if len(parts) > 1 else "").lstrip(":"),
+                   vars=(parts[2] if len(parts) > 2 else "") or None)
             i = end + 1
+        elif nxt == "<":
+            # NomadNet page form field: `<name` with the default value up
+            # to '>'. The kivy client renders it as a text input; on link
+            # activation the value rides var_<name> (sHades.py get_data).
+            end = s.find("`", i + 2)
+            if end == -1:
+                cur["text"] += "`"
+                i += 1
+                continue
+            name = s[i + 2:end]
+            gt = s.find(">", end + 1)
+            default = s[end + 1:gt] if gt != -1 else ""
+            styled(default, field=name)
+            i = (gt + 1) if gt != -1 else end + 1
         elif nxt == "{":
             end = s.find("}", i + 2)
             if end == -1:
@@ -135,14 +162,24 @@ def _micron_runs(s):
                 continue
             fields = s[i + 2:end].split("`")
             target = fields[0].lstrip(":") if fields else ""
-            styled(target or "live", link=target)
+            # fields[1] (when numeric) is the auto-refresh interval in
+            # seconds: the streaming mechanism behind the AI chat's live
+            # partial. 0/absent = render as a plain link, never refresh.
+            refresh = None
+            if len(fields) > 1 and fields[1].strip().isdigit():
+                # an explicit 0 pins never-refresh; positives pass through
+                refresh = int(fields[1]) or None
+            styled(target or "live", link=target, refresh=refresh)
             i = end + 1
         else:
             # unknown control (stray closers/backticks) -> literal
             cur["text"] += "`"
             i += 1
     flush()
-    return [r for r in runs if r.get("text") or r.get("link")]
+    # field runs carry no text of their own -- dropping them would lose
+    # every page-form input (the AI chat composer depends on this)
+    return [r for r in runs
+            if r.get("text") or r.get("link") or r.get("field")]
 
 
 def micron_parse(text):

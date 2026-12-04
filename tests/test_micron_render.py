@@ -95,8 +95,9 @@ def main():
 
     # ---- partials ----
     r = blocks("`{:/page/sHades/messages.mu`8`channel=abc}")[0]["runs"]
-    check("partial becomes a link", r == [{"text": "/page/sHades/messages.mu",
-                                           "link": "/page/sHades/messages.mu"}], r)
+    check("partial becomes a link (with its refresh interval)",
+          r == [{"text": "/page/sHades/messages.mu",
+                 "link": "/page/sHades/messages.mu", "refresh": 8}], r)
 
     # ---- tolerance ----
     b = blocks("")
@@ -120,6 +121,31 @@ def main():
           and m.count("[") == 4, m)   # 2 bold tags + 2 ref tags only
     check("markup wraps bold + ref",
           "[b]go[/b]" in m and "[ref=/p/1]x[/ref]" in m, m)
+
+    # ---- page forms + live partials (the AI chat page grammar) ----
+    r = blocks("`B333`<prompt`>`b  `[Send`:/page/sHades/llm_send.mu`prompt|token=abc]")[0]["runs"]
+    check("field nested in a bg run survives",
+          r[0].get("field") == "prompt" and r[0].get("bg") == "#333333", r)
+    link_run = next((x for x in r if x.get("vars")), None)
+    check("link run keeps its var list",
+          link_run is not None
+          and link_run.get("link") == "/page/sHades/llm_send.mu"
+          and link_run.get("vars") == "prompt|token=abc", r)
+    b = blocks("`{:/page/sHades/llm_live.mu`2}")[0]["runs"]
+    check("partial keeps its refresh interval",
+          b[0].get("link") == "/page/sHades/llm_live.mu"
+          and b[0].get("refresh") == 2, b)
+    b = blocks("`{:/page/x`0}")[0]["runs"]
+    check("partial refresh 0 = plain link", "refresh" not in b[0], b)
+    b = blocks("`<model`llama-3>")[0]["runs"]
+    check("field with default", b[0].get("field") == "model"
+          and b[0]["text"] == "llama-3", b)
+    r = blocks("`B333plain`b")[0]["runs"]
+    check("bg-only run unchanged by the interior re-scan",
+          r == [{"text": "plain", "bg": "#333333"}], r)
+    b = blocks("5 < 6 and 7 > 3")
+    check("bare < in text mode stays literal",
+          b[0]["runs"] == [{"text": "5 < 6 and 7 > 3"}], b)
 
     print(f"\n{len(PASS)} passed, {len(FAIL)} failed")
     if FAIL:

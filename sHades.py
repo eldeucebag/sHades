@@ -25,6 +25,8 @@ import sqlite3
 import hashlib
 import secrets
 import threading
+import urllib.error
+import urllib.request
 import updater
 import store
 from collections import defaultdict, deque
@@ -150,7 +152,7 @@ FIELD_ATTACHMENTS = LXMF.FIELD_FILE_ATTACHMENTS  # 0x05 — envelope ours (plan 
 
 # P11 version bridge: the server knows its own version. Lockstep with
 # buildozer.spec and kivy_client.APP_VERSION (tests/test_update_meta.py).
-SERVER_VERSION = "0.36.26"
+SERVER_VERSION = "0.36.27"
 
 # ----------------------------------------------------------------------------------
 # Database
@@ -911,7 +913,8 @@ def msg_row_json(row):
 def page_index(path, data, request_id, link_id, remote_identity, requested_at):
     out = [page_header()]
     out.append(f"> {GUILD_NAME}\n")
-    out.append("`F8a8Reticulum-native chat`f  `[Settings`:/page/sHades/settings.mu]\n")
+    out.append("`F8a8Reticulum-native chat`f  `[AI chat`:/page/sHades/llm.mu]"
+               "  `[Settings`:/page/sHades/settings.mu]\n")
     out.append("-\n")
     out.append("> Channels\n")
     chans = store.list_channel_names(db, db_lock)
@@ -1290,6 +1293,322 @@ def page_save_settings(path, data, request_id, link_id, remote_identity, request
         out.append("Profile: `[your node`" + profile_node + "]\n")
     out.append("`[Back to guild`:/page/index.mu]\n")
     return "".join(out).encode("utf-8")
+
+# ----------------------------------------------------------------------------------
+# LLM chat (llamacpp web UI port): the hub is the ONLY party that talks HTTP.
+# It proxies a configured OpenAI-compatible endpoint (llama.cpp's server speaks
+# the same /chat/completions contract, OpenAI included) and renders each
+# viewer's conversation as Micron pages: llm.mu is the shell (prompt field +
+# send link + live partial), llm_live.mu re-renders the thread every
+# LLM_REFRESH_S so tokens appear as they stream. Threads persist per viewer
+# under STORAGE/llm/<hash>.json; the in-flight draft lives in RAM only.
+# Same laws as every page action: CSRF token (§7), rate_ok, esc_micron_text
+# on everything model- or user-supplied (render_content owns the markdown
+# subset and escapes line-starts; links only survive _LINK_TARGET).
+# ----------------------------------------------------------------------------------
+
+LLM_REFRESH_S     = 2      # live partial refresh interval baked into llm.mu
+LLM_TIMEOUT_S     = 180    # HTTP deadline for one completion request
+LLM_MAX_TURNS     = 40     # thread cap (oldest trimmed before the request)
+LLM_DRAFT_TAIL    = 1600   # characters of the streaming draft shown while busy
+LLM_STATE = {}             # viewer -> {"draft","busy","cancel","error"}
+LLM_STATE_LOCK = threading.Lock()
+
+
+def _llm_state_default():
+    return {"draft": "", "busy": False, "cancel": False, "error": ""}
+
+LLM_UNCONFIGURED = ("`F855`!model not configured!`\n"
+                    "cAn admin must set the endpoint on this page's"
+                    " config section (llm_base_url / llm_model).\n")
+
+def _llm_cfg():
+    """Effective endpoint config from the server_config table (U8)."""
+    return {
+        "base_url": (_cfg_get("llm_base_url")
+                     or "http://127.0.0.1:8080/v1").rstrip("/"),
+        "api_key": _cfg_get("llm_api_key") or "",
+        "model": _cfg_get("llm_model") or "",
+        "system": (_cfg_get("llm_system_prompt")
+                   or "You are a helpful assistant inside the sHades guild."),
+    }
+
+def _llm_thread_path(viewer):
+    d = os.path.join(STORAGE, "llm")
+    os.makedirs(d, exist_ok=True)
+    # keyed by a hash of the canonical viewer hash: the raw hash would be
+    # fine too, but the short digest keeps filenames uniform and bound
+    return os.path.join(d, hashlib.sha256(
+        viewer.encode("utf-8")).hexdigest()[:32] + ".json")
+
+def _llm_thread_load(viewer):
+    try:
+        with open(_llm_thread_path(viewer), encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and isinstance(data.get("turns"), list):
+            return data
+    except Exception:
+        pass
+    return {"turns": []}
+
+def _llm_thread_save(viewer, thread):
+    tmp = _llm_thread_path(viewer) + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(thread, f)
+    os.replace(tmp, _llm_thread_path(viewer))
+
+def _llm_state(viewer):
+    """Locked state accessor. NEVER call while already holding
+    LLM_STATE_LOCK -- threading.Lock is not reentrant (v0.36.27 receipt:
+    page_llm deadlocked exactly that way); inside a locked region touch
+    LLM_STATE[viewer] directly via _llm_state_default()."""
+    with LLM_STATE_LOCK:
+        return LLM_STATE.setdefault(viewer, _llm_state_default())
+
+def _llm_openai_chat(cfg, turns, state):
+    """POST {base_url}/chat/completions with stream=true and fold the SSE
+    deltas into state['draft']. Returns the assembled reply text. Raises on
+    any HTTP/transport failure; honors state['cancel'] between chunks."""
+    messages = [{"role": "system", "content": cfg["system"]}]
+    messages += [{"role": t["role"], "content": t["content"]} for t in turns]
+    body = json.dumps({"model": cfg["model"], "messages": messages,
+                       "stream": True}).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    if cfg["api_key"]:
+        headers["Authorization"] = "Bearer " + cfg["api_key"]
+    req = urllib.request.Request(cfg["base_url"] + "/chat/completions",
+                                 data=body, headers=headers)
+    reply = []
+    with LLM_STATE_LOCK:
+        state["draft"] = ""
+    with urllib.request.urlopen(req, timeout=LLM_TIMEOUT_S) as resp:
+        for raw in resp:
+            with LLM_STATE_LOCK:
+                if state["cancel"]:
+                    break
+            line = raw.decode("utf-8", "replace").strip()
+            if not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            if payload == "[DONE]":
+                break
+            try:
+                chunk = json.loads(payload)
+                piece = ((chunk.get("choices") or [{}])[0]
+                         .get("delta", {}).get("content")) or ""
+            except Exception:
+                piece = ""
+            if piece:
+                reply.append(piece)
+                with LLM_STATE_LOCK:
+                    state["draft"] += piece
+    return "".join(reply)
+
+def _llm_generate(viewer):
+    """Worker thread: run the completion for the stored thread, then append
+    the assistant turn. Every exit path clears busy so the shell unblocks."""
+    state = _llm_state(viewer)
+    try:
+        cfg = _llm_cfg()
+        if not cfg["model"]:
+            raise RuntimeError("llm_model is not configured")
+        thread = _llm_thread_load(viewer)
+        reply = _llm_openai_chat(cfg, thread["turns"][-LLM_MAX_TURNS:], state)
+        thread["turns"].append({"role": "assistant", "content": reply,
+                                "ts": now()})
+        _llm_thread_save(viewer, thread)
+        with LLM_STATE_LOCK:
+            state["draft"] = ""
+            state["busy"] = False
+            state["error"] = ""
+        RNS.log("llm: reply for %s (%d chars)" % (viewer[:12], len(reply)),
+                RNS.LOG_DEBUG)
+    except Exception as e:
+        with LLM_STATE_LOCK:
+            state["busy"] = False
+            state["error"] = "model request failed: %s" % e
+        RNS.log("llm generate failed for %s: %s" % (viewer[:12], e),
+                RNS.LOG_ERROR)
+
+def _llm_admin(viewer):
+    return viewer is not None and has_role_perm(viewer, PERMS["ADMIN"])
+
+@route("/page/sHades/llm.mu")
+def page_llm(path, data, request_id, link_id, remote_identity, requested_at):
+    viewer = viewer_of(remote_identity)
+    if viewer is None:
+        return PAGE_IDENTITY_REQUIRED.encode("utf-8")
+    out = [page_header()]
+    out.append("> AI chat\n-\n")
+    cfg = _llm_cfg()
+    out.append("`F8a8model`f " + (esc_micron_text(cfg["model"]) or
+               "`F555(not configured)`f") + "\n")
+    # the live subframe: the thread re-renders itself every LLM_REFRESH_S,
+    # which is what makes a streamed reply appear token by token
+    out.append("`{:/page/sHades/llm_live.mu`%d}\n" % LLM_REFRESH_S)
+    out.append("-\n")
+    token = issue_token(viewer, "llm:" + viewer)
+    out.append("`B333`<prompt`>`b  `[Send`:/page/sHades/llm_send.mu"
+               "`prompt|token=" + token + "]\n")
+    ntoken = issue_token(viewer, "llmnew:" + viewer)
+    out.append("`[New chat`:/page/sHades/llm_new.mu`token=" + ntoken + "]")
+    with LLM_STATE_LOCK:
+        busy = LLM_STATE.get(viewer, _llm_state_default())["busy"]
+    if busy:
+        stoken = issue_token(viewer, "llmstop:" + viewer)
+        out.append("  `[Stop`:/page/sHades/llm_stop.mu`token=" + stoken + "]")
+    out.append("\n`[Channels`:/page/index.mu]\n")
+    if _llm_admin(viewer):
+        out.append("-\n> Endpoint config (admin)\n")
+        out.append("`B333`<llm_base_url`" + esc_micron_text(cfg["base_url"])
+                   + ">`b\n")
+        out.append("`B333`<llm_model`" + esc_micron_text(cfg["model"])
+                   + ">`b\n")
+        out.append("`B333`<llm_system_prompt`"
+                   + esc_micron_text(cfg["system"]) + ">`b\n")
+        out.append("`B333`<llm_api_key`" + esc_micron_text(cfg["api_key"])
+                   + ">`b\n")
+        ctoken = issue_token(viewer, "llmcfg:" + viewer)
+        out.append("`[Save config`:/page/sHades/llm_config.mu`token="
+                   + ctoken + "]\n")
+    return "".join(out).encode("utf-8")
+
+@route("/page/sHades/llm_live.mu")
+def page_llm_live(path, data, request_id, link_id, remote_identity,
+                  requested_at):
+    viewer = viewer_of(remote_identity)
+    if viewer is None:
+        return b"cIdentification required for the AI chat."
+    state = _llm_state(viewer)
+    with LLM_STATE_LOCK:
+        draft, busy, error = state["draft"], state["busy"], state["error"]
+    cfg = _llm_cfg()
+    if not cfg["model"]:
+        return LLM_UNCONFIGURED.encode("utf-8")
+    thread = _llm_thread_load(viewer)
+    out = []
+    if error:
+        out.append("`F855`!" + esc_micron_text(error[:200]) + "!`\n")
+    if not thread["turns"] and not busy:
+        out.append("cNo conversation yet. Type a prompt below and [Send].\n")
+    for t in thread["turns"][-LLM_MAX_TURNS:]:
+        if t.get("role") == "user":
+            out.append("`F8a8you`f `F555" + fmt_time(t.get("ts", 0)) + "`f\n")
+            out.append(render_content(t.get("content") or "") + "\n\n")
+        else:
+            out.append("`!assistant`! `F555" + fmt_time(t.get("ts", 0))
+                       + "`f\n")
+            out.append(render_content(t.get("content") or "") + "\n\n")
+    if busy:
+        out.append("`F8a8assistant is thinking`f\n")
+        if draft:
+            out.append(esc_micron_text(draft[-LLM_DRAFT_TAIL:]) + "\n")
+        out.append("`F8a8_|_`f\n")
+    return "".join(out).encode("utf-8")
+
+@route("/page/sHades/llm_send.mu")
+def page_llm_send(path, data, request_id, link_id, remote_identity,
+                  requested_at):
+    viewer = viewer_of(remote_identity)
+    if viewer is None:
+        return PAGE_IDENTITY_REQUIRED.encode("utf-8")
+    prompt = (get_data(data, "prompt") or "").strip()
+    token = get_data(data, "token") or ""
+    state = _llm_state(viewer)
+    if not check_token(viewer, "llm:" + viewer, token):
+        return (page_header() + "> Expired form\n"
+                "cReload the chat and retry (one-time token).\n"
+                ).encode("utf-8")
+    with LLM_STATE_LOCK:
+        busy = state["busy"]
+    if busy:
+        return (page_header() + "> Still generating\n"
+                "cWait for the current reply, or [Stop] it first.\n"
+                ).encode("utf-8")
+    if not prompt:
+        return (page_header() + "> Nothing to send\n"
+                "cType a prompt first.\n").encode("utf-8")
+    if not rate_ok(viewer, "_llm"):
+        return (page_header() + "> Slow down\n"
+                "cRate limit: too many prompts per minute.\n").encode("utf-8")
+    if not _llm_cfg()["model"]:
+        return (page_header() + LLM_UNCONFIGURED).encode("utf-8")
+    thread = _llm_thread_load(viewer)
+    thread["turns"].append({"role": "user",
+                            "content": prompt[:MAX_CONTENT_LEN], "ts": now()})
+    thread["turns"] = thread["turns"][-LLM_MAX_TURNS:]
+    _llm_thread_save(viewer, thread)
+    with LLM_STATE_LOCK:
+        state["draft"] = ""
+        state["busy"] = True
+        state["cancel"] = False
+        state["error"] = ""
+    threading.Thread(target=_llm_generate, args=(viewer,),
+                     daemon=True).start()
+    return page_llm_live(path, data, request_id, link_id, remote_identity,
+                         requested_at)
+
+@route("/page/sHades/llm_new.mu")
+def page_llm_new(path, data, request_id, link_id, remote_identity,
+                 requested_at):
+    viewer = viewer_of(remote_identity)
+    if viewer is None:
+        return PAGE_IDENTITY_REQUIRED.encode("utf-8")
+    token = get_data(data, "token") or ""
+    if not check_token(viewer, "llmnew:" + viewer, token):
+        return (page_header() + "> Expired form\n"
+                "cReload the chat and retry.\n").encode("utf-8")
+    with LLM_STATE_LOCK:
+        state = LLM_STATE.get(viewer)
+        if state is not None:
+            state["draft"] = ""
+            state["busy"] = False
+            state["error"] = ""
+    try:
+        os.remove(_llm_thread_path(viewer))
+    except OSError:
+        pass
+    return page_llm(path, data, request_id, link_id, remote_identity,
+                    requested_at)
+
+@route("/page/sHades/llm_stop.mu")
+def page_llm_stop(path, data, request_id, link_id, remote_identity,
+                  requested_at):
+    viewer = viewer_of(remote_identity)
+    if viewer is None:
+        return PAGE_IDENTITY_REQUIRED.encode("utf-8")
+    token = get_data(data, "token") or ""
+    if not check_token(viewer, "llmstop:" + viewer, token):
+        return (page_header() + "> Expired form\n"
+                "cReload the chat and retry.\n").encode("utf-8")
+    with LLM_STATE_LOCK:
+        LLM_STATE.setdefault(viewer, _llm_state_default())["cancel"] = True
+    return page_llm(path, data, request_id, link_id, remote_identity,
+                    requested_at)
+
+@route("/page/sHades/llm_config.mu")
+def page_llm_config(path, data, request_id, link_id, remote_identity,
+                    requested_at):
+    viewer = viewer_of(remote_identity)
+    if viewer is None:
+        return PAGE_IDENTITY_REQUIRED.encode("utf-8")
+    token = get_data(data, "token") or ""
+    if not _llm_admin(viewer):
+        return (page_header() + "> Not allowed\n"
+                "cOnly guild admins can change the model endpoint.\n"
+                ).encode("utf-8")
+    if not check_token(viewer, "llmcfg:" + viewer, token):
+        return (page_header() + "> Expired form\n"
+                "cReload the chat and retry.\n").encode("utf-8")
+    for key in ("llm_base_url", "llm_model", "llm_system_prompt",
+                "llm_api_key"):
+        val = get_data(data, key)
+        if isinstance(val, str):
+            _cfg_set(key, val.strip()[:512])
+    _audit(viewer, "llm.config", None, "model=%s" %
+           (_cfg_get("llm_model") or "(unset)"))
+    return page_llm(path, data, request_id, link_id, remote_identity,
+                    requested_at)
 
 # ----------------------------------------------------------------------------------
 # API endpoints (plan §14 groundwork): msgpack in/out, UNPREFIXED keys.
