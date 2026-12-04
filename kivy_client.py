@@ -1650,6 +1650,15 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
     # Unified UI palette: edited in the config screen, persisted to
     # ui_config.json, referenced by kv_md.kv as app.theme_colors['key'].
     theme_colors = DictProperty({})
+    # U5/U8: admin flag + role list, filled from /api/v1/whoami. Kivy
+    # properties, NOT plain attributes: kv_md.kv's add_channel_btn binds
+    # opacity/disabled to app._can_create_channels(), and a kv rule only
+    # re-evaluates when a tracked property fires -- plain attributes made
+    # the + button evaluate once at build time (before whoami could land)
+    # and stay invisible forever (v0.36.28 receipt: "none for channels
+    # are visible" on desktop).
+    i_am_admin = BooleanProperty(False)
+    my_roles = ListProperty([])
     # sitenav (d/g): persistent site nav bar state, bound by kv_md.kv.
     # visible = a site page is on screen; path = "#channel /path" crumb;
     # can_back/can_forward gate the bar's Back/Forward controls.
