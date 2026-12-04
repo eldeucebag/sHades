@@ -209,7 +209,12 @@ def main():
 
         # ---- settings/profile page flow (token-based page submit) ----
         settings_page = page("/page/sHades/settings.mu", {})
-        mtok = re.search(rb"token=([0-9a-f]{32})", settings_page)
+        # scope the extraction to the save_settings form: the page also
+        # carries the admin endpoint form (llm_config.mu) with its OWN
+        # one-time token, and a page-wide "first token=" match grabs the
+        # wrong scope (v0.36.28 receipt: Expired form + six cascades)
+        mtok = re.search(rb"save_settings\.mu`token=([0-9a-f]{32})",
+                         settings_page)
         check("settings page renders a token", mtok is not None, settings_page[:200])
         if mtok:
             token = mtok.group(1).decode()
