@@ -244,6 +244,30 @@ def main():
                 sHades.LLM_STATE.setdefault(
                     VIEWER, sHades._llm_state_default())["cancel"] = False
 
+        # ---- 7b. default ai-harness site channel seeding ----
+        created = {}
+        real_ensure, real_sfp = sHades.ensure_channel, sHades._site_file_path
+        sHades.ensure_channel = lambda name, kind="chat": created.setdefault(
+            (name, kind), "d" * 64)
+        sHades._site_file_path = lambda cid, rel: os.path.join(
+            sHades.STORAGE, "sites", cid, rel.lstrip("/"))
+        try:
+            sHades._ensure_ai_harness_channel()
+            idx = os.path.join(sHades.STORAGE, "sites", "d" * 64, "index.mu")
+            check("ai-harness site seeded with the harness page",
+                  os.path.isfile(idx)
+                  and b"llm_live.mu" in open(idx, "rb").read()
+                  and b"/page/sHades/llm.mu" in open(idx, "rb").read(), idx)
+            mtime = os.path.getmtime(idx)
+            sHades._ensure_ai_harness_channel()
+            check("re-seed never clobbers a customized page",
+                  os.path.getmtime(idx) == mtime)
+            check("seeding created the site-kind channel",
+                  ("ai-harness", "site") in created, created)
+        finally:
+            sHades.ensure_channel, sHades._site_file_path = \
+                real_ensure, real_sfp
+
         # ---- 8. config save: admin-only, fresh token ----
         resp = sHades.page_llm_config(
             "/page/sHades/llm_config.mu",

@@ -152,7 +152,7 @@ FIELD_ATTACHMENTS = LXMF.FIELD_FILE_ATTACHMENTS  # 0x05 — envelope ours (plan 
 
 # P11 version bridge: the server knows its own version. Lockstep with
 # buildozer.spec and kivy_client.APP_VERSION (tests/test_update_meta.py).
-SERVER_VERSION = "0.36.28"
+SERVER_VERSION = "0.36.29"
 
 # ----------------------------------------------------------------------------------
 # Database
@@ -1622,6 +1622,47 @@ def page_llm_config(path, data, request_id, link_id, remote_identity,
     # the form lives in settings now; land the admin back there
     return page_settings(path, data, request_id, link_id, remote_identity,
                          requested_at)
+
+AI_HARNESS_INDEX_MU = (
+    "#!c=0\n"
+    "> AI harness\n"
+    "-\n"
+    "The guild's AI chat: the hub proxies an OpenAI-compatible\n"
+    "endpoint (llama.cpp's server speaks the same contract) and\n"
+    "streams the reply into the live thread below.\n"
+    "-\n"
+    "`{:/page/sHades/llm_live.mu`2}\n"
+    "-\n"
+    "`[Open the AI chat`:/page/sHades/llm.mu]  "
+    "`[Back to channels`:/page/index.mu]\n"
+)
+
+def _ensure_ai_harness_channel():
+    """tay: the AI harness ships as a default site channel on every
+    install -- fresh boots AND existing hubs (ensure_channel is
+    idempotent, NOCASE by name). The site's /index.mu is seeded ONLY
+    when absent, so an admin who customized the page is never
+    clobbered; handler registration rides the same path as
+    _seed_default_site (request handlers live only in RAM -- the boot
+    re-registration loop covers everything already on disk)."""
+    cid = ensure_channel("ai-harness", kind="site")
+    if not cid:
+        return
+    fpath = _site_file_path(cid, "index.mu")
+    if fpath is None or os.path.isfile(fpath):
+        return
+    try:
+        os.makedirs(os.path.dirname(fpath), exist_ok=True)
+        with open(fpath, "wb") as f:
+            f.write(AI_HARNESS_INDEX_MU.encode("utf-8"))
+    except OSError as e:
+        RNS.log(f"ai-harness seed failed {cid}: {e}", RNS.LOG_ERROR)
+        return
+    if node_destination is not None:
+        node_destination.register_request_handler(
+            f"/file/sites/{cid}/index.mu", serve_site_file,
+            allow=RNS.Destination.ALLOW_ALL, auto_compress=32_000_000)
+    RNS.log(f"ai-harness channel seeded: {cid}", RNS.LOG_INFO)
 
 # ----------------------------------------------------------------------------------
 # API endpoints (plan §14 groundwork): msgpack in/out, UNPREFIXED keys.
@@ -4913,6 +4954,7 @@ def run(argv=None):
                     allow=RNS.Destination.ALLOW_ALL, auto_compress=32_000_000)
 
     ensure_channel("general")
+    _ensure_ai_harness_channel()
 
     # Seed the moderator set from moderators.txt (boot-time source of truth).
     # Without this, MODERATORS stays empty and ban/mod paths never authorize.
