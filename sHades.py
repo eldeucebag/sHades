@@ -152,7 +152,7 @@ FIELD_ATTACHMENTS = LXMF.FIELD_FILE_ATTACHMENTS  # 0x05 — envelope ours (plan 
 
 # P11 version bridge: the server knows its own version. Lockstep with
 # buildozer.spec and kivy_client.APP_VERSION (tests/test_update_meta.py).
-SERVER_VERSION = "0.36.27"
+SERVER_VERSION = "0.36.28"
 
 # ----------------------------------------------------------------------------------
 # Database
@@ -1262,6 +1262,28 @@ def page_settings(path, data, request_id, link_id, remote_identity, requested_at
     out.append("`B333`<username`" + esc_micron_text(username) + ">`b\n\n")
     out.append("Profile node hash (32 hex chars, optional — makes your name clickable):\n")
     out.append("`B333`<profile_node`" + esc_micron_text(profile_node) + ">`b\n\n")
+    if has_role_perm(viewer, PERMS["ADMIN"]):
+        # the AI chat's OpenAI-compatible endpoint lives here so endpoint
+        # config is discoverable in settings, not buried on the chat page
+        cfg = _llm_cfg()
+        out.append("-\n> AI model endpoint (admin)\n")
+        out.append("OpenAI-compatible base URL (llama.cpp: "
+                   "http://127.0.0.1:8080/v1):\n")
+        out.append("`B333`<llm_base_url`" + esc_micron_text(cfg["base_url"])
+                   + ">`b\n\n")
+        out.append("Model name:\n")
+        out.append("`B333`<llm_model`" + esc_micron_text(cfg["model"])
+                   + ">`b\n\n")
+        out.append("System prompt:\n")
+        out.append("`B333`<llm_system_prompt`" + esc_micron_text(cfg["system"])
+                   + ">`b\n\n")
+        out.append("API token (optional -- blank for a local llama.cpp "
+                   "server):\n")
+        out.append("`B333`<llm_api_key`" + esc_micron_text(cfg["api_key"])
+                   + ">`b\n\n")
+        ctoken = issue_token(viewer, "llmcfg:" + viewer)
+        out.append("`[Save endpoint`:/page/sHades/llm_config.mu`token="
+                   + ctoken + "]\n\n")
     out.append("`[Save`:/page/sHades/save_settings.mu`token=" + token + "]\n")
     out.append("`[Back`:/page/index.mu]\n")
     return "".join(out).encode("utf-8")
@@ -1459,18 +1481,8 @@ def page_llm(path, data, request_id, link_id, remote_identity, requested_at):
         out.append("  `[Stop`:/page/sHades/llm_stop.mu`token=" + stoken + "]")
     out.append("\n`[Channels`:/page/index.mu]\n")
     if _llm_admin(viewer):
-        out.append("-\n> Endpoint config (admin)\n")
-        out.append("`B333`<llm_base_url`" + esc_micron_text(cfg["base_url"])
-                   + ">`b\n")
-        out.append("`B333`<llm_model`" + esc_micron_text(cfg["model"])
-                   + ">`b\n")
-        out.append("`B333`<llm_system_prompt`"
-                   + esc_micron_text(cfg["system"]) + ">`b\n")
-        out.append("`B333`<llm_api_key`" + esc_micron_text(cfg["api_key"])
-                   + ">`b\n")
-        ctoken = issue_token(viewer, "llmcfg:" + viewer)
-        out.append("`[Save config`:/page/sHades/llm_config.mu`token="
-                   + ctoken + "]\n")
+        # endpoint config lives in settings; keep it discoverable here
+        out.append("`F555[Endpoint config`:/page/sHades/settings.mu]\n")
     return "".join(out).encode("utf-8")
 
 @route("/page/sHades/llm_live.mu")
@@ -1607,8 +1619,9 @@ def page_llm_config(path, data, request_id, link_id, remote_identity,
             _cfg_set(key, val.strip()[:512])
     _audit(viewer, "llm.config", None, "model=%s" %
            (_cfg_get("llm_model") or "(unset)"))
-    return page_llm(path, data, request_id, link_id, remote_identity,
-                    requested_at)
+    # the form lives in settings now; land the admin back there
+    return page_settings(path, data, request_id, link_id, remote_identity,
+                         requested_at)
 
 # ----------------------------------------------------------------------------------
 # API endpoints (plan §14 groundwork): msgpack in/out, UNPREFIXED keys.

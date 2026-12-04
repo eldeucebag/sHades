@@ -113,6 +113,8 @@ def main():
     sHades._cfg_set = lambda k, v: cfg_sets.update({k: v})
     sHades.viewer_of = lambda ri: ri if isinstance(ri, str) else VIEWER
     sHades.has_role_perm = lambda u, bits: u == ADMIN
+    # settings.mu reads the users table; headless test has no db
+    sHades.store.user_row = lambda conn, lock, h: None
 
     try:
         # ---- 1. the happy path: send -> stream -> persisted thread ----
@@ -249,10 +251,32 @@ def main():
              "var_llm_api_key": "sk-x", "var_llm_system_prompt": "be brief",
              "var_token": sHades.issue_token(ADMIN, "llmcfg:" + ADMIN)},
             None, None, ADMIN, None).decode("utf-8")
-        check("admin config save lands in the config store",
+        check("admin config save lands in the store and returns settings",
               cfg_sets.get("llm_model") == "llama-3"
               and cfg_sets.get("llm_api_key") == "sk-x"
-              and "AI chat" in resp, cfg_sets)
+              and "AI model endpoint" in resp, cfg_sets)
+
+        # ---- endpoint config surfaces ----
+        settings_admin = sHades.page_settings(
+            "/page/sHades/settings.mu", {}, None, None, ADMIN,
+            None).decode("utf-8")
+        check("settings carries the endpoint form for admins",
+              "<llm_base_url`" in settings_admin
+              and "<llm_api_key`" in settings_admin
+              and "/page/sHades/llm_config.mu" in settings_admin,
+              settings_admin[:200])
+        settings_view = sHades.page_settings(
+            "/page/sHades/settings.mu", {}, None, None, VIEWER,
+            None).decode("utf-8")
+        check("settings hides the endpoint form from non-admins",
+              "llm_base_url" not in settings_view
+              and "AI model endpoint" not in settings_view,
+              settings_view[:200])
+        chat_admin = sHades.page_llm("/page/sHades/llm.mu", {}, None,
+                                     None, ADMIN, None).decode("utf-8")
+        check("chat page links admins to the endpoint settings",
+              "[Endpoint config`:/page/sHades/settings.mu]" in chat_admin,
+              chat_admin[:200])
         resp = sHades.page_llm_config(
             "/page/sHades/llm_config.mu",
             {"var_llm_model": "nope",
