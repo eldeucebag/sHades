@@ -92,10 +92,17 @@ def wait_for(pred, cap=5.0):
     CI (cold Linux runner) regularly overran the old time.sleep(0.3)
     flush windows; the assertions are unchanged -- only the wait is
     now bounded-by-completion rather than bounded-by-wall-clock.
+    The loop also pumps the Clock: the fetch path schedules its render
+    with Clock.schedule_once from the worker thread, and on a cold
+    runner that schedule can land AFTER the caller's tick loop has
+    burned out -- without a tick per poll the callback never runs
+    (v0.36.31 receipt: render checks failed on CI, passed locally).
     """
+    from kivy.clock import Clock
     deadline = time.time() + cap
     while not pred() and time.time() < deadline:
         time.sleep(0.025)
+        Clock.tick()
     return pred()
 
 
