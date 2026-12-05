@@ -127,9 +127,13 @@ def main():
               and "prompt|token=" in page, page[:200])
 
         resp = send(VIEWER, "say hi").decode("utf-8")
-        check("send immediately shows the user turn + thinking",
-              "you" in resp and "say hi" in resp
-              and "thinking" in resp, resp[:200])
+        # the send response is the full chat SHELL: its 2s live partial is
+        # what resolves "thinking" into the streamed reply in place -- a
+        # bare llm_live snapshot would sit frozen with nothing ticking
+        check("send returns the chat shell with a live partial",
+              "`{:/page/sHades/llm_live.mu`2}" in resp
+              and "<prompt`>" in resp
+              and "/page/sHades/llm_send.mu" in resp, resp[:200])
         check("send unblocks after the fake stream", wait_idle(VIEWER))
         live = sHades.page_llm_live("/page/sHades/llm_live.mu", {}, None,
                                     None, VIEWER, None).decode("utf-8")

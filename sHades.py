@@ -152,7 +152,7 @@ FIELD_ATTACHMENTS = LXMF.FIELD_FILE_ATTACHMENTS  # 0x05 — envelope ours (plan 
 
 # P11 version bridge: the server knows its own version. Lockstep with
 # buildozer.spec and kivy_client.APP_VERSION (tests/test_update_meta.py).
-SERVER_VERSION = "0.36.29"
+SERVER_VERSION = "0.36.30"
 
 # ----------------------------------------------------------------------------------
 # Database
@@ -1557,8 +1557,14 @@ def page_llm_send(path, data, request_id, link_id, remote_identity,
         state["error"] = ""
     threading.Thread(target=_llm_generate, args=(viewer,),
                      daemon=True).start()
-    return page_llm_live(path, data, request_id, link_id, remote_identity,
-                         requested_at)
+    # Return the full chat shell, NOT the bare llm_live snapshot: the
+    # snapshot has no auto-refresh partial, so "assistant is thinking"
+    # would sit frozen until the user navigated away (v0.36.29 receipt:
+    # send -> static thinking page -> Back to see the reply). The shell's
+    # 2s live partial resolves the thinking state into the streamed reply
+    # in place, and the composer is right there for the next prompt.
+    return page_llm(path, data, request_id, link_id, remote_identity,
+                    requested_at)
 
 @route("/page/sHades/llm_new.mu")
 def page_llm_new(path, data, request_id, link_id, remote_identity,
