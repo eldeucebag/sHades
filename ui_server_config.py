@@ -127,15 +127,18 @@ class _Tab:
 
     # -- widget scaffolding --------------------------------------------------
     def make_content(self):
-        self.box = BoxLayout(orientation="vertical", spacing=dp(8))
+        # no inner ScrollView: the whole tab (controls + rows) lives in
+        # the screen's panner, laid out at the design width -- portrait
+        # pans it instead of compressing fields under the buttons
+        self.box = BoxLayout(orientation="vertical", spacing=dp(8),
+                             size_hint=(1, None))
+        self.box.bind(minimum_height=self.box.setter("height"))
         self._build_controls()
-        scroll = ScrollView(size_hint=(1, 1))
         grid = GridLayout(cols=1, size_hint_y=None, spacing=dp(3),
                           padding=[dp(2)] * 2)
         grid.bind(minimum_height=grid.setter("height"))
-        scroll.add_widget(grid)
         self.grid = grid
-        self.box.add_widget(scroll)
+        self.box.add_widget(grid)
         self.reload()
         return self.box
 
@@ -870,6 +873,13 @@ class ServerConfigScreen(Screen):
                 names.append(title)
         return names
 
+    def _fit_root_width(self, panner, width):
+        """Root lays out at the panner's width, or the design width when
+        the screen is narrower (portrait) -- whichever is larger."""
+        root = getattr(self, "_root", None)
+        if root is not None:
+            root.width = max(width, _scaled(560))
+
     # -- build / switch ------------------------------------------------------
     def build_tabs(self):
         app = App.get_running_app()
@@ -883,25 +893,38 @@ class ServerConfigScreen(Screen):
         self.tab_content = {}
         self._tab_contents = {}
 
-        root = BoxLayout(orientation="vertical", padding=dp(6))
-        # G6 (UIX P2-1): the tab bar is 40px and its buttons are 40px
-        # tall -- 30px buttons are below the 40px touch target. (The
-        # _btn default stays 30px: tab-content rows are fixed 26-32px
-        # tall and would overflow with 40px buttons; that needs a
-        # row-height rework with a live connection to verify.)
+        # Portrait (the Android default) is ~360dp wide: laying the tabs
+        # out at screen width compressed the size-hinted fields under the
+        # fixed-width MD buttons until text overflowed. The tabs now lay
+        # out at a design width (>= 560dp) and the panner pans both axes,
+        # so nothing is compressed and every widget keeps its proportions.
+        panner = ScrollView(size_hint=(1, 1), do_scroll_x=True,
+                            do_scroll_y=True,
+                            scroll_type=["bars", "content"],
+                            bar_width=dp(6))
+        panner.bind(width=self._fit_root_width)
+        root = BoxLayout(orientation="vertical", padding=dp(6),
+                         size_hint=(None, None), width=_scaled(560))
+        self._root = root
+        root.bind(minimum_height=root.setter("height"))
         # the bar must fit its MD buttons: _btn adds dp(12) of chrome, so
         # a 40px button is 52px tall -- a 40px bar clipped it past its
-        # parent (the layout-overflow battery caught exactly that)
+        # parent (the layout-overflow battery caught exactly that). The
+        # G6 40px touch-target floor still holds.
         bar = BoxLayout(size_hint_y=None, height=_scaled(52), spacing=dp(4))
         back = _btn("< back", 90, 40, sp(12))
         back.bind(on_press=lambda _i: self._back())
         bar.add_widget(back)
         self._bar = bar
 
-        self._content_slot = BoxLayout()
+        self._content_slot = GridLayout(cols=1, size_hint=(1, None))
+        self._content_slot.bind(
+            minimum_height=self._content_slot.setter("height"))
         root.add_widget(bar)
         root.add_widget(self._content_slot)
-        self.add_widget(root)
+        panner.add_widget(root)
+        self.add_widget(panner)
+        self._fit_root_width(panner, panner.width)
 
         for tab_cls in TAB_CLASSES:
             if tab_cls.title not in self._visible_tab_names():
