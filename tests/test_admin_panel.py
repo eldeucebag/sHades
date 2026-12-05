@@ -172,7 +172,7 @@ def main():
 
     from kivy.clock import Clock
     from kivy.lang import Builder
-    from kivy.uix.button import Button
+    from kivymd.uix.button import MDButton, MDButtonText
 
     Builder.load_file(os.path.join(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -212,8 +212,12 @@ def main():
     check("tabbed screen built its tabs", len(tabs) >= 1, str(tabs))
 
     # --- the save path must not raise NameError (keeps the old pin) ------
+    # the panel is all-MD now: buttons are MDButtons whose text rides an
+    # MDButtonText child (a plain-Button walk finds zero after the rework)
     save_buttons = [w for w in _walk(screen)
-                    if isinstance(w, Button) and getattr(w, "text", "") == "save"]
+                    if isinstance(w, MDButton)
+                    and any(isinstance(c, MDButtonText) and c.text == "save"
+                            for c in w.children)]
     check("panel has a save button", len(save_buttons) >= 1,
           "%d save buttons" % len(save_buttons))
     if save_buttons:
