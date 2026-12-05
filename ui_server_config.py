@@ -271,8 +271,8 @@ class GeneralTab(_Tab):
         # attachments persistence (P3): the live mode, one tap to flip.
         # Ephemeral means bytes ride the server RAM registry (TTL +
         # cap) instead of disk: new uploads only, flip-back is safe.
-        a_row = BoxLayout(size_hint_y=None, height=_scaled(32),
-                          spacing=dp(4))
+        a_row = BoxLayout(size_hint_y=None, height=_scaled(52),
+                          spacing=dp(8))
         self.att_state = _row_label("attachments: saved", w=0.35)
         self.att_saved_btn = _btn("saved", 80, 30)
         self.att_eph_btn = _btn("ephemeral", 110, 30)
@@ -304,7 +304,7 @@ class GeneralTab(_Tab):
                                    height=_scaled(56),
                                    allow_stretch=True, keep_ratio=False)
         self.box.add_widget(self.banner_widget)
-        banner_row = BoxLayout(size_hint_y=None, height=_scaled(40),
+        banner_row = BoxLayout(size_hint_y=None, height=_scaled(52),
                                spacing=dp(8))
         bpick = _btn("set banner...", 110, 30)
         bclear = _btn("clear", 60, 30)
@@ -889,7 +889,10 @@ class ServerConfigScreen(Screen):
         # _btn default stays 30px: tab-content rows are fixed 26-32px
         # tall and would overflow with 40px buttons; that needs a
         # row-height rework with a live connection to verify.)
-        bar = BoxLayout(size_hint_y=None, height=_scaled(40), spacing=dp(4))
+        # the bar must fit its MD buttons: _btn adds dp(12) of chrome, so
+        # a 40px button is 52px tall -- a 40px bar clipped it past its
+        # parent (the layout-overflow battery caught exactly that)
+        bar = BoxLayout(size_hint_y=None, height=_scaled(52), spacing=dp(4))
         back = _btn("< back", 90, 40, sp(12))
         back.bind(on_press=lambda _i: self._back())
         bar.add_widget(back)

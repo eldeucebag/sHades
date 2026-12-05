@@ -140,8 +140,10 @@ class OverflowProbe(sHadesClientApp):
                     x, y, x2, y2 = wrect(w)
                     if (x < px - TOL or y < py - TOL
                             or x2 > px2 + TOL or y2 > py2 + TOL):
-                        over.append("%s %s outside %s"
-                                    % (screen.name, name(w), name(parent)))
+                        over.append("%s %s outside %s -- child rect %s, parent rect %s"
+                                    % (screen.name, name(w), name(parent),
+                                       [round(v) for v in wrect(w)],
+                                       [round(v) for v in wrect(parent)]))
             kids = [c for c in w.children
                     if c.width > 0 and c.height > 0
                     and not has_zero_ancestor(c)]
