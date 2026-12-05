@@ -19,6 +19,10 @@ import base64
 import os, sys, time, json
 
 os.environ.setdefault("KIVY_GL_BACKEND", "mock")
+# MDApp init touches metrics -> ensure_window -> SDL2; plain mock GL can
+# hang there headless (v0.36.30 receipt) -- the real client's fallback
+# order is LIBGL_ALWAYS_SOFTWARE first, mock only after that
+os.environ.setdefault("LIBGL_ALWAYS_SOFTWARE", "1")
 os.environ.setdefault("KIVY_NO_ARGS", "1")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -164,9 +168,11 @@ def main():
     except Exception as e:
         print("SKIP  ui_server_config import failed: %s" % e)
         return 0
-    from kivy.app import App
+    from kivymd.app import MDApp
 
-    class ProbeApp(App):
+    # the screen is all-MD now (FancyMDButton/MDTextField) and MD widgets
+    # need the running MDApp's theme -- a plain App crashed them
+    class ProbeApp(MDApp):
         def build(self):
             from kivy.uix.screenmanager import ScreenManager
             return ScreenManager()

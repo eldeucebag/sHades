@@ -30,8 +30,9 @@ import time
 from kivy.app import App
 from kivy.clock import Clock
 from kivy.metrics import dp, sp
+from kivymd.uix.button import MDButtonText
+from kivymd.uix.textfield import MDTextField, MDTextFieldHintText
 from kivy.uix.boxlayout import BoxLayout
-from kivy.uix.button import Button
 from kivy.uix.checkbox import CheckBox
 from kivy.uix.filechooser import FileChooserListView
 from kivy.uix.gridlayout import GridLayout
@@ -40,7 +41,8 @@ from kivy.uix.label import Label
 from kivy.uix.popup import Popup
 from kivy.uix.screenmanager import Screen
 from kivy.uix.scrollview import ScrollView
-from kivy.uix.textinput import TextInput
+from client_widgets import FancyMDButton
+from ui_scale import scaled
 import ui_fx
 
 # mirrors the server PERMS dict (sHades: view..admin)
@@ -55,11 +57,13 @@ PERM_BITS = (
 
 
 def _scaled(v):
-    return dp(v) * 1.0
+    """Config-row length: routed through the app's shared scale helper
+    (ui_scale.scaled) so the whole screen follows the one scale knob."""
+    return scaled(dp(v))
 
 
 def _row_label(text, w=0.5, h=26, fs=None):
-    fs = fs or sp(11)
+    fs = fs or sp(13)
     lbl = Label(text=text, size_hint_x=w, halign="left", valign="middle",
                 size_hint_y=None, height=_scaled(h), font_size=fs,
                 color=(0.85, 0.87, 0.9, 1))
@@ -68,10 +72,32 @@ def _row_label(text, w=0.5, h=26, fs=None):
 
 
 def _btn(text, width=70, h=30, fs=None):
-    fs = fs or sp(11)
-    return Button(text=text, size_hint_x=None, width=_scaled(width),
-                  size_hint_y=None, height=_scaled(h), font_size=fs,
-                  pos_hint={"center_y": 0.5})
+    """A house FancyMDButton for config rows: hover/press/disabled states
+    and live theme re-tinting come from the widget; the text rides an
+    MDButtonText child (MDButton carries none). Callers keep binding
+    on_press and toggling disabled exactly as before."""
+    fs = fs or sp(13)
+    btn = FancyMDButton(variant="outlined", theme_width="Custom",
+                        size_hint=(None, None),
+                        width=_scaled(width) + dp(24),
+                        height=_scaled(h) + dp(12),
+                        pos_hint={"center_y": 0.5})
+    label = MDButtonText(text=text, font_size=fs,
+                         theme_text_color="Custom",
+                         text_color=(0.88, 0.9, 0.93, 1),
+                         halign="center", valign="middle",
+                         shorten=False, bold=False)
+    btn.add_widget(label)
+    return btn
+
+
+def _field(hint, sx=0.6):
+    """An MDTextField with a hint line. MDTextField subclasses TextInput,
+    so every .text read/write and attribute keeps working. mode is
+    'filled' -- KivyMD 2.0 offers only filled/outlined (no 1.x 'line')."""
+    fld = MDTextField(mode="filled", size_hint=(sx, None))
+    fld.add_widget(MDTextFieldHintText(text=hint))
+    return fld
 
 
 def _int_in(txt):
@@ -176,9 +202,8 @@ class GeneralTab(_Tab):
     def _build_controls(self):
         self.entries = {}
 
-        m_row = BoxLayout(size_hint_y=None, height=_scaled(32), spacing=dp(4))
-        self.motd_entry = TextInput(hint_text="motd", multiline=False,
-                                    size_hint_x=0.6)
+        m_row = BoxLayout(size_hint_y=None, height=_scaled(52), spacing=dp(8))
+        self.motd_entry = _field("motd", 0.6)
         self.entries["motd"] = self.motd_entry
         m_save = _btn("save", 70, 30)
         m_save.bind(on_press=lambda _i: self.do_save_key("motd"))
@@ -186,9 +211,8 @@ class GeneralTab(_Tab):
         m_row.add_widget(m_save)
         self.box.add_widget(m_row)
 
-        n_row = BoxLayout(size_hint_y=None, height=_scaled(32), spacing=dp(4))
-        n_entry = TextInput(hint_text="guild name", multiline=False,
-                            size_hint_x=0.6)
+        n_row = BoxLayout(size_hint_y=None, height=_scaled(52), spacing=dp(8))
+        n_entry = _field("guild name", 0.6)
         self.entries["guild_name"] = n_entry
         n_save = _btn("save", 70, 30)
         n_save.bind(on_press=lambda _i: self.do_save_key("guild_name"))
@@ -196,9 +220,8 @@ class GeneralTab(_Tab):
         n_row.add_widget(n_save)
         self.box.add_widget(n_row)
 
-        s_row = BoxLayout(size_hint_y=None, height=_scaled(32), spacing=dp(4))
-        s_entry = TextInput(hint_text="slowmode (s, 0=off)", multiline=False,
-                            size_hint_x=0.6)
+        s_row = BoxLayout(size_hint_y=None, height=_scaled(52), spacing=dp(8))
+        s_entry = _field("slowmode (s, 0=off)", 0.6)
         self.entries["slowmode"] = s_entry
         s_save = _btn("save", 70, 30)
         s_save.bind(on_press=lambda _i: self.do_save_key("slowmode"))
@@ -206,9 +229,8 @@ class GeneralTab(_Tab):
         s_row.add_widget(s_save)
         self.box.add_widget(s_row)
 
-        r_row = BoxLayout(size_hint_y=None, height=_scaled(32), spacing=dp(4))
-        r_entry = TextInput(hint_text="registration: open|code",
-                            multiline=False, size_hint_x=0.6)
+        r_row = BoxLayout(size_hint_y=None, height=_scaled(52), spacing=dp(8))
+        r_entry = _field("registration: open|code", 0.6)
         self.entries["registration"] = r_entry
         r_save = _btn("save", 70, 30)
         r_save.bind(on_press=lambda _i: self.do_save_key("registration"))
@@ -221,9 +243,8 @@ class GeneralTab(_Tab):
         # verdicts mirror like every other config key. The peer pin is
         # the 64-hex node destination hash of the trusted serving peer
         # (P11d's gate compares the link identity's hash against it).
-        c_row = BoxLayout(size_hint_y=None, height=_scaled(32), spacing=dp(4))
-        c_entry = TextInput(hint_text="update channel: off|github|rns",
-                            multiline=False, size_hint_x=0.6)
+        c_row = BoxLayout(size_hint_y=None, height=_scaled(52), spacing=dp(8))
+        c_entry = _field("update channel: off|github|rns", 0.6)
         self.entries["update_channel"] = c_entry
         c_save = _btn("save", 70, 30)
         c_save.bind(on_press=lambda _i: self.do_save_key("update_channel"))
@@ -231,9 +252,8 @@ class GeneralTab(_Tab):
         c_row.add_widget(c_save)
         self.box.add_widget(c_row)
 
-        p_row = BoxLayout(size_hint_y=None, height=_scaled(32), spacing=dp(4))
-        p_entry = TextInput(hint_text="peer pin (64-hex node hash)",
-                            multiline=False, size_hint_x=0.6)
+        p_row = BoxLayout(size_hint_y=None, height=_scaled(52), spacing=dp(8))
+        p_entry = _field("peer pin (64-hex node hash)", 0.6)
         self.entries["update_channel_peer"] = p_entry
         p_save = _btn("save", 70, 30)
         p_save.bind(
@@ -467,9 +487,8 @@ class MembershipTab(_Tab):
     title = "Membership"
 
     def _build_controls(self):
-        row = BoxLayout(size_hint_y=None, height=_scaled(32), spacing=dp(4))
-        self.hash_entry = TextInput(hint_text="user hash (32 hex)",
-                                    multiline=False, size_hint_x=0.6)
+        row = BoxLayout(size_hint_y=None, height=_scaled(52), spacing=dp(8))
+        self.hash_entry = _field("user hash (32 hex)", 0.6)
         addm = _btn("add mod", 80, 30)
         adda = _btn("add admin", 90, 30)
         addm.bind(on_press=lambda _i: self._do_op("add"))
@@ -493,9 +512,9 @@ class MembershipTab(_Tab):
         self.grid.clear_widgets()
         for h in sorted(set(mods) | set(admins)):
             kind = "admin" if h in admins else "mod"
-            r = BoxLayout(size_hint_y=None, height=_scaled(26), spacing=dp(4))
+            r = BoxLayout(size_hint_y=None, height=_scaled(40), spacing=dp(4))
             r.add_widget(_row_label("%s  %s..." % (kind, h[:12]), w=0.7))
-            rm = _btn("remove", 70, 26, sp(10))
+            rm = _btn("remove", 70, 26, sp(12))
             rm.bind(on_press=lambda _i, hh=h, kk=kind: self._do_op(
                 "admin_remove" if kk == "admin" else "remove", hh))
             r.add_widget(rm)
@@ -531,22 +550,22 @@ class ChannelsTab(_Tab):
 
     def _channel_row(self, ch):
         cid = ch["id"]
-        row = BoxLayout(size_hint_y=None, height=_scaled(30), spacing=dp(2))
+        row = BoxLayout(size_hint_y=None, height=_scaled(52), spacing=dp(4))
         row.add_widget(_row_label("#%s  %s" % (ch["name"],
                                                ch.get("kind", "chat")),
                                   w=0.35))
-        topic = TextInput(text=ch.get("topic") or "", multiline=False,
-                          size_hint_x=0.35)
-        save_topic = _btn("topic", 60, 26, sp(10))
+        topic = _field(ch.get("topic") or "topic", 0.35)
+        topic.text = ch.get("topic") or ""
+        save_topic = _btn("topic", 60, 26, sp(12))
         save_topic.bind(on_press=lambda _i, c=cid, t=topic:
                         self._save_topic(c, t.text))
-        ed = _btn("perms...", 70, 26, sp(10))
+        ed = _btn("perms...", 70, 26, sp(12))
         ed.bind(on_press=lambda _i: self._open_perm_editor(ch))
         row.add_widget(topic)
         row.add_widget(save_topic)
         row.add_widget(ed)
         if getattr(self.client, "i_am_admin", False):
-            dele = _btn("delete", 60, 26, sp(10))
+            dele = _btn("delete", 60, 26, sp(12))
             dele.bind(on_press=lambda _i, c=cid, n=ch["name"]:
                       self._delete(c, n))
             row.add_widget(dele)
@@ -634,9 +653,8 @@ class RolesTab(_Tab):
 
     def _build_controls(self):
         self._perm_checks = {}
-        row = BoxLayout(size_hint_y=None, height=_scaled(32), spacing=dp(4))
-        self.new_role_name = TextInput(hint_text="new role name",
-                                       multiline=False, size_hint_x=0.25)
+        row = BoxLayout(size_hint_y=None, height=_scaled(52), spacing=dp(4))
+        self.new_role_name = _field("new role name", 0.25)
         row.add_widget(self.new_role_name)
         for label, _bit in PERM_BITS:
             cb = CheckBox(size_hint_x=None, width=_scaled(26),
@@ -649,12 +667,10 @@ class RolesTab(_Tab):
         row.add_widget(create)
         self.box.add_widget(row)
 
-        assign_row = BoxLayout(size_hint_y=None, height=_scaled(32),
+        assign_row = BoxLayout(size_hint_y=None, height=_scaled(52),
                                spacing=dp(4))
-        self.assign_user = TextInput(hint_text="user hash", multiline=False,
-                                     size_hint_x=0.55)
-        self.assign_role = TextInput(hint_text="role id", multiline=False,
-                                     size_hint_x=0.25)
+        self.assign_user = _field("user hash", 0.55)
+        self.assign_role = _field("role id", 0.25)
         go = _btn("assign", 70, 30)
         go.bind(on_press=lambda _i: self.do_assign(
             _role_id_from(self.assign_role.text), self.assign_user.text))
@@ -717,12 +733,12 @@ class RolesTab(_Tab):
         for role in res.get("roles") or []:
             bits = ", ".join(lbl for lbl, bit in PERM_BITS
                              if role["perms"] & bit) or "no perms"
-            row = BoxLayout(size_hint_y=None, height=_scaled(26),
+            row = BoxLayout(size_hint_y=None, height=_scaled(40),
                             spacing=dp(2))
             row.add_widget(_row_label(
                 "%s  [%s]  members=%s" % (role["name"], bits,
                                           role.get("members", "?")), w=0.85))
-            dele = _btn("delete", 60, 26, sp(10))
+            dele = _btn("delete", 60, 26, sp(12))
             dele.bind(on_press=lambda _i, rid=role["role_id"]:
                       self._delete(rid))
             row.add_widget(dele)
@@ -739,15 +755,11 @@ class InvitesTab(_Tab):
     title = "Invites"
 
     def _build_controls(self):
-        row = BoxLayout(size_hint_y=None, height=_scaled(32), spacing=dp(4))
-        self.label_in = TextInput(hint_text="label (optional)",
-                                  multiline=False, size_hint_x=0.35)
-        self.uses_in = TextInput(hint_text="max uses", multiline=False,
-                                 size_hint_x=0.15)
-        self.exp_in = TextInput(hint_text="expires in s", multiline=False,
-                                size_hint_x=0.15)
-        self.channel_in = TextInput(hint_text="channel cid (optional)",
-                                    multiline=False, size_hint_x=0.25)
+        row = BoxLayout(size_hint_y=None, height=_scaled(52), spacing=dp(4))
+        self.label_in = _field("label (optional)", 0.35)
+        self.uses_in = _field("max uses", 0.15)
+        self.exp_in = _field("expires in s", 0.15)
+        self.channel_in = _field("channel cid (optional)", 0.25)
         create = _btn("create", 70, 30)
         create.bind(on_press=lambda _i: self.do_create())
         row.add_widget(self.label_in)
@@ -777,13 +789,13 @@ class InvitesTab(_Tab):
                    % (inv.get("code", ""), inv.get("label") or "-",
                       inv.get("uses", 0), inv.get("max_uses") or "*",
                       exp_txt, suffix))
-            row = BoxLayout(size_hint_y=None, height=_scaled(26),
+            row = BoxLayout(size_hint_y=None, height=_scaled(40),
                             spacing=dp(2))
-            row.add_widget(_row_label(txt, w=0.8, fs=sp(10)))
-            cp = _btn("copy", 55, 26, sp(10))
+            row.add_widget(_row_label(txt, w=0.8, fs=sp(12)))
+            cp = _btn("copy", 55, 26, sp(12))
             cp.bind(on_press=lambda _i, code=inv.get("code", ""):
                     self._copy_link(code))
-            rv = _btn("revoke", 65, 26, sp(10))
+            rv = _btn("revoke", 65, 26, sp(12))
             rv.bind(on_press=lambda _i, code=inv.get("code"):
                     self._revoke(code))
             row.add_widget(cp)
@@ -897,10 +909,12 @@ class ServerConfigScreen(Screen):
             self._tab_contents[tab_cls.title] = content
             btn = _btn(tab_cls.title, 70, 40, sp(12))
             btn.size_hint_x = 1.0  # the tab strip splits evenly
-            btn.background_color = self._inactive
+            btn.variant = "ghost"  # _show_tab flips active tabs to primary
             btn.bind(on_press=lambda _i, t=tab_cls.title: self._show_tab(t))
             bar.add_widget(btn)
-            self.tab_buttons.append(btn)
+            # the MDButtonText child carries .text; _show_tab flips the
+            # parent button's variant for the active-tab highlight
+            self.tab_buttons.append(btn.children[0])
         if self.tab_buttons:
             self._show_tab(self.tab_buttons[0].text)
 
@@ -909,9 +923,9 @@ class ServerConfigScreen(Screen):
         if content is None:
             return
         self.current_tab = title
-        for b in self.tab_buttons:
-            b.background_color = self._active if b.text == title \
-                else self._inactive
+        for tb in self.tab_buttons:
+            # FancyMDButton re-tints on a variant change (on_variant fires)
+            tb.parent.variant = "primary" if tb.text == title else "ghost"
         self._content_slot.clear_widgets()
         self._content_slot.add_widget(content)
 

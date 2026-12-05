@@ -83,7 +83,7 @@ class FakeReceipt(object):
 class Serving(object):
     """The fake serving peer behind the link: REAL routes, fake wire."""
 
-    def __init__(self, version_stamp="0.36.31", wrong_sha=False,
+    def __init__(self, version_stamp="0.36.32", wrong_sha=False,
                  mangle=False):
         served = sHades.api_v1_update_serve_info(
             None, {}, 1, "fake-link", _FakeIdentity(PIN_HASH, "peer"), 0)
@@ -132,7 +132,7 @@ class _FakeLink(object):
         raise AssertionError("unexpected request %r" % path)
 
 
-def make_fake_rns(version_stamp="0.36.31", wrong_sha=False):
+def make_fake_rns(version_stamp="0.36.32", wrong_sha=False):
     """A copy of the real RNS module with a fake Identity/Destination/
     Link trio wired to the fake serving peer. sHades keeps its real
     module reference; only _rns_pull's local `import RNS` resolves to
@@ -212,7 +212,7 @@ def main():
         got = sHades._rns_pull()
         check("pull: the carrier returns the fetch dict",
               isinstance(got, dict)
-              and got["version"] == "0.36.31"
+              and got["version"] == "0.36.32"
               and got["bundle_name"]
               == "sHades-server-%s.tar.gz" % sHades.SERVER_VERSION
               and len(got["bundle_bytes"]) > 0
@@ -241,7 +241,7 @@ def main():
         check("happy path: check_and_apply(rns) stages and swaps, "
               "carrier=rns",
               res.get("swapped") is True and res.get("carrier") == "rns"
-              and res.get("new_version") == "0.36.31",
+              and res.get("new_version") == "0.36.32",
               {k: res.get(k) for k in ("swapped", "carrier",
                                        "new_version")})
 
@@ -359,7 +359,7 @@ def main():
         with open(os.path.join(
                 guard_tree, "update_staging", "pending_version"), "w",
                 encoding="ascii") as f:
-            f.write("sHades-server-0.36.31.tar.gz")
+            f.write("sHades-server-0.36.32.tar.gz")
         restored = sHades._update_boot_guard(guard_tree)
         now = open(os.path.join(guard_tree, "sHades.py"),
                    encoding="utf-8").read()
