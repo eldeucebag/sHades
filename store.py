@@ -103,6 +103,14 @@ CREATE TRIGGER IF NOT EXISTS llm_turns_ad AFTER DELETE ON llm_turns BEGIN
     INSERT INTO llm_turns_fts(llm_turns_fts, rowid, content, viewer)
     VALUES ('delete', old.id, old.content, old.viewer);
 END;
+CREATE TABLE IF NOT EXISTS llm_providers (
+    name TEXT PRIMARY KEY,
+    base_url TEXT NOT NULL DEFAULT '',
+    models_url TEXT NOT NULL DEFAULT '',
+    auth_type TEXT NOT NULL DEFAULT 'api_key',
+    api_key TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    active INTEGER NOT NULL DEFAULT 0);
 """
 
 
@@ -431,6 +439,67 @@ def llm_turn_search(conn, lock, viewer, query, limit=5):
                 "FROM llm_turns WHERE viewer = ? AND content LIKE ? "
                 "ORDER BY id DESC LIMIT ?",
                 (viewer, "%" + first + "%", limit)).fetchall()
+    return [dict(r) for r in rows]
+
+
+# ---------------------------------------------------------------------------
+# LLM provider profiles (plan_ai.md §4, stage 1): declarative endpoint
+# definitions in the shape of Hermes' ProviderProfile, reduced to what the
+# hub proxies: base URL, models URL (default {base_url}/models), auth type
+# (api_key | none), optional token, default model, and which profile is
+# active. Exactly one profile is active at a time; no active profile means
+# the legacy llm_* server_config keys still drive the endpoint.
+# ---------------------------------------------------------------------------
+
+def llm_provider_add(conn, lock, name, base_url, models_url, auth_type,
+                     api_key, model):
+    with lock:
+        conn.execute(
+            "INSERT INTO llm_providers (name, base_url, models_url, "
+            "auth_type, api_key, model) VALUES (?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(name) DO UPDATE SET base_url=excluded.base_url, "
+            "models_url=excluded.models_url, auth_type=excluded.auth_type, "
+            "api_key=excluded.api_key, model=excluded.model",
+            (name, base_url, models_url, auth_type, api_key, model))
+        conn.commit()
+
+
+def llm_provider_get(conn, lock, name):
+    with lock:
+        row = conn.execute("SELECT * FROM llm_providers WHERE name=?",
+                           (name,)).fetchone()
+    return dict(row) if row else None
+
+
+def llm_provider_delete(conn, lock, name):
+    with lock:
+        conn.execute("DELETE FROM llm_providers WHERE name=?", (name,))
+        conn.commit()
+
+
+def llm_provider_set_active(conn, lock, name):
+    with lock:
+        conn.execute("UPDATE llm_providers SET active=0")
+        conn.execute("UPDATE llm_providers SET active=1 WHERE name=?", (name,))
+        conn.commit()
+
+
+def llm_provider_active(conn, lock):
+    with lock:
+        row = conn.execute(
+            "SELECT * FROM llm_providers WHERE active=1 "
+            "ORDER BY name LIMIT 1").fetchone()
+    return dict(row) if row else None
+
+
+def llm_provider_list(conn, lock):
+    """All profiles; the token itself never leaves the store, only its
+    length (the admin page renders set/none)."""
+    with lock:
+        rows = conn.execute(
+            "SELECT name, base_url, models_url, auth_type, model, active, "
+            "length(api_key) AS key_len FROM llm_providers "
+            "ORDER BY active DESC, name").fetchall()
     return [dict(r) for r in rows]
 
 

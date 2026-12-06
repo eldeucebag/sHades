@@ -153,7 +153,7 @@ FIELD_ATTACHMENTS = LXMF.FIELD_FILE_ATTACHMENTS  # 0x05 — envelope ours (plan 
 
 # P11 version bridge: the server knows its own version. Lockstep with
 # buildozer.spec and kivy_client.APP_VERSION (tests/test_update_meta.py).
-SERVER_VERSION = "0.36.33"
+SERVER_VERSION = "0.36.34"
 
 # ----------------------------------------------------------------------------------
 # Database
@@ -1285,6 +1285,13 @@ def page_settings(path, data, request_id, link_id, remote_identity, requested_at
         ctoken = issue_token(viewer, "llmcfg:" + viewer)
         out.append("`[Save endpoint`:/page/sHades/llm_config.mu`token="
                    + ctoken + "]\n\n")
+        out.append("`[AI model providers`:/page/sHades/llm_providers.mu]"
+                   " — profiles with a health check and model listing\n")
+        if cfg["profile"]:
+            out.append("`F555Profile "
+                       + esc_micron_text(cfg["profile"])
+                       + " is active; these values are the fallback."
+                       "`f\n\n")
     out.append("`[Save`:/page/sHades/save_settings.mu`token=" + token + "]\n")
     out.append("`[Back`:/page/index.mu]\n")
     return "".join(out).encode("utf-8")
@@ -1361,15 +1368,56 @@ LLM_UNCONFIGURED = ("`F855`!model not configured!`\n"
                     " config section (llm_base_url / llm_model).\n")
 
 def _llm_cfg():
-    """Effective endpoint config from the server_config table (U8)."""
-    return {
-        "base_url": (_cfg_get("llm_base_url")
-                     or "http://127.0.0.1:8080/v1").rstrip("/"),
-        "api_key": _cfg_get("llm_api_key") or "",
-        "model": _cfg_get("llm_model") or "",
-        "system": (_cfg_get("llm_system_prompt")
-                   or "You are a helpful assistant inside the sHades guild."),
-    }
+    """Effective endpoint config (plan_ai.md §4): the ACTIVE provider
+    profile when one exists, else the legacy llm_* server_config keys
+    (pre-profile hubs keep working untouched). models_url defaults to
+    {base_url}/models; system prompt stays a guild-wide setting."""
+    system = (_cfg_get("llm_system_prompt")
+              or "You are a helpful assistant inside the sHades guild.")
+    try:
+        prof = store.llm_provider_active(db, db_lock)
+    except Exception:
+        prof = None
+    if prof:
+        base = (prof["base_url"] or "http://127.0.0.1:8080/v1").rstrip("/")
+        return {"base_url": base,
+                "api_key": prof["api_key"] or "",
+                "model": prof["model"] or "",
+                "system": system,
+                "auth_type": prof["auth_type"] or "api_key",
+                "models_url": (prof["models_url"] or base
+                               + "/models").rstrip("/"),
+                "profile": prof["name"]}
+    base = (_cfg_get("llm_base_url")
+            or "http://127.0.0.1:8080/v1").rstrip("/")
+    return {"base_url": base,
+            "api_key": _cfg_get("llm_api_key") or "",
+            "model": _cfg_get("llm_model") or "",
+            "system": system,
+            "auth_type": "api_key",
+            "models_url": (base + "/models"),
+            "profile": ""}
+
+
+LLM_PROVIDER_NAME_RE = re.compile(r"^[a-zA-Z0-9_\-]{1,32}$")
+
+
+def _llm_provider_probe(cfg, timeout=10):
+    """Health check / model listing (plan_ai.md §4): GET {models_url} and
+    parse the OpenAI /models shape -> (ok, [model ids]) or (False, error).
+    auth_type 'none' sends no Authorization header."""
+    headers = {"Accept": "application/json"}
+    if cfg.get("api_key") and cfg.get("auth_type", "api_key") != "none":
+        headers["Authorization"] = "Bearer " + cfg["api_key"]
+    try:
+        req = urllib.request.Request(cfg["models_url"], headers=headers)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+        ids = [m.get("id") for m in (data.get("data") or [])
+               if isinstance(m, dict) and m.get("id")]
+        return True, ids
+    except Exception as e:
+        return False, "probe failed: %s" % e
 
 def _llm_viewer_digest(viewer):
     # keyed by a hash of the canonical viewer hash: the raw hash would be
@@ -1666,7 +1714,7 @@ def _llm_openai_chat(cfg, messages, state, stream=True, use_tools=True):
     if stream:
         body["stream"] = True
     headers = {"Content-Type": "application/json"}
-    if cfg["api_key"]:
+    if cfg["api_key"] and cfg.get("auth_type", "api_key") != "none":
         headers["Authorization"] = "Bearer " + cfg["api_key"]
     req = urllib.request.Request(cfg["base_url"] + "/chat/completions",
                                  data=json.dumps(body).encode("utf-8"),
@@ -1805,6 +1853,9 @@ def page_llm(path, data, request_id, link_id, remote_identity, requested_at):
     cfg = _llm_cfg()
     out.append("`F8a8model`f " + (esc_micron_text(cfg["model"]) or
                "`F555(not configured)`f") + "\n")
+    if cfg["profile"]:
+        out.append("`F555profile: " + esc_micron_text(cfg["profile"])
+                   + "`f\n")
     # the live subframe: the thread re-renders itself every LLM_REFRESH_S,
     # which is what makes a streamed reply appear token by token
     out.append("`{:/page/sHades/llm_live.mu`%d}\n" % LLM_REFRESH_S)
@@ -1971,6 +2022,180 @@ def page_llm_config(path, data, request_id, link_id, remote_identity,
     # the form lives in settings now; land the admin back there
     return page_settings(path, data, request_id, link_id, remote_identity,
                          requested_at)
+
+# Provider profiles (plan_ai.md §4): the admin UI. The active profile
+# shadows the legacy llm_* keys; a blank token on save keeps the stored one
+# so re-saving a profile never wipes its credential.
+def _llm_providers_gate(viewer):
+    if viewer is None:
+        return PAGE_IDENTITY_REQUIRED.encode("utf-8")
+    if not _llm_admin(viewer):
+        return (page_header() + "> Not allowed\n"
+                "cOnly guild admins can manage model providers.\n"
+                ).encode("utf-8")
+    return None
+
+
+@route("/page/sHades/llm_providers.mu")
+def page_llm_providers(path, data, request_id, link_id, remote_identity,
+                       requested_at):
+    viewer = viewer_of(remote_identity)
+    denied = _llm_providers_gate(viewer)
+    if denied is not None:
+        return denied
+    out = [page_header()]
+    out.append("> AI model providers\n-\n")
+    cfg = _llm_cfg()
+    out.append("active: `!" + esc_micron_text(cfg["profile"] or "legacy")
+               + "!`  model: `F8a8"
+               + (esc_micron_text(cfg["model"]) or "(not configured)")
+               + "`f\n-\n")
+    token = issue_token(viewer, "llmprov:" + viewer)
+    for p in store.llm_provider_list(db, db_lock):
+        out.append("`!" + esc_micron_text(p["name"]) + "!` "
+                   + esc_micron_text(p["base_url"]) + "\n")
+        out.append("model: " + (esc_micron_text(p["model"]) or "(unset)")
+                   + "  auth: " + p["auth_type"]
+                   + "  token: " + ("set" if p["key_len"] else "none")
+                   + ("  `F8a8*active*`f" if p["active"] else "") + "\n")
+        acts = []
+        if not p["active"]:
+            acts.append("`[activate`:/page/sHades/llm_providers_activate.mu"
+                        "`name=" + p["name"] + "|token=" + token + "]")
+        acts.append("`[test`:/page/sHades/llm_providers_test.mu"
+                    "`name=" + p["name"] + "|token=" + token + "]")
+        acts.append("`[delete`:/page/sHades/llm_providers_delete.mu"
+                    "`name=" + p["name"] + "|token=" + token + "]")
+        out.append("  " + "  ".join(acts) + "\n-\n")
+    out.append("Add or update a profile:\n")
+    out.append("`B333`<prov_name`>`b name (a-z 0-9 _ -)\n")
+    out.append("`B333`<prov_base_url`>`b base URL (e.g. llama.cpp "
+               "http://127.0.0.1:8080/v1)\n")
+    out.append("`B333`<prov_models_url`>`b models URL (blank = base + "
+               "/models)\n")
+    out.append("`B333`<prov_model`>`b model\n")
+    out.append("`B333`<prov_auth_type`>`b auth: api_key or none\n")
+    out.append("`B333`<prov_api_key`>`b API token (blank keeps the stored "
+               "one)\n")
+    out.append("`[Save provider`:/page/sHades/llm_providers_save.mu"
+               "`token=" + token + "]\n")
+    out.append("`[Settings`:/page/sHades/settings.mu]  "
+               "`[Channels`:/page/index.mu]\n")
+    return "".join(out).encode("utf-8")
+
+
+@route("/page/sHades/llm_providers_save.mu")
+def page_llm_providers_save(path, data, request_id, link_id, remote_identity,
+                            requested_at):
+    viewer = viewer_of(remote_identity)
+    denied = _llm_providers_gate(viewer)
+    if denied is not None:
+        return denied
+    if not check_token(viewer, "llmprov:" + viewer, get_data(data, "token") or ""):
+        return (page_header() + "> Expired form\n"
+                "cReload the providers page and retry.\n").encode("utf-8")
+    name = (get_data(data, "prov_name") or "").strip()
+    if not LLM_PROVIDER_NAME_RE.match(name):
+        return (page_header() + "> Invalid profile name\n"
+                "c1-32 chars: a-z 0-9 _ -.\n").encode("utf-8")
+    base_url = (get_data(data, "prov_base_url") or "").strip()[:512]
+    models_url = (get_data(data, "prov_models_url") or "").strip()[:512]
+    auth_type = (get_data(data, "prov_auth_type") or "api_key").strip()
+    if auth_type not in ("api_key", "none"):
+        auth_type = "api_key"
+    api_key = (get_data(data, "prov_api_key") or "").strip()[:512]
+    model = (get_data(data, "prov_model") or "").strip()[:256]
+    if not base_url:
+        base_url = "http://127.0.0.1:8080/v1"
+    if not api_key:
+        existing = store.llm_provider_get(db, db_lock, name)
+        if existing:
+            api_key = existing["api_key"] or ""
+    store.llm_provider_add(db, db_lock, name, base_url, models_url,
+                           auth_type, api_key, model)
+    _audit(viewer, "llm.provider.save", name, "model=%s auth=%s"
+           % (model or "(unset)", auth_type))
+    return page_llm_providers(path, data, request_id, link_id,
+                              remote_identity, requested_at)
+
+
+@route("/page/sHades/llm_providers_activate.mu")
+def page_llm_providers_activate(path, data, request_id, link_id,
+                                remote_identity, requested_at):
+    viewer = viewer_of(remote_identity)
+    denied = _llm_providers_gate(viewer)
+    if denied is not None:
+        return denied
+    name = get_data(data, "name") or ""
+    if not check_token(viewer, "llmprov:" + viewer,
+                       get_data(data, "token") or ""):
+        return (page_header() + "> Expired form\n"
+                "cReload the providers page and retry.\n").encode("utf-8")
+    if not LLM_PROVIDER_NAME_RE.match(name) or not store.llm_provider_get(
+            db, db_lock, name):
+        return (page_header() + "> Unknown profile\n").encode("utf-8")
+    store.llm_provider_set_active(db, db_lock, name)
+    _audit(viewer, "llm.provider.activate", name, None)
+    return page_llm_providers(path, data, request_id, link_id,
+                              remote_identity, requested_at)
+
+
+@route("/page/sHades/llm_providers_test.mu")
+def page_llm_providers_test(path, data, request_id, link_id, remote_identity,
+                            requested_at):
+    viewer = viewer_of(remote_identity)
+    denied = _llm_providers_gate(viewer)
+    if denied is not None:
+        return denied
+    name = get_data(data, "name") or ""
+    if not check_token(viewer, "llmprov:" + viewer,
+                       get_data(data, "token") or ""):
+        return (page_header() + "> Expired form\n"
+                "cReload the providers page and retry.\n").encode("utf-8")
+    prof = (store.llm_provider_get(db, db_lock, name)
+            if LLM_PROVIDER_NAME_RE.match(name) else None)
+    if not prof:
+        return (page_header() + "> Unknown profile\n").encode("utf-8")
+    base = (prof["base_url"] or "http://127.0.0.1:8080/v1").rstrip("/")
+    cfg = {"models_url": (prof["models_url"] or base + "/models").rstrip("/"),
+           "api_key": prof["api_key"] or "",
+           "auth_type": prof["auth_type"] or "api_key"}
+    ok, result = _llm_provider_probe(cfg)
+    out = [page_header()]
+    out.append("> Test " + esc_micron_text(name) + "\n-\n")
+    if ok:
+        out.append("`F8a8reachable`f — " + str(len(result))
+                   + " model(s) listed:\n")
+        for mid in result[:10]:
+            out.append("- " + esc_micron_text(str(mid)) + "\n")
+        if len(result) > 10:
+            out.append("c…and " + str(len(result) - 10) + " more.\n")
+    else:
+        out.append("`F855`!" + esc_micron_text(str(result)[:300]) + "!`\n")
+    out.append("`[Back to providers`:/page/sHades/llm_providers.mu]\n")
+    return "".join(out).encode("utf-8")
+
+
+@route("/page/sHades/llm_providers_delete.mu")
+def page_llm_providers_delete(path, data, request_id, link_id,
+                              remote_identity, requested_at):
+    viewer = viewer_of(remote_identity)
+    denied = _llm_providers_gate(viewer)
+    if denied is not None:
+        return denied
+    name = get_data(data, "name") or ""
+    if not check_token(viewer, "llmprov:" + viewer,
+                       get_data(data, "token") or ""):
+        return (page_header() + "> Expired form\n"
+                "cReload the providers page and retry.\n").encode("utf-8")
+    if not LLM_PROVIDER_NAME_RE.match(name) or not store.llm_provider_get(
+            db, db_lock, name):
+        return (page_header() + "> Unknown profile\n").encode("utf-8")
+    store.llm_provider_delete(db, db_lock, name)
+    _audit(viewer, "llm.provider.delete", name, None)
+    return page_llm_providers(path, data, request_id, link_id,
+                              remote_identity, requested_at)
+
 
 AI_HARNESS_INDEX_MU = (
     "#!c=0\n"
