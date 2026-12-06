@@ -29,6 +29,7 @@ import urllib.error
 import urllib.request
 import updater
 import store
+import llm_guard
 from collections import defaultdict, deque
 
 import RNS
@@ -152,7 +153,7 @@ FIELD_ATTACHMENTS = LXMF.FIELD_FILE_ATTACHMENTS  # 0x05 — envelope ours (plan 
 
 # P11 version bridge: the server knows its own version. Lockstep with
 # buildozer.spec and kivy_client.APP_VERSION (tests/test_update_meta.py).
-SERVER_VERSION = "0.36.32"
+SERVER_VERSION = "0.36.33"
 
 # ----------------------------------------------------------------------------------
 # Database
@@ -1336,6 +1337,21 @@ LLM_DRAFT_TAIL    = 1600   # characters of the streaming draft shown while busy
 LLM_STATE = {}             # viewer -> {"draft","busy","cancel","error"}
 LLM_STATE_LOCK = threading.Lock()
 
+# plan_ai.md stage 1 (Hermes port): the harness grows the hub-side pieces
+# that fit without client changes -- a context chain with an injection scan,
+# curated memory driven by the model through a tool, and a searchable
+# transcript. The model reaches memory/search_history through an OpenAI
+# tool-calling loop (capped iterations); a viewer never gains access they
+# did not already have (search is scoped to their OWN transcript, guild
+# memory writes are admin-only), and every model-authored write passes
+# llm_guard's strict scan before it lands.
+LLM_AGENTS_FILE      = "AGENTS.md"  # guild-level harness rules, admin-authored
+LLM_CONTEXT_FILE_MAX = 8192         # per-context-file char cap
+LLM_SOUL_MAX         = 4096         # per-viewer persona cap
+LLM_MEMORY_MAX       = 65536        # per-memory-store cap (user + guild each)
+LLM_MAX_TOOL_ITERS   = 4            # tool loop cap before the reply is cut
+LLM_TOOL_RESULT_MAX  = 2400         # chars of one tool result handed back
+
 
 def _llm_state_default():
     return {"draft": "", "busy": False, "cancel": False, "error": ""}
@@ -1355,13 +1371,47 @@ def _llm_cfg():
                    or "You are a helpful assistant inside the sHades guild."),
     }
 
-def _llm_thread_path(viewer):
-    d = os.path.join(STORAGE, "llm")
-    os.makedirs(d, exist_ok=True)
+def _llm_viewer_digest(viewer):
     # keyed by a hash of the canonical viewer hash: the raw hash would be
     # fine too, but the short digest keeps filenames uniform and bound
-    return os.path.join(d, hashlib.sha256(
-        viewer.encode("utf-8")).hexdigest()[:32] + ".json")
+    return hashlib.sha256(viewer.encode("utf-8")).hexdigest()[:32]
+
+
+def _llm_dir():
+    d = os.path.join(STORAGE, "llm")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _llm_thread_path(viewer):
+    return os.path.join(_llm_dir(), _llm_viewer_digest(viewer) + ".json")
+
+
+def _llm_agents_path():
+    """Guild-level harness rules (plan_ai.md §2), admin-authored."""
+    return os.path.join(_llm_dir(), LLM_AGENTS_FILE)
+
+
+def _llm_soul_path(viewer):
+    """Per-viewer persona file (Hermes' SOUL.md, user-authored)."""
+    return os.path.join(_llm_dir(), _llm_viewer_digest(viewer) + ".soul.md")
+
+
+def _llm_memory_path(viewer):
+    """Per-viewer curated memory (Hermes' MEMORY.md, model-written)."""
+    return os.path.join(_llm_dir(), _llm_viewer_digest(viewer) + ".memory.md")
+
+
+def _llm_guild_memory_path():
+    return os.path.join(_llm_dir(), "MEMORY.md")
+
+
+def _llm_read_file(path, cap):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read(cap + 1)
+    except OSError:
+        return ""
 
 def _llm_thread_load(viewer):
     try:
@@ -1387,23 +1437,258 @@ def _llm_state(viewer):
     with LLM_STATE_LOCK:
         return LLM_STATE.setdefault(viewer, _llm_state_default())
 
-def _llm_openai_chat(cfg, turns, state):
-    """POST {base_url}/chat/completions with stream=true and fold the SSE
-    deltas into state['draft']. Returns the assembled reply text. Raises on
-    any HTTP/transport failure; honors state['cancel'] between chunks."""
-    messages = [{"role": "system", "content": cfg["system"]}]
-    messages += [{"role": t["role"], "content": t["content"]} for t in turns]
-    body = json.dumps({"model": cfg["model"], "messages": messages,
-                       "stream": True}).encode("utf-8")
+def _llm_context_files(viewer):
+    """One discovery walk (plan_ai.md §2): the guild AGENTS.md (admin-
+    authored -- a scan hit BLOCKS it) then the viewer's soul file (user-
+    authored -- flagged but loaded). Each file is read capped; status is
+    loaded / truncated / blocked / flagged."""
+    out = []
+    for label, path, cap, user_authored in (
+            ("AGENTS.md", _llm_agents_path(), LLM_CONTEXT_FILE_MAX, False),
+            ("SOUL.md", _llm_soul_path(viewer), LLM_SOUL_MAX, True)):
+        text = _llm_read_file(path, cap)
+        if not text.strip():
+            continue
+        status = "truncated" if len(text) > cap else "loaded"
+        findings = llm_guard.scan_for_threats(text, scope="context")
+        if findings:
+            status = "flagged" if user_authored else "blocked"
+        out.append({"label": label, "text": text, "status": status,
+                    "findings": findings})
+    return out
+
+
+def _llm_memory_snapshot(viewer):
+    """Curated memory blocks for the prompt: the viewer's own store first
+    (most specific), then the shared guild store. Empty stores skip."""
+    blocks = []
+    for label, path in (("user memory", _llm_memory_path(viewer)),
+                        ("guild memory", _llm_guild_memory_path())):
+        text = _llm_read_file(path, LLM_MEMORY_MAX)
+        if text.strip():
+            blocks.append("### %s\n\n%s" % (label, text.strip()))
+    return "\n\n".join(blocks)
+
+
+def _llm_system_messages(cfg, viewer):
+    """cfg['system'] + the context chain + the frozen memory snapshot.
+    Blocked context files are replaced by a marker naming the findings;
+    flagged ones load with the marker attached (Hermes' context rules).
+    Built ONCE per generate() call, so a memory tool write mid-loop never
+    retro-injects into the in-flight request."""
+    msgs = [{"role": "system", "content": cfg["system"]}]
+    for f in _llm_context_files(viewer):
+        if f["status"] == "blocked":
+            msgs.append({"role": "system", "content":
+                         "## %s\n\n[blocked by the injection scan: %s]"
+                         % (f["label"], ", ".join(f["findings"][:4]))})
+            continue
+        head = "## " + f["label"]
+        if f["status"] == "flagged":
+            head += (" [flagged by the injection scan: %s]"
+                     % ", ".join(f["findings"][:4]))
+        elif f["status"] == "truncated":
+            head += " [truncated]"
+        msgs.append({"role": "system", "content": head + "\n\n" + f["text"]})
+    mem = _llm_memory_snapshot(viewer)
+    if mem:
+        msgs.append({"role": "system", "content":
+                     "## Memory\n\n" + mem + "\n\n(Frozen snapshot taken "
+                     "for this request; use the memory tool to persist "
+                     "anything new.)"})
+    return msgs
+
+
+def _llm_memory_apply(viewer, operations, is_admin):
+    """Hermes-shaped batch memory write. add appends a '§'-separated entry;
+    patch/remove need old_text to occur EXACTLY ONCE in the store. target
+    'guild' is admin-only; every model-authored payload passes llm_guard's
+    strict scan first. Returns {"ok", "results":[...]} (one per op)."""
+    results = []
+    ok = True
+    for op in (operations or [])[:8]:
+        if not isinstance(op, dict):
+            results.append({"ok": False, "error": "operation must be an object"})
+            ok = False
+            continue
+        action = op.get("action")
+        target = op.get("target") or "memory"
+        if action not in ("add", "patch", "remove"):
+            results.append({"ok": False,
+                            "error": "action must be add|patch|remove"})
+            ok = False
+            continue
+        if target not in ("memory", "guild"):
+            results.append({"ok": False,
+                            "error": "target must be memory|guild"})
+            ok = False
+            continue
+        if target == "guild" and not is_admin:
+            results.append({"ok": False, "error": "guild memory is admin-only"})
+            ok = False
+            continue
+        content = str(op.get("content") or "")
+        old_text = str(op.get("old_text") or "")
+        if action != "remove" and not content.strip():
+            results.append({"ok": False, "error": "content required"})
+            ok = False
+            continue
+        threat = llm_guard.first_threat_message(content or old_text,
+                                                scope="strict")
+        if threat:
+            results.append({"ok": False, "error": threat})
+            ok = False
+            continue
+        path = (_llm_guild_memory_path() if target == "guild"
+                else _llm_memory_path(viewer))
+        text = _llm_read_file(path, LLM_MEMORY_MAX)
+        if action == "add":
+            if len(text) + len(content) > LLM_MEMORY_MAX:
+                results.append({"ok": False, "error": "memory store full"})
+                ok = False
+                continue
+            body = content.strip()
+            text = (text.rstrip("\n") + "\n\n§\n\n" + body + "\n"
+                    if text.strip() else body + "\n")
+        else:
+            if not old_text.strip():
+                results.append({"ok": False,
+                                "error": "old_text required for %s" % action})
+                ok = False
+                continue
+            n = text.count(old_text)
+            if n != 1:
+                results.append({"ok": False, "error":
+                                "old_text must occur exactly once (found %d)" % n})
+                ok = False
+                continue
+            text = text.replace(old_text,
+                                "" if action == "remove" else content)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+        results.append({"ok": True})
+    return {"ok": ok, "results": results}
+
+
+def _llm_tool_schemas():
+    """OpenAI function schemas for the harness tools (plan_ai.md §3)."""
+    return [
+        {"type": "function", "function": {
+            "name": "memory",
+            "description": ("Persist or edit durable facts worth remembering "
+                            "across conversations. target 'memory' = this "
+                            "member's own notes; target 'guild' = shared "
+                            "guild notes (admins only). Batch operations."),
+            "parameters": {"type": "object", "properties": {
+                "operations": {"type": "array", "items": {"type": "object",
+                    "properties": {
+                        "action": {"type": "string",
+                                   "enum": ["add", "patch", "remove"]},
+                        "target": {"type": "string",
+                                   "enum": ["memory", "guild"]},
+                        "content": {"type": "string"},
+                        "old_text": {"type": "string"}},
+                    "required": ["action"]}}},
+                "required": ["operations"]}}},
+        {"type": "function", "function": {
+            "name": "search_history",
+            "description": ("Full-text search over this member's OWN past "
+                            "AI-chat turns. Use it to recall earlier "
+                            "decisions, snippets or facts from this "
+                            "conversation history."),
+            "parameters": {"type": "object", "properties": {
+                "query": {"type": "string",
+                          "description": 'words and "quoted phrases"; '
+                                         "implicit AND"}},
+                "required": ["query"]}}},
+    ]
+
+
+def _llm_exec_tool(viewer, name, args_json, is_admin):
+    """Run one model tool call; ALWAYS returns a JSON string (the tool
+    message content) -- the model never sees a traceback. Failures come
+    back as {"ok": false, "error": ...}."""
+    try:
+        args = json.loads(args_json or "{}")
+        if not isinstance(args, dict):
+            raise ValueError("arguments must be a JSON object")
+    except ValueError as e:
+        return json.dumps({"ok": False,
+                           "error": "bad arguments: %s" % e})
+    if name == "memory":
+        out = _llm_memory_apply(viewer, args.get("operations"), is_admin)
+    elif name == "search_history":
+        try:
+            hits = store.llm_turn_search(db, db_lock, viewer,
+                                         str(args.get("query") or "")[:256])
+        except Exception as e:
+            out = {"ok": False, "error": "search failed: %s" % e}
+        else:
+            for h in hits:
+                h["content"] = (h.get("content") or "")[:200]
+            out = {"ok": True, "hits": hits}
+    else:
+        out = {"ok": False, "error": "unknown tool: %s" % name}
+    return json.dumps(out)[:LLM_TOOL_RESULT_MAX]
+
+
+def _llm_turn_persist(viewer, role, content, ts):
+    """Durable transcript row (search_history's corpus). DB failures never
+    break the chat: the JSON thread file remains the live state."""
+    if db is None:
+        return
+    try:
+        store.llm_turn_add(db, db_lock, viewer, role, content[:20000], ts)
+    except Exception as e:
+        RNS.log("llm turn persist failed: %s" % e, RNS.LOG_DEBUG)
+
+
+class _LLMToolsUnsupported(Exception):
+    """The endpoint refused a request that carried tools (HTTP 400/404/422)."""
+
+
+def _llm_call(idx, tc_id, name, arguments):
+    return {"id": tc_id or "call_%d" % idx, "type": "function",
+            "function": {"name": name or "", "arguments": arguments or ""}}
+
+
+def _llm_openai_chat(cfg, messages, state, stream=True, use_tools=True):
+    """One POST to {base_url}/chat/completions. Streaming folds content
+    deltas into state['draft'] (the user-visible tail) and assembles
+    tool_calls from delta fragments; non-streaming reads choices[0].message.
+    Returns (content, tool_calls) with tool_calls in the OpenAI shape.
+    Raises on transport failure; honors state['cancel'] between chunks."""
+    body = {"model": cfg["model"], "messages": messages}
+    if use_tools:
+        body["tools"] = _llm_tool_schemas()
+    if stream:
+        body["stream"] = True
     headers = {"Content-Type": "application/json"}
     if cfg["api_key"]:
         headers["Authorization"] = "Bearer " + cfg["api_key"]
     req = urllib.request.Request(cfg["base_url"] + "/chat/completions",
-                                 data=body, headers=headers)
-    reply = []
-    with LLM_STATE_LOCK:
-        state["draft"] = ""
-    with urllib.request.urlopen(req, timeout=LLM_TIMEOUT_S) as resp:
+                                 data=json.dumps(body).encode("utf-8"),
+                                 headers=headers)
+    try:
+        resp = urllib.request.urlopen(req, timeout=LLM_TIMEOUT_S)
+    except urllib.error.HTTPError as e:
+        if use_tools and e.code in (400, 404, 422):
+            raise _LLMToolsUnsupported(str(e.code))
+        raise
+    content = []
+    calls = {}
+    with resp:
+        if not stream:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+            msg = ((data.get("choices") or [{}])[0].get("message") or {})
+            for i, tc in enumerate(msg.get("tool_calls") or []):
+                fn = tc.get("function") or {}
+                calls[i] = _llm_call(i, tc.get("id"), fn.get("name"),
+                                     fn.get("arguments"))
+            return (msg.get("content") or "",
+                    [calls[i] for i in sorted(calls)])
         for raw in resp:
             with LLM_STATE_LOCK:
                 if state["cancel"]:
@@ -1416,29 +1701,84 @@ def _llm_openai_chat(cfg, turns, state):
                 break
             try:
                 chunk = json.loads(payload)
-                piece = ((chunk.get("choices") or [{}])[0]
-                         .get("delta", {}).get("content")) or ""
+                delta = ((chunk.get("choices") or [{}])[0]
+                         .get("delta") or {})
             except Exception:
-                piece = ""
+                continue
+            piece = delta.get("content") or ""
             if piece:
-                reply.append(piece)
+                content.append(piece)
                 with LLM_STATE_LOCK:
                     state["draft"] += piece
-    return "".join(reply)
+            for tc in delta.get("tool_calls") or []:
+                idx = tc.get("index", 0)
+                slot = calls.setdefault(idx, {"id": "", "name": "",
+                                              "arguments": ""})
+                if tc.get("id"):
+                    slot["id"] = tc["id"]
+                fn = tc.get("function") or {}
+                if fn.get("name"):
+                    slot["name"] = fn["name"]
+                if fn.get("arguments"):
+                    slot["arguments"] += fn["arguments"]
+    return ("".join(content),
+            [_llm_call(i, calls[i]["id"], calls[i]["name"],
+                       calls[i]["arguments"]) for i in sorted(calls)])
+
 
 def _llm_generate(viewer):
-    """Worker thread: run the completion for the stored thread, then append
-    the assistant turn. Every exit path clears busy so the shell unblocks."""
+    """Worker thread: run the tool loop for the stored thread, then append
+    the assistant turn. Iteration 1 streams (the live draft); tool
+    iterations ride non-streaming requests. Every exit path clears busy so
+    the shell unblocks."""
     state = _llm_state(viewer)
     try:
         cfg = _llm_cfg()
         if not cfg["model"]:
             raise RuntimeError("llm_model is not configured")
+        is_admin = _llm_admin(viewer)
         thread = _llm_thread_load(viewer)
-        reply = _llm_openai_chat(cfg, thread["turns"][-LLM_MAX_TURNS:], state)
+        turns = thread["turns"][-LLM_MAX_TURNS:]
+        messages = _llm_system_messages(cfg, viewer)
+        messages += [{"role": t["role"], "content": t["content"]}
+                     for t in turns]
+        reply = ""
+        no_tools = False
+        for iteration in range(LLM_MAX_TOOL_ITERS):
+            stream = iteration == 0
+            try:
+                content, tool_calls = _llm_openai_chat(
+                    cfg, messages, state, stream=stream,
+                    use_tools=not no_tools)
+            except _LLMToolsUnsupported:
+                # the endpoint does not speak tools: degrade once and let
+                # the model answer without them rather than fail the turn
+                no_tools = True
+                content, tool_calls = _llm_openai_chat(
+                    cfg, messages, state, stream=stream, use_tools=False)
+            if not tool_calls:
+                reply = content
+                break
+            messages.append({"role": "assistant", "content": content or "",
+                             "tool_calls": tool_calls})
+            names = ", ".join(sorted({tc["function"]["name"]
+                                      for tc in tool_calls}))
+            with LLM_STATE_LOCK:
+                state["draft"] += "\n[harness: using %s]" % names
+            for tc in tool_calls:
+                result = _llm_exec_tool(viewer,
+                                        tc["function"]["name"],
+                                        tc["function"]["arguments"],
+                                        is_admin)
+                messages.append({"role": "tool",
+                                 "tool_call_id": tc.get("id") or "call_0",
+                                 "content": result})
+        else:
+            reply = (content or "") + "\n\n[tool iteration cap reached]"
         thread["turns"].append({"role": "assistant", "content": reply,
                                 "ts": now()})
         _llm_thread_save(viewer, thread)
+        _llm_turn_persist(viewer, "assistant", reply, now())
         with LLM_STATE_LOCK:
             state["draft"] = ""
             state["busy"] = False
@@ -1550,6 +1890,7 @@ def page_llm_send(path, data, request_id, link_id, remote_identity,
                             "content": prompt[:MAX_CONTENT_LEN], "ts": now()})
     thread["turns"] = thread["turns"][-LLM_MAX_TURNS:]
     _llm_thread_save(viewer, thread)
+    _llm_turn_persist(viewer, "user", prompt[:MAX_CONTENT_LEN], now())
     with LLM_STATE_LOCK:
         state["draft"] = ""
         state["busy"] = True
@@ -1576,6 +1917,8 @@ def page_llm_new(path, data, request_id, link_id, remote_identity,
     if not check_token(viewer, "llmnew:" + viewer, token):
         return (page_header() + "> Expired form\n"
                 "cReload the chat and retry.\n").encode("utf-8")
+    # the DB transcript (llm_turns) survives a new chat on purpose: it is
+    # the durable record search_history recalls from, not the live thread
     with LLM_STATE_LOCK:
         state = LLM_STATE.get(viewer)
         if state is not None:

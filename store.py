@@ -88,6 +88,21 @@ CREATE TABLE IF NOT EXISTS guild_joins (
 CREATE INDEX IF NOT EXISTS idx_reactions_msg ON reactions(msg_id);
 CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(ts);
 CREATE INDEX IF NOT EXISTS idx_messages_channel ON messages(channel_id, id);
+CREATE TABLE IF NOT EXISTS llm_turns (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    viewer TEXT NOT NULL, role TEXT NOT NULL,
+    content TEXT NOT NULL, ts REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_llm_turns_viewer ON llm_turns(viewer, id);
+CREATE VIRTUAL TABLE IF NOT EXISTS llm_turns_fts USING fts5(
+    content, viewer, content='llm_turns', content_rowid='id');
+CREATE TRIGGER IF NOT EXISTS llm_turns_ai AFTER INSERT ON llm_turns BEGIN
+    INSERT INTO llm_turns_fts(rowid, content, viewer)
+    VALUES (new.id, new.content, new.viewer);
+END;
+CREATE TRIGGER IF NOT EXISTS llm_turns_ad AFTER DELETE ON llm_turns BEGIN
+    INSERT INTO llm_turns_fts(llm_turns_fts, rowid, content, viewer)
+    VALUES ('delete', old.id, old.content, old.viewer);
+END;
 """
 
 
@@ -355,6 +370,68 @@ def config_set(conn, lock, key, value):
                      "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                      (key, str(value)))
         conn.commit()
+
+
+# ---------------------------------------------------------------------------
+# LLM harness turns (plan_ai.md stage 1): the durable transcript behind the
+# AI chat, one row per completed turn, with an FTS5 index for search_history.
+# The per-viewer JSON thread files stay the live state (draft + ordering);
+# this table is the searchable record. A guild DB without FTS5 support (or a
+# broken index) degrades to a LIKE substring route inside llm_turn_search.
+# ---------------------------------------------------------------------------
+
+def llm_turn_add(conn, lock, viewer, role, content, ts):
+    with lock:
+        conn.execute("INSERT INTO llm_turns (viewer, role, content, ts) "
+                     "VALUES (?, ?, ?, ?)", (viewer, role, content, ts))
+        conn.commit()
+
+
+def _fts_match(query):
+    """Sanitized FTS5 MATCH string for a raw user query: every word and
+    balanced quoted phrase becomes a quoted term (no operator parsing, so
+    nothing a viewer types can raise), terms are implicit-ANDed — the same
+    'sanitize before matching' shape as Hermes' persistence/conversation/
+    search.py, reduced to what one table needs."""
+    words = re.findall(r'"[^"]*"|\w+', query or "")
+    out = []
+    for w in words:
+        if w.startswith('"'):
+            inner = w[1:-1].strip()
+            if inner:
+                out.append('"%s"' % inner.replace('"', " "))
+        elif w:
+            out.append('"%s"' % w)
+    return " ".join(out)
+
+
+def llm_turn_search(conn, lock, viewer, query, limit=5):
+    """Full-text search over ONE viewer's past turns (privacy: the tool
+    scope is the caller's own transcript; guild-wide search is admin work,
+    not a chat tool). Returns [{role, content, ts, snippet}], newest first.
+    Blank queries match nothing; an FTS5 failure falls back to a LIKE scan."""
+    match = _fts_match(query)
+    if not match:
+        return []
+    with lock:
+        try:
+            rows = conn.execute(
+                "SELECT t.role AS role, t.content AS content, t.ts AS ts, "
+                "snippet(llm_turns_fts, 0, '>>>', '<<<', ' ', 10) AS snippet "
+                "FROM llm_turns_fts JOIN llm_turns t ON t.id = llm_turns_fts.rowid "
+                "WHERE llm_turns_fts MATCH ? AND t.viewer = ? "
+                "ORDER BY t.id DESC LIMIT ?",
+                (match, viewer, limit)).fetchall()
+        except sqlite3.OperationalError:
+            # degraded route: a whole-word probe would miss too much, so
+            # substring the first quoted term like upstream's fallback
+            first = match.strip('"')
+            rows = conn.execute(
+                "SELECT role, content, ts, content AS snippet "
+                "FROM llm_turns WHERE viewer = ? AND content LIKE ? "
+                "ORDER BY id DESC LIMIT ?",
+                (viewer, "%" + first + "%", limit)).fetchall()
+    return [dict(r) for r in rows]
 
 
 def config_all(conn, lock):
