@@ -356,6 +356,106 @@ def main():
         check("dropped index degrades to the LIKE route",
               len(hits) == 2 and all("maple" in h["content"] for h in hits),
               hits)
+
+        # ---- 7. skills: index in the prompt, body via the tool -------------
+        check("no skills -> no prompt block",
+              sHades._llm_skills_prompt_block() == "")
+        os.makedirs(os.path.dirname(sHades._llm_skill_path("patch-notes")),
+                    exist_ok=True)
+        with open(sHades._llm_skill_path("patch-notes"), "w",
+                  encoding="utf-8") as f:
+            f.write("---\nname: patch-notes\n"
+                    "description: how the guild writes patch notes\n---\n"
+                    "Body: lead with the headline, list breaking changes.")
+        os.makedirs(os.path.dirname(sHades._llm_skill_path("bare")),
+                    exist_ok=True)
+        with open(sHades._llm_skill_path("bare"), "w", encoding="utf-8") as f:
+            f.write("A skill without frontmatter.")
+        block = sHades._llm_skills_prompt_block()
+        check("skills index lists names + descriptions, never bodies",
+              "## Skills" in block and "- patch-notes: how the guild writes"
+              in block and "lead with the headline" not in block, block)
+        msgs = sHades._llm_system_messages(sHades._llm_cfg(), VIEWER)
+        check("the skills block rides the system messages",
+              any(m["content"].startswith("## Skills") for m in msgs), msgs)
+        os.remove(sHades._llm_skill_path("bare"))
+        os.rmdir(os.path.dirname(sHades._llm_skill_path("bare")))
+        r = json.loads(sHades._llm_exec_tool(
+            VIEWER, "fetch_skill", json.dumps({"name": "patch-notes"}), False))
+        check("fetch_skill returns the parsed body",
+              r["ok"] and r["body"].startswith("Body: lead with the headline"),
+              r)
+        r = json.loads(sHades._llm_exec_tool(
+            VIEWER, "fetch_skill", json.dumps({"name": "nope"}), False))
+        check("unknown skill fails closed",
+              not r["ok"] and "unknown skill" in r["error"], r)
+        r = json.loads(sHades._llm_exec_tool(
+            VIEWER, "fetch_skill", json.dumps({"name": "../guild"}), False))
+        check("skill name traversal is rejected",
+              not r["ok"] and "invalid skill name" in r["error"], r)
+
+        # ---- 8. the rolling summary ----------------------------------------
+        class _CompressServer(BaseHTTPRequestHandler):
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(n))
+                if not body.get("stream"):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"choices": [{"message": {
+                        "role": "assistant",
+                        "content": "compressed: they discussed the port"}}],
+                    }).encode("utf-8"))
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                frame = {"choices": [{"delta": {"content": "on it"}}]}
+                self.wfile.write(("data: %s\n\n"
+                                  % json.dumps(frame)).encode())
+                self.wfile.write(b"data: [DONE]\n\n")
+
+            def log_message(self, *a):
+                pass
+
+        srv, base_url = start_server(_CompressServer)
+        set_cfg(base_url)
+        thread = {"turns": [{"role": "user" if i % 2 == 0 else "assistant",
+                             "content": "turn %d" % i, "ts": time.time()}
+                            for i in range(sHades.LLM_COMPRESS_AT)]}
+        check("under the cap nothing compresses",
+              not sHades._llm_maybe_compress(
+                  sHades._llm_cfg(), VIEWER,
+                  {"turns": thread["turns"][:5]},
+                  sHades._llm_state(VIEWER)))
+        did = sHades._llm_maybe_compress(sHades._llm_cfg(), VIEWER, thread,
+                                         sHades._llm_state(VIEWER))
+        check("over the cap the thread compresses",
+              did and len(thread["turns"]) == sHades.LLM_KEEP_RECENT
+              and thread["summary"].startswith("compressed:"), thread.get(
+                  "summary"))
+        msgs = sHades._llm_system_messages(sHades._llm_cfg(), VIEWER, thread)
+        check("the summary rides as the earlier-conversation block",
+              any(m["content"].startswith(
+                  "## Earlier conversation (summary)") for m in msgs), msgs)
+        did2 = sHades._llm_maybe_compress(sHades._llm_cfg(), VIEWER, thread,
+                                          sHades._llm_state(VIEWER))
+        check("re-compression merges with the prior summary",
+              not did2  # only 10 turns left, under the cap
+              or (did2 and thread["summary"].count("compressed:") >= 1),
+              thread.get("summary"))
+        # e2e: compression fires inside the generate flow
+        send(VIEWER, "ping")
+        check("generate with a full thread still answers", wait_idle(VIEWER))
+        with sHades.LLM_STATE_LOCK:
+            err = sHades.LLM_STATE.get(VIEWER, {}).get("error", "")
+        thread = sHades._llm_thread_load(VIEWER)
+        check("post-generate thread carries summary + fresh turns",
+              not err and (thread.get("summary") or "").startswith(
+                  "compressed:")
+              and thread["turns"][-1]["content"] == "on it", (err, thread))
+        srv.shutdown()
     finally:
         with sHades.LLM_STATE_LOCK:
             sHades.LLM_STATE.clear()

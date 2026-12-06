@@ -153,7 +153,7 @@ FIELD_ATTACHMENTS = LXMF.FIELD_FILE_ATTACHMENTS  # 0x05 — envelope ours (plan 
 
 # P11 version bridge: the server knows its own version. Lockstep with
 # buildozer.spec and kivy_client.APP_VERSION (tests/test_update_meta.py).
-SERVER_VERSION = "0.36.34"
+SERVER_VERSION = "0.36.35"
 
 # ----------------------------------------------------------------------------------
 # Database
@@ -1359,6 +1359,20 @@ LLM_MEMORY_MAX       = 65536        # per-memory-store cap (user + guild each)
 LLM_MAX_TOOL_ITERS   = 4            # tool loop cap before the reply is cut
 LLM_TOOL_RESULT_MAX  = 2400         # chars of one tool result handed back
 
+# plan_ai.md stage 2: skills (procedural memory as authored files) and a
+# rolling summary. Skills live in STORAGE/llm/skills/<name>/SKILL.md with
+# optional frontmatter; the prompt carries the INDEX only and the model
+# loads a body on demand via the fetch_skill tool. The summary compresses
+# older turns once the thread outgrows LLM_COMPRESS_AT, keeping the recent
+# tail verbatim.
+LLM_SKILL_BODY_MAX    = 8192        # per-skill body cap
+LLM_SKILL_INDEX_MAX   = 16          # skills listed in the prompt index
+LLM_SKILL_DESC_MAX    = 140         # chars of description in the index
+LLM_COMPRESS_AT       = 30          # turns before older ones are summarized
+LLM_KEEP_RECENT       = 10          # turns kept verbatim after compression
+LLM_SUMMARY_MAX       = 4000        # chars of the rolling summary
+LLM_NAME_RE = re.compile(r"^[a-zA-Z0-9_\-]{1,48}$")
+
 
 def _llm_state_default():
     return {"draft": "", "busy": False, "cancel": False, "error": ""}
@@ -1461,6 +1475,77 @@ def _llm_read_file(path, cap):
     except OSError:
         return ""
 
+
+# -- skills (plan_ai.md §1): SKILL.md files under STORAGE/llm/skills/<name>/ --
+
+def _llm_skills_root():
+    d = os.path.join(_llm_dir(), "skills")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _llm_skill_path(name):
+    # name is regex-validated before this is called: no traversal
+    return os.path.join(_llm_skills_root(), name, "SKILL.md")
+
+
+def _llm_parse_skill(text):
+    """Split a SKILL.md into (name, description, body). Optional YAML
+    frontmatter carries just those two keys; without it the name comes
+    from the directory and the description stays empty."""
+    if not text.startswith("---"):
+        return "", "", text.strip()
+    meta, i = {}, 1
+    lines = text.split("\n")
+    while i < len(lines) and lines[i].strip() != "---":
+        key, sep, val = lines[i].partition(":")
+        if sep:
+            meta[key.strip().lower()] = val.strip()
+        i += 1
+    body = "\n".join(lines[i + 1:]) if i < len(lines) else ""
+    return meta.get("name", ""), meta.get("description", ""), body.strip()
+
+
+def _llm_skill_index():
+    """[(name, description)] for every STORAGE/llm/skills/*/SKILL.md,
+    sorted, descriptions capped, at most LLM_SKILL_INDEX_MAX entries.
+    Malformed or empty skills are skipped silently."""
+    out = []
+    try:
+        names = sorted(os.listdir(_llm_skills_root()))
+    except OSError:
+        return out
+    for entry in names:
+        if not LLM_NAME_RE.match(entry):
+            continue
+        text = _llm_read_file(_llm_skill_path(entry), LLM_SKILL_BODY_MAX)
+        if not text.strip():
+            continue
+        name, desc, _body = _llm_parse_skill(text)
+        if desc:
+            out.append((name or entry, desc[:LLM_SKILL_DESC_MAX]))
+        else:
+            out.append((name or entry, ""))
+        if len(out) >= LLM_SKILL_INDEX_MAX:
+            break
+    return out
+
+
+def _llm_skills_prompt_block():
+    """## Skills index block, or '' when no skills exist. Bodies are NOT
+    in the prompt: the model fetches one via the fetch_skill tool."""
+    index = _llm_skill_index()
+    if not index:
+        return ""
+    lines = ["## Skills", "",
+             "Procedural playbooks loadable on demand with the fetch_skill",
+             "tool -- the index below is all you carry until you fetch one:", ""]
+    for name, desc in index:
+        lines.append("- %s%s" % (name, (": " + desc) if desc else ""))
+    lines.append("")
+    lines.append("When a task matches a skill, fetch it before answering.")
+    return "\n".join(lines)
+
 def _llm_thread_load(viewer):
     try:
         with open(_llm_thread_path(viewer), encoding="utf-8") as f:
@@ -1518,13 +1603,18 @@ def _llm_memory_snapshot(viewer):
     return "\n\n".join(blocks)
 
 
-def _llm_system_messages(cfg, viewer):
-    """cfg['system'] + the context chain + the frozen memory snapshot.
-    Blocked context files are replaced by a marker naming the findings;
-    flagged ones load with the marker attached (Hermes' context rules).
-    Built ONCE per generate() call, so a memory tool write mid-loop never
-    retro-injects into the in-flight request."""
+def _llm_system_messages(cfg, viewer, thread=None):
+    """cfg['system'] + the rolling summary + the context chain + the frozen
+    memory snapshot + the skills index. Blocked context files are replaced
+    by a marker naming the findings; flagged ones load with the marker
+    attached (Hermes' context rules). Built ONCE per generate() call, so a
+    memory tool write mid-loop never retro-injects into the in-flight
+    request."""
     msgs = [{"role": "system", "content": cfg["system"]}]
+    summary = ((thread or {}).get("summary") or "").strip()
+    if summary:
+        msgs.append({"role": "system", "content":
+                     "## Earlier conversation (summary)\n\n" + summary})
     for f in _llm_context_files(viewer):
         if f["status"] == "blocked":
             msgs.append({"role": "system", "content":
@@ -1544,6 +1634,9 @@ def _llm_system_messages(cfg, viewer):
                      "## Memory\n\n" + mem + "\n\n(Frozen snapshot taken "
                      "for this request; use the memory tool to persist "
                      "anything new.)"})
+    skills = _llm_skills_prompt_block()
+    if skills:
+        msgs.append({"role": "system", "content": skills})
     return msgs
 
 
@@ -1641,6 +1734,16 @@ def _llm_tool_schemas():
                     "required": ["action"]}}},
                 "required": ["operations"]}}},
         {"type": "function", "function": {
+            "name": "fetch_skill",
+            "description": ("Load a procedural playbook (a 'skill') by name "
+                            "from the guild's skill index. Fetch the skill "
+                            "whose description matches the task before "
+                            "answering."),
+            "parameters": {"type": "object", "properties": {
+                "name": {"type": "string",
+                         "description": "skill name from the Skills index"}},
+                "required": ["name"]}}},
+        {"type": "function", "function": {
             "name": "search_history",
             "description": ("Full-text search over this member's OWN past "
                             "AI-chat turns. Use it to recall earlier "
@@ -1667,6 +1770,18 @@ def _llm_exec_tool(viewer, name, args_json, is_admin):
                            "error": "bad arguments: %s" % e})
     if name == "memory":
         out = _llm_memory_apply(viewer, args.get("operations"), is_admin)
+    elif name == "fetch_skill":
+        sname = str(args.get("name") or "").strip()
+        if not LLM_NAME_RE.match(sname):
+            out = {"ok": False, "error": "invalid skill name"}
+        else:
+            text = _llm_read_file(_llm_skill_path(sname),
+                                  LLM_SKILL_BODY_MAX)
+            if not text.strip():
+                out = {"ok": False, "error": "unknown skill: %s" % sname}
+            else:
+                _n, _d, body = _llm_parse_skill(text)
+                out = {"ok": True, "name": sname, "body": body}
     elif name == "search_history":
         try:
             hits = store.llm_turn_search(db, db_lock, viewer,
@@ -1774,11 +1889,53 @@ def _llm_openai_chat(cfg, messages, state, stream=True, use_tools=True):
                        calls[i]["arguments"]) for i in sorted(calls)])
 
 
+_COMPRESS_PROMPT = ("Compress this conversation excerpt into a dense summary "
+                    "for an assistant: decisions made, facts, names, open "
+                    "threads. Keep it under 400 words. Output only the "
+                    "summary.")
+
+
+def _llm_maybe_compress(cfg, viewer, thread, state):
+    """Rolling summary (plan_ai.md §6): once the thread outgrows
+    LLM_COMPRESS_AT turns, everything except the recent tail is summarized
+    into thread['summary'] (merged with the prior summary) and dropped.
+    The summary rides the system prompt as '## Earlier conversation'.
+    Runs non-streaming WITHOUT tools before the reply generation; any
+    failure leaves the thread untouched -- compression must never break
+    the reply path."""
+    turns = thread.get("turns") or []
+    if len(turns) < LLM_COMPRESS_AT:
+        return False
+    old, recent = turns[:-LLM_KEEP_RECENT], turns[-LLM_KEEP_RECENT:]
+    if not old:
+        return False
+    msgs = [{"role": "system", "content": _COMPRESS_PROMPT}]
+    prior = (thread.get("summary") or "").strip()
+    if prior:
+        msgs.append({"role": "system",
+                     "content": "## Summary so far\n\n" + prior})
+    msgs += [{"role": t["role"], "content": t["content"]} for t in old]
+    try:
+        summary, tool_calls = _llm_openai_chat(cfg, msgs, state,
+                                               stream=False, use_tools=False)
+    except Exception:
+        return False
+    if tool_calls or not (summary or "").strip():
+        return False
+    merged = ((prior + "\n\n" if prior else "")
+              + summary.strip())[:LLM_SUMMARY_MAX]
+    thread["summary"] = merged
+    thread["turns"] = recent
+    _llm_thread_save(viewer, thread)
+    return True
+
+
 def _llm_generate(viewer):
     """Worker thread: run the tool loop for the stored thread, then append
-    the assistant turn. Iteration 1 streams (the live draft); tool
-    iterations ride non-streaming requests. Every exit path clears busy so
-    the shell unblocks."""
+    the assistant turn. Compression runs first when the thread outgrew its
+    cap; iteration 1 of the loop streams (the live draft); tool iterations
+    ride non-streaming requests. Every exit path clears busy so the shell
+    unblocks."""
     state = _llm_state(viewer)
     try:
         cfg = _llm_cfg()
@@ -1786,8 +1943,9 @@ def _llm_generate(viewer):
             raise RuntimeError("llm_model is not configured")
         is_admin = _llm_admin(viewer)
         thread = _llm_thread_load(viewer)
+        _llm_maybe_compress(cfg, viewer, thread, state)
         turns = thread["turns"][-LLM_MAX_TURNS:]
-        messages = _llm_system_messages(cfg, viewer)
+        messages = _llm_system_messages(cfg, viewer, thread)
         messages += [{"role": t["role"], "content": t["content"]}
                      for t in turns]
         reply = ""
