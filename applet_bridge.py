@@ -307,20 +307,23 @@ class MicronAppletBridge:
             self.render_error = f"render_runs read failed: {e}"
 
     # -- v1 reserved imports ----------------------------------------------
-    _I32 = ValType.i32()
-
     def _reserved_func(self, name: str):
         """Host function for one approved reserved import. Signatures
         (spec section 11): buffers live in the applet's OWN memory; every
         access is bounds-checked, a page cannot crash the client."""
+        # ValType is resolved HERE, not at class-definition time: this
+        # module must import cleanly on a host without wasmtime (the
+        # client CI job does not install it, and the client import smoke
+        # test imports the whole app).
+        i32 = ValType.i32()
         if name == "get_state":
-            return Func(self.store, FuncType([self._I32] * 4, [self._I32]),
+            return Func(self.store, FuncType([i32] * 4, [i32]),
                         self._get_state, access_caller=True)
         if name == "set_state":
-            return Func(self.store, FuncType([self._I32] * 4, [self._I32]),
+            return Func(self.store, FuncType([i32] * 4, [i32]),
                         self._set_state, access_caller=True)
         if name == "fetch_page":
-            return Func(self.store, FuncType([self._I32] * 4, [self._I32]),
+            return Func(self.store, FuncType([i32] * 4, [i32]),
                         self._fetch_page, access_caller=True)
         raise AppletRefused(f"no host function for reserved import {name}")
 

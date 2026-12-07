@@ -129,6 +129,14 @@ def pump(seconds=1.2):
 
 
 def main():
+    try:
+        from wasmtime import wat2wasm  # noqa: F401
+    except (ImportError, OSError) as e:
+        # no wasmtime on this host (the client CI lane does not install
+        # it): the applet batteries simply do not apply here
+        print("wasmtime unavailable: %s" % e)
+        print("site applets: 0 checks, 0 failed")
+        sys.exit(0)
     blob = wasm_echo()
     digest = hashlib.sha256(blob).hexdigest()
     manifest = {"sha256": digest, "size": len(blob)}
