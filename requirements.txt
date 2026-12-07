@@ -6,6 +6,9 @@ rns==1.1.3
 lxmf==0.9.4
 # Micron applet bridge (applet_bridge.py) runs page-supplied WebAssembly
 # inside wasmtime. Pinned to the version the CI jobs install.
+# CLIENT-SIDE ONLY: the hub (sHades.py) never imports applet_bridge,
+# client_applets, or wasmtime -- the server signs capability grants, the
+# client executes applets. tests/test_client_applets.py pins that rule.
 wasmtime==50.0.1
 flake8
 pygments
