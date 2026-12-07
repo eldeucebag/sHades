@@ -154,7 +154,7 @@ FIELD_ATTACHMENTS = LXMF.FIELD_FILE_ATTACHMENTS  # 0x05 — envelope ours (plan 
 
 # P11 version bridge: the server knows its own version. Lockstep with
 # buildozer.spec and kivy_client.APP_VERSION (tests/test_update_meta.py).
-SERVER_VERSION = "0.36.41"
+SERVER_VERSION = "0.36.42"
 
 # ----------------------------------------------------------------------------------
 # Database
@@ -1745,6 +1745,25 @@ def _llm_tool_schemas():
                          "description": "skill name from the Skills index"}},
                 "required": ["name"]}}},
         {"type": "function", "function": {
+            "name": "sandbox_exec",
+            "description": ("Run a program in YOUR sandbox -- the member's "
+                            "own client-side WASI box (a writable working "
+                            "directory, stdout/stderr captured back to you, "
+                            "CPU/memory bounded). Send WebAssembly text "
+                            "(lang 'wat') or a base64 wasm module (lang "
+                            "'wasm_b64'); the module must export '_start'. "
+                            "Use it to compute, to keep state in files "
+                            "between calls, and to check results."),
+            "parameters": {"type": "object", "properties": {
+                "code": {"type": "string",
+                         "description": "the program (WAT text or base64 "
+                                        "wasm)"},
+                "lang": {"type": "string",
+                         "description": "wat (default) or wasm_b64"},
+                "timeout_s": {"type": "integer",
+                              "description": "optional wall-clock leash"}}},
+            "required": ["code"]}},
+        {"type": "function", "function": {
             "name": "search_history",
             "description": ("Full-text search over this member's OWN past "
                             "AI-chat turns. Use it to recall earlier "
@@ -1783,6 +1802,11 @@ def _llm_exec_tool(viewer, name, args_json, is_admin):
             else:
                 _n, _d, body = _llm_parse_skill(text)
                 out = {"ok": True, "name": sname, "body": body}
+    elif name == "sandbox_exec":
+        # the execution environment is the member's CLIENT: the hub
+        # relays the request and waits for the client's answer
+        out = _llm_sandbox_request(
+            viewer, str(args.get("code") or ""), str(args.get("lang") or "wat"))
     elif name == "search_history":
         try:
             hits = store.llm_turn_search(db, db_lock, viewer,
@@ -2035,6 +2059,48 @@ def page_llm(path, data, request_id, link_id, remote_identity, requested_at):
         # endpoint config lives in settings; keep it discoverable here
         out.append("`F555[Endpoint config`:/page/sHades/settings.mu]\n")
     return "".join(out).encode("utf-8")
+
+LLM_SANDBOX_REQS = {}     # req_id -> {"viewer", "event", "result"}
+LLM_SANDBOX_LOCK = threading.Lock()
+LLM_SANDBOX_TIMEOUT_S = 60   # how long the hub waits for the client
+
+
+def _llm_sandbox_request(viewer, code, lang="wat"):
+    """Ask the member's CLIENT to run code in ITS sandbox.
+
+    The harness's execution environment is client-side: the hub never
+    executes model-supplied code, it only relays the request to the
+    client that is watching (through the guild's event stream) and waits
+    for the answer. No client attached -> a clean error, never a silent
+    success."""
+    req_id = secrets.token_hex(8)
+    done = threading.Event()
+    with LLM_SANDBOX_LOCK:
+        LLM_SANDBOX_REQS[req_id] = {"viewer": viewer, "event": done,
+                                    "result": None}
+    cid = None
+    with SUB_LOCK:
+        for sub in SUBSCRIPTIONS.values():
+            if sub.get("user_hash") == viewer:
+                cid = sub.get("channel")
+                break
+    if not cid:
+        with LLM_SANDBOX_LOCK:
+            LLM_SANDBOX_REQS.pop(req_id, None)
+        return {"ok": False,
+                "error": "no client is attached for this member -- the "
+                         "sandbox runs on the client, so the model cannot "
+                         "execute anything right now"}
+    _emit_event(cid, "sandbox_exec",
+                {"req_id": req_id, "code": code, "lang": lang})
+    answered = done.wait(LLM_SANDBOX_TIMEOUT_S)
+    with LLM_SANDBOX_LOCK:
+        entry = LLM_SANDBOX_REQS.pop(req_id, None)
+    if not answered or not entry or entry.get("result") is None:
+        return {"ok": False, "error": "the client sandbox did not answer "
+                                      "within %ds" % LLM_SANDBOX_TIMEOUT_S}
+    return entry["result"]
+
 
 @route("/page/sHades/llm_status.mu")
 def page_llm_status(path, data, request_id, link_id, remote_identity,
@@ -3030,6 +3096,36 @@ def api_applets_key(viewer, data):
     it ships."""
     return msgpack.packb({"ok": 1,
                           "secret": _cfg_get("applet_grant_secret")})
+
+@api_route("/api/v1/llm/sandbox_result")
+@wrap_json_api
+def api_llm_sandbox_result(viewer, data, link_id):
+    """The client answers a sandbox_exec request. The sandbox is the
+    CLIENT's; the hub only relays the answer back to the model."""
+    req_id = str(data.get("req_id") or "")
+    payload = data.get("result")
+    if not isinstance(payload, dict):
+        payload = data
+    with LLM_SANDBOX_LOCK:
+        entry = LLM_SANDBOX_REQS.get(req_id)
+        if not entry or entry.get("viewer") != viewer:
+            return {"ok": 0, "error": "unknown sandbox request", "code": 404}
+        try:
+            exit_code = int(payload.get("exit_code") or 0)
+        except (TypeError, ValueError):
+            exit_code = 0
+        entry["result"] = {
+            "ok": bool(payload.get("ok")),
+            "stdout": str(payload.get("stdout") or "")[:65536],
+            "stderr": str(payload.get("stderr") or "")[:65536],
+            "exit_code": exit_code,
+            "trapped": bool(payload.get("trapped")),
+            "error": str(payload.get("error") or "")[:400],
+            "files": (payload.get("files") or [])[:200],
+        }
+        entry["event"].set()
+    return {"ok": 1}
+
 
 @api_route("/api/v1/stream/subscribe")
 @wrap_json_api

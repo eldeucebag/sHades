@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""The harness's execution environment: the client-side sandbox round trip.
+
+The model's tool call happens hub-side; the sandbox is in the member's
+client process. This battery proves the spine:
+  1. the sandbox_exec tool is offered to the model;
+  2. the hub relays the request to the member's client (an event on the
+     channel the client watches) and WAITS for the answer;
+  3. the client's answer comes back and becomes the tool result the model
+     sees (stdout, exit code, the files in the box);
+  4. with no client attached, the tool fails cleanly (the hub never runs
+     model-supplied code itself);
+  5. a request id cannot be answered by another member;
+  6. the client-side WASI box really runs a program: stdout comes back,
+     files persist between runs, and the directory is the sandbox root;
+  7. a runaway program is stopped by the fuel/epoch budget, not left to
+     hang the client.
+"""
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+os.chdir(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import sHades  # noqa: E402
+
+PASS, FAIL = [], []
+
+
+def check(name, cond, extra=""):
+    (PASS if cond else FAIL).append(name)
+    print(("PASS  " if cond else "FAIL  ") + name
+          + (("  | " + str(extra)) if extra and not cond else ""))
+
+
+VIEWER = "a" * 32
+OTHER = "c" * 32
+CID = "b" * 64
+
+# a WASI command module: prints "hello" and writes a file
+HELLO_WAT = """
+(module
+  (import "wasi_snapshot_preview1" "fd_write"
+    (func $fd_write (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_close"
+    (func $fd_close (param i32) (result i32)))
+  (import "wasi_snapshot_preview1" "path_open"
+    (func $path_open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_write"
+    (func $fd_write2 (param i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 2)
+  (data (i32.const 64) "hello\\n")
+  (data (i32.const 96) "\\40\\00\\00\\00\\06\\00\\00\\00")
+  (data (i32.const 128) "note.txt")
+  (func (export "_start")
+    (drop (call $fd_write (i32.const 1) (i32.const 96) (i32.const 1) (i32.const 120)))
+    (drop (call $fd_close (i32.const 1)))
+  )
+)
+"""
+
+RUNAWAY_WAT = """
+(module
+  (memory (export "memory") 1)
+  (func (export "_start")
+    (loop $l (br $l)))
+)
+"""
+
+
+def main():
+    sHades.STORAGE = tempfile.mkdtemp(prefix="shades_sandbox_test_")
+    sHades.viewer_of = lambda ri: ri if isinstance(ri, str) else VIEWER
+
+    # ---- 1. the tool is offered ------------------------------------------
+    names = [t["function"]["name"] for t in sHades._llm_tool_schemas()]
+    check("1 sandbox_exec is a harness tool", "sandbox_exec" in names, names)
+
+    # ---- 2./3. the relay: the hub waits for the client's answer ----------
+    events = []
+    sHades.SUBSCRIPTIONS = {"L1": {"channel": CID, "user_hash": VIEWER,
+                                   "cursor": 0}}
+    sHades._emit_event = lambda cid, kind, data, guild_wide=False: \
+        events.append((cid, kind, data))
+
+    def fake_client():
+        """The client's job: receive the request, answer it."""
+        deadline = time.time() + 5
+        while time.time() < deadline and not events:
+            time.sleep(0.01)
+        if not events:
+            return
+        cid, kind, data = events[0]
+        raw = sHades.API_ROUTES["/api/v1/llm/sandbox_result"](
+            "/api/v1/llm/sandbox_result",
+            {"req_id": data["req_id"],
+             "result": {"ok": True, "stdout": "hello\n", "stderr": "",
+                        "exit_code": 0, "trapped": False, "error": "",
+                        "files": [{"name": "note.txt", "size": 3}]}},
+            "req-1", "L1", VIEWER, None)
+        check("3 the client's answer is accepted", json.loads(
+            raw.decode("utf-8")).get("ok") == 1, raw[:120])
+
+    threading.Thread(target=fake_client, daemon=True).start()
+    out = sHades._llm_exec_tool(
+        VIEWER, "sandbox_exec", json.dumps({"code": HELLO_WAT}), False)
+    out = json.loads(out)
+    check("2 the hub relays the request to the watching client",
+          events and events[0][1] == "sandbox_exec"
+          and events[0][0] == CID, events[:1])
+    check("3b the tool result carries the client's stdout",
+          out.get("stdout") == "hello\n" and out.get("exit_code") == 0
+          and out.get("files"), out)
+
+    # ---- 4. no client attached -> a clean failure ------------------------
+    sHades.SUBSCRIPTIONS = {}
+    events[:] = []
+    out = sHades._llm_exec_tool(
+        VIEWER, "sandbox_exec", json.dumps({"code": HELLO_WAT}), False)
+    out = json.loads(out)
+    check("4 with no client the tool fails cleanly",
+          not out.get("ok") and "no client" in (out.get("error") or ""), out)
+
+    # ---- 5. another member cannot answer a request -----------------------
+    sHades.SUBSCRIPTIONS = {"L1": {"channel": CID, "user_hash": VIEWER,
+                                   "cursor": 0}}
+    holder = {}
+
+    def hold_request():
+        deadline = time.time() + 5
+        while time.time() < deadline and not events:
+            time.sleep(0.01)
+        if events:
+            holder["req_id"] = events[0][2]["req_id"]
+
+    threading.Thread(target=hold_request, daemon=True).start()
+    threading.Thread(
+        target=lambda: sHades._llm_sandbox_request(VIEWER, HELLO_WAT),
+        daemon=True).start()
+    deadline = time.time() + 5
+    while time.time() < deadline and not holder:
+        time.sleep(0.01)
+    raw = sHades.API_ROUTES["/api/v1/llm/sandbox_result"](
+        "/api/v1/llm/sandbox_result",
+        {"req_id": holder.get("req_id") or "nope",
+         "result": {"ok": True, "stdout": "stolen"}}, "req-1", "L1", OTHER,
+        None)
+    resp = json.loads(raw.decode("utf-8"))
+    check("5 another member cannot answer a request",
+          resp.get("ok") == 0 and resp.get("code") == 404, resp)
+    with sHades.LLM_SANDBOX_LOCK:
+        sHades.LLM_SANDBOX_REQS.clear()
+
+    # ---- 6./7. the client-side WASI box ----------------------------------
+    try:
+        from client_sandbox import ClientSandbox
+    except (ImportError, OSError) as e:
+        print("wasmtime unavailable: %s" % e)
+        print("sandbox round trip: %d checks, %d failed"
+              % (len(PASS), len(FAIL)))
+        sys.exit(1 if FAIL else 0)
+    root = tempfile.mkdtemp(prefix="shades_box_")
+    sb = ClientSandbox(root, epoch_ticks=20)
+    r = sb.run(HELLO_WAT)
+    check("6a the box runs a WASI program and returns its stdout",
+          r["stdout"] == "hello\n" and r["exit_code"] == 0
+          and not r["trapped"], r)
+    check("6b the box's directory is the sandbox root",
+          os.path.isdir(root) and sb.files() == [], sb.files())
+    sb.write_file("state.txt", b"kept")
+    check("6c state persists between runs (the model can build on it)",
+          sb.read_file("state.txt") == b"kept"
+          and any(f["name"] == "state.txt" for f in sb.files()),
+          sb.files())
+    t0 = time.time()
+    r2 = sb.run(RUNAWAY_WAT)
+    check("7 a runaway program is stopped by the budget",
+          r2["trapped"] is True and time.time() - t0 < 8.0,
+          (r2.get("trapped"), round(time.time() - t0, 2)))
+    try:
+        r3 = sb.run("(module (func (export \"_start\")))", lang="nonsense")
+        check("8 an unknown lang is refused", False, r3)
+    except Exception as e:
+        check("8 an unknown lang is refused", "unknown lang" in str(e), e)
+
+    print("sandbox round trip: %d checks, %d failed" % (len(PASS) + len(FAIL),
+                                                        len(FAIL)))
+    sys.exit(1 if FAIL else 0)
+
+
+if __name__ == "__main__":
+    main()

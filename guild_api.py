@@ -461,6 +461,12 @@ class GuildAPI:
         return self._request_json("/api/v1/site/applet_manifest",
                                   {"channel": channel, "path": path})
 
+    def llm_sandbox_result(self, req_id, result):
+        """Answer a sandbox_exec request: the harness's sandbox runs on
+        THIS client, so the answer travels back to the hub."""
+        return self._request_json("/api/v1/llm/sandbox_result",
+                                  {"req_id": req_id, "result": result})
+
     def site_get_all(self, channel, path):
         """Assemble a complete site resource before decoding or rendering it."""
         content = bytearray()

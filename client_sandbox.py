@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""The harness's execution environment: a client-side WASI sandbox.
+
+The AI harness runs its code HERE, on the member's own client -- the hub
+never executes model-supplied code (it only relays the request and the
+answer). The sandbox is a WebAssembly System Interface (WASI) instance:
+
+  - a preopened root directory is the ONLY filesystem it can see (the
+    preopen IS the sandbox boundary), and it persists between runs, so the
+    model can build up state the way a shell would;
+  - stdout/stderr are captured and handed back to the model verbatim;
+  - fuel, an epoch deadline and a linear-memory cap bound every run, so a
+    runaway program stops instead of hanging the client.
+
+The program is a WASI *command* module (it exports `_start`). Two input
+forms are accepted: WebAssembly text (WAT), compiled here with wasmtime's
+wat2wasm, or a base64 wasm module.
+
+Import-safe without wasmtime: the sandbox then refuses runs cleanly.
+"""
+from __future__ import annotations
+
+import base64
+import os
+import shutil
+
+try:
+    from wasmtime import Config, Engine, Linker, Module, Store, WasiConfig
+    from wasmtime import wat2wasm
+    HAVE_WASMTIME = True
+except ImportError:  # pragma: no cover
+    HAVE_WASMTIME = False
+except OSError as e:  # pragma: no cover - platform-mismatched wheel
+    print("wasmtime unavailable: %s" % e)
+    HAVE_WASMTIME = False
+
+DEFAULT_FUEL = 50_000_000        # generous for a shell-ish workload
+DEFAULT_EPOCH_TICKS = 100        # 100 x 100 ms = 10 s wall clock per run
+DEFAULT_MEMORY_CAP = 256 * 1024 * 1024
+MAX_OUTPUT = 64 * 1024           # stdout/stderr kept per run
+
+
+class SandboxError(Exception):
+    """The sandbox refused or could not run the program."""
+
+
+def compile_program(code, lang="wat"):
+    """Turn the model's payload into wasm bytes. lang: wat | wasm_b64."""
+    if lang in (None, "", "wat", "wast", "text"):
+        try:
+            return wat2wasm(code)
+        except Exception as e:
+            raise SandboxError("could not compile the WAT program: %s" % e)
+    if lang in ("wasm", "wasm_b64", "base64"):
+        try:
+            raw = base64.b64decode((code or "").strip(), validate=True)
+        except Exception as e:
+            raise SandboxError("could not decode the wasm module: %s" % e)
+        if not raw:
+            raise SandboxError("empty wasm module")
+        return raw
+    raise SandboxError("unknown lang %r (use wat or wasm_b64)" % (lang,))
+
+
+class ClientSandbox:
+    """One sandbox per member: a persistent WASI root, fresh stores per
+    run (a store is not thread-safe, and runs happen on worker threads)."""
+
+    def __init__(self, root, fuel=DEFAULT_FUEL,
+                 epoch_ticks=DEFAULT_EPOCH_TICKS,
+                 memory_cap=DEFAULT_MEMORY_CAP):
+        if not HAVE_WASMTIME:
+            raise SandboxError("wasmtime is not installed on this client")
+        self.root = os.path.abspath(root)
+        os.makedirs(self.root, exist_ok=True)
+        self.fuel = fuel
+        self.epoch_ticks = epoch_ticks
+        self.memory_cap = memory_cap
+        cfg = Config()
+        cfg.consume_fuel = True
+        cfg.epoch_interruption = True
+        self.engine = Engine(cfg)
+
+    # -- the model's view of the box ---------------------------------------
+    def files(self, limit=200):
+        """The root's listing (name, size) -- what the model can see."""
+        out = []
+        try:
+            for name in sorted(os.listdir(self.root)):
+                p = os.path.join(self.root, name)
+                try:
+                    size = os.path.getsize(p) if os.path.isfile(p) else 0
+                except OSError:
+                    size = 0
+                out.append({"name": name, "size": size,
+                            "dir": os.path.isdir(p)})
+                if len(out) >= limit:
+                    break
+        except OSError:
+            pass
+        return out
+
+    def read_file(self, name, cap=MAX_OUTPUT):
+        """Read a file from the root (the model's cat)."""
+        safe = os.path.basename(name or "")
+        path = os.path.join(self.root, safe)
+        if not os.path.isfile(path):
+            return None
+        try:
+            with open(path, "rb") as f:
+                return f.read(cap)
+        except OSError:
+            return None
+
+    def write_file(self, name, data):
+        """Write a file into the root (the model's redirect/cat > file)."""
+        safe = os.path.basename(name or "")
+        if not safe:
+            raise SandboxError("a file needs a name")
+        path = os.path.join(self.root, safe)
+        payload = data if isinstance(data, bytes) else str(data).encode()
+        with open(path, "wb") as f:
+            f.write(payload)
+        return len(payload)
+
+    # -- running ------------------------------------------------------------
+    def run(self, code, lang="wat", timeout_s=None):
+        """Run one program in the sandbox. Returns the tool-result dict:
+        ok / stdout / stderr / exit_code / trapped / files."""
+        if not HAVE_WASMTIME:
+            raise SandboxError("wasmtime is not installed on this client")
+        wasm_bytes = compile_program(code, lang)
+        out_path = os.path.join(self.root, ".stdout")
+        err_path = os.path.join(self.root, ".stderr")
+        wasi = WasiConfig()
+        wasi.preopen_dir(self.root, "/")
+        wasi.stdin_file = os.devnull
+        wasi.stdout_file = out_path
+        wasi.stderr_file = err_path
+        store = Store(self.engine)
+        store.set_wasi(wasi)
+        store.set_limits(memory_size=self.memory_cap)
+        store.set_fuel(self.fuel)
+        store.set_epoch_deadline(self.epoch_ticks)
+        linker = Linker(self.engine)
+        linker.define_wasi()
+        exit_code = 0
+        trapped = False
+        error = ""
+        try:
+            module = Module(self.engine, wasm_bytes)
+            instance = linker.instantiate(store, module)
+            exports = instance.exports(store)
+            start = exports.get("_start") or exports.get("run")
+            if start is None:
+                raise SandboxError(
+                    "the module exports neither '_start' nor 'run'")
+            start(store)
+        except SandboxError:
+            raise
+        except Exception as e:
+            msg = str(e)
+            if "exit code" in msg or "exited with status" in msg:
+                # a WASI proc_exit is a normal termination, not a trap
+                digits = ""
+                for ch in msg:
+                    if ch.isdigit():
+                        digits += ch
+                    elif digits:
+                        break
+                exit_code = int(digits) if digits else 1
+            else:
+                trapped = True
+                error = msg[:400]
+        stdout = b""
+        stderr = b""
+        try:
+            with open(out_path, "rb") as f:
+                stdout = f.read(MAX_OUTPUT)
+        except OSError:
+            pass
+        try:
+            with open(err_path, "rb") as f:
+                stderr = f.read(MAX_OUTPUT)
+        except OSError:
+            pass
+        for path in (out_path, err_path):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        return {"ok": not trapped,
+                "stdout": stdout.decode("utf-8", "replace"),
+                "stderr": stderr.decode("utf-8", "replace"),
+                "exit_code": exit_code,
+                "trapped": trapped,
+                "error": error,
+                "files": self.files()}
+
+    def close(self):
+        """Wipe the sandbox (the member asked for a clean box)."""
+        shutil.rmtree(self.root, ignore_errors=True)
+
+
+def sandbox_root(base_dir, viewer):
+    """The per-member sandbox root under the client's data dir."""
+    import hashlib
+    digest = hashlib.sha256((viewer or "").encode("utf-8")).hexdigest()[:32]
+    return os.path.join(os.path.abspath(base_dir), "sandbox", digest)
+
+
+__all__ = ["ClientSandbox", "SandboxError", "compile_program",
+           "sandbox_root"]

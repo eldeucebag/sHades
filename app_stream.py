@@ -252,6 +252,44 @@ class StreamMixin:
         if name:
             self._fetch_messages(name)
 
+    def _harness_sandbox(self):
+        """This member's WASI sandbox (client-side): the model runs code
+        here, never on the hub."""
+        sb = getattr(self, "_client_sandbox_box", None)
+        if sb is None:
+            from client_sandbox import ClientSandbox, sandbox_root
+            from client_widgets import _app_data_dir
+            # the app's own data dir (Android scoped storage aware)
+            sb = ClientSandbox(sandbox_root(_app_data_dir(),
+                                            getattr(self, "my_hash", "") or ""))
+            self._client_sandbox_box = sb
+        return sb
+
+    def _run_harness_sandbox(self, data):
+        """Run one model-supplied program in the client sandbox and answer
+        the hub. The run happens on a worker (wasmtime stores are not
+        thread-safe); the answer goes back over the guild API."""
+        req_id = str(data.get("req_id") or "")
+        code = data.get("code") or ""
+        lang = data.get("lang") or "wat"
+        if not req_id:
+            return
+
+        def work():
+            try:
+                result = self._harness_sandbox().run(code, lang=lang)
+            except Exception as e:
+                result = {"ok": False, "stdout": "", "stderr": "",
+                          "exit_code": -1, "trapped": False,
+                          "error": str(e)[:400], "files": []}
+            try:
+                api = self.guild_api
+                if api:
+                    api.llm_sandbox_result(req_id, result)
+            except Exception as e:
+                print("sandbox answer failed:", repr(e))
+        threading.Thread(target=work, daemon=True).start()
+
     def _apply_stream_events(self, events):
         """Dispatch stream events. Runs on the stream thread: UI changes go
         through _fetch_messages (which Clock-schedules) or Clock directly."""
@@ -279,6 +317,11 @@ class StreamMixin:
                 self._active_users = users
                 self._presence_ok = True
                 Clock.schedule_once(lambda dt: self._refresh_presence_ui(), 0)
+            elif kind == "sandbox_exec":
+                # the harness asked THIS client to run code in its
+                # sandbox (the execution environment is client-side; the
+                # hub only relays)
+                self._run_harness_sandbox(data)
             elif kind == "site_patch":
                 # a site resource or the manifest changed under us: re-theme
                 # and re-render the page we are on
