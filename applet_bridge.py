@@ -20,13 +20,17 @@ Dependencies: wasmtime (pinned in CI server-tests deps). Stdlib otherwise.
 from __future__ import annotations
 
 import hashlib
+import os
+import shutil
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
 
 try:
     import wasmtime
-    from wasmtime import Config, Engine, Func, FuncType, Linker, Memory, Module, Store, ValType
+    from wasmtime import (Config, Engine, Func, FuncType, Linker, Memory,
+                          Module, Store, ValType, WasiConfig)
     HAVE_WASMTIME = True
 except ImportError:  # pragma: no cover - CI installs wasmtime; keep import safe
     HAVE_WASMTIME = False
@@ -54,6 +58,12 @@ ALLOWED_IMPORTS = frozenset({("env", "render_runs")})
 # Reserved imports (spec section 4, bound since v1 under two gates).
 RESERVED_IMPORTS = frozenset({
     ("env", "get_state"), ("env", "set_state"), ("env", "fetch_page")})
+
+# v2 (spec section 12): WASI is bound as a WHOLE NAMESPACE under one
+# capability ("wasi" in the registry) — a preopened per-applet root is the
+# only filesystem, stdout/stderr land in the page's render buffer, and the
+# resource budgets are unchanged. The preopen IS the sandbox boundary.
+WASI_NS = "wasi_snapshot_preview1"
 
 DEFAULT_KEY_CAP = 256      # bytes of one state key
 DEFAULT_VALUE_CAP = 4096   # bytes of one state value / fetched page chunk
@@ -113,6 +123,10 @@ class MicronAppletBridge:
         self._denied: set = set()
         self.provenance: list[dict] = []
         self.state_kv: dict = {}
+        # v2 WASI state: the preopened root + the stdout tap live for this
+        # applet instance only; close() removes them.
+        self._wasi_root: str | None = None
+        self._wasi_out_path: str | None = None
         self._epoch_stop = threading.Event()
         self._epoch_thread = None
         if run_epoch_thread and epoch_interval > 0:
@@ -135,6 +149,17 @@ class MicronAppletBridge:
         self.instance = None
         self.grant = None
         self.state_kv = {}   # the per-page namespace dies with the instance
+        # v2: the applet's "Linux" root and its stdout tap are removed with
+        # the instance — nothing an applet wrote outlives the page.
+        if self._wasi_root:
+            shutil.rmtree(self._wasi_root, ignore_errors=True)
+            self._wasi_root = None
+        if self._wasi_out_path:
+            try:
+                os.remove(self._wasi_out_path)
+            except OSError:
+                pass
+            self._wasi_out_path = None
 
     # -- v1 approval floor ------------------------------------------------
     def _floor_allow(self, cap: str) -> bool:
@@ -181,8 +206,10 @@ class MicronAppletBridge:
         module = Module(self.engine, module_bytes)
         requested = [(i.module, i.name) for i in module.imports]
         reserved = [pair for pair in requested if pair in RESERVED_IMPORTS]
+        wasi_used = any(imod == WASI_NS for imod, _ in requested)
         bad = [pair for pair in requested
-               if pair not in ALLOWED_IMPORTS and pair not in RESERVED_IMPORTS]
+               if pair not in ALLOWED_IMPORTS and pair not in RESERVED_IMPORTS
+               and pair[0] != WASI_NS]
         if bad:
             self.on_refused(f"unknown import(s): {bad}")
             raise AppletRefused(
@@ -198,6 +225,19 @@ class MicronAppletBridge:
             if not self._floor_allow(iname):
                 reason = (f"capability {iname} denied by user "
                           f"(applet refused)")
+                self.on_refused(reason)
+                raise AppletRefused(reason)
+        # v2: WASI rides the SAME two gates as one capability ("wasi") —
+        # hub-signed grant, then the user's floor. Denied or ungranted, the
+        # module refuses here, before instantiation, like any other import.
+        if wasi_used:
+            if "wasi" not in grant.capabilities:
+                reason = ("import wasi_snapshot_preview1 needs the 'wasi' "
+                          "capability grant (not in the page manifest)")
+                self.on_refused(reason)
+                raise AppletRefused(reason)
+            if not self._floor_allow("wasi"):
+                reason = "capability wasi denied by user (applet refused)"
                 self.on_refused(reason)
                 raise AppletRefused(reason)
         # 4. Instantiate with store already limited.
@@ -222,6 +262,19 @@ class MicronAppletBridge:
         # two gates approved (grant + floor) — nothing else.
         for imod, iname in sorted(set(reserved)):
             linker.define(self.store, imod, iname, self._reserved_func(iname))
+        # v2: the WASI surface — a preopened per-applet root is the ONLY
+        # filesystem (the preopen IS the sandbox boundary), stdin is
+        # /dev/null, and stdout/stderr are tapped into the render buffer.
+        if wasi_used:
+            self._wasi_root = tempfile.mkdtemp(prefix="shades-applet-")
+            self._wasi_out_path = self._wasi_root + ".out"
+            wc = WasiConfig()
+            wc.preopen_dir(self._wasi_root, "/")
+            wc.stdin_file = os.devnull
+            wc.stdout_file = self._wasi_out_path
+            wc.stderr_file = self._wasi_out_path
+            self.store.set_wasi(wc)
+            linker.define_wasi()
         try:
             self.instance = linker.instantiate(self.store, module)
         except Exception as e:  # WasmtimeError: e.g. memory minimum exceeds limits
@@ -229,10 +282,16 @@ class MicronAppletBridge:
             raise
         exports = self.instance.exports(self.store)
         mem = exports.get("mem")
+        if mem is None:
+            # WASI modules must export their memory as "memory" (the WASI
+            # contract); v0 pages export "mem". Either satisfies the bridge.
+            mem = exports.get("memory")
         run = exports.get("run")
         if not isinstance(mem, Memory) or run is None:
             self.close()
-            raise AppletRefused("module missing required exports 'mem' and 'run'")
+            raise AppletRefused(
+                "module missing required exports 'mem' (or 'memory' for "
+                "WASI modules) and 'run'")
         self.grant = grant
         self.outputs = []
         self.render_error = None
@@ -338,11 +397,28 @@ class MicronAppletBridge:
         try:
             rc = self.instance.exports(self.store)["run"](self.store, state)
             used = self.grant.fuel - self.store.get_fuel()
-            return {"trapped": False, "return": rc, "outputs": b"".join(self.outputs),
-                    "fuel_used": used, "fuel_cap": self.grant.fuel}
+            r = {"trapped": False, "return": rc, "outputs": b"".join(self.outputs),
+                 "fuel_used": used, "fuel_cap": self.grant.fuel}
         except wasmtime.Trap as t:
             self.on_trap(f"run trapped: {t}")
-            return {"trapped": True, "error": str(t), "outputs": b"".join(self.outputs)}
+            r = {"trapped": True, "error": str(t), "outputs": b"".join(self.outputs)}
         except wasmtime.WasmtimeError as e:
             self.on_trap(f"run failed: {e}")
-            return {"trapped": True, "error": str(e), "outputs": b"".join(self.outputs)}
+            r = {"trapped": True, "error": str(e), "outputs": b"".join(self.outputs)}
+        self._drain_wasi_output(r)
+        return r
+
+    def _drain_wasi_output(self, result: dict):
+        """Spec section 12: WASI stdout/stderr land in the page's render
+        buffer. The tap file is drained (and emptied) after every call so
+        the next tick only reports fresh output."""
+        if not self._wasi_out_path:
+            return
+        try:
+            with open(self._wasi_out_path, "rb") as f:
+                data = f.read()
+            if data:
+                result["outputs"] = (result.get("outputs") or b"") + data
+                open(self._wasi_out_path, "wb").close()
+        except OSError:
+            pass

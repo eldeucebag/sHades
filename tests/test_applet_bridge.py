@@ -114,9 +114,25 @@ if HAVE:
     (i32.const 0))
 )
 """)
+    # v2 fixtures: the WASI surface. HELLO writes via fd_write (stdout is
+    # tapped into the render buffer); PREOPEN writes a file into the
+    # preopened root — the "Linux in wasm" filesystem.
+    HELLO = wat2wasm("""
+(module
+  (import "wasi_snapshot_preview1" "fd_write"
+    (func $fd_write (param i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 2)
+  (data (i32.const 64) "hello")
+  (data (i32.const 96) "\\40\\00\\00\\00\\05\\00\\00\\00")
+  (func (export "run") (param i32) (result i32)
+    (drop (call $fd_write (i32.const 1) (i32.const 96) (i32.const 1) (i32.const 120)))
+    (i32.const 0))
+)
+""")
 else:
     ECHO = RUNAWAY = UNKNOWN_IMPORT = BIG_MEMORY = None
     STATE = STATE_MISS = FETCH = None
+    HELLO = None
 
 SMALL = dict(fuel=250_000, epoch_ticks=2, memory_cap=1 << 20, size_cap=65_536)
 
@@ -290,6 +306,52 @@ if HAVE:
         b2.close()
     except Exception as e:
         check("11 fetch_page returns the fetched bytes", False, repr(e))
+
+    # ---- v2 (spec section 12): WASI under the same two gates --------------
+    # 12. a wasi module WITHOUT the capability: REFUSED pre-instantiation.
+    refused = None
+    try:
+        b = MicronAppletBridge(run_epoch_thread=False)
+        b.load(HELLO, grant_for(HELLO, **SMALL))
+        b.close()
+    except AppletRefused as e:
+        refused = e
+    except Exception as e:
+        refused = f"wrong exc: {e!r}"
+    check("12 ungranted wasi REFUSED",
+          refused is not None and "wasi" in str(refused), refused)
+
+    # 13. granted but the floor denies: REFUSED, decision in provenance.
+    refused = None
+    try:
+        b = MicronAppletBridge(run_epoch_thread=False, decide=lambda c: False)
+        b.load(HELLO, grant_for(HELLO, capabilities=("wasi",), **SMALL))
+        b.close()
+    except AppletRefused as e:
+        refused = e
+    except Exception as e:
+        refused = f"wrong exc: {e!r}"
+    check("13 denied wasi REFUSED with provenance",
+          refused is not None and "denied by user" in str(refused)
+          and any(p["event"] == "deny" and p["cap"] == "wasi"
+                  for p in b.provenance), (refused,))
+
+    # 14. granted + allowed: fd_write stdout lands in the render buffer,
+    #     the preopened root exists for the applet, close() wipes it.
+    try:
+        b = MicronAppletBridge(run_epoch_thread=False, decide=lambda c: True)
+        r = b.load(HELLO, grant_for(HELLO, capabilities=("wasi",),
+                                    **SMALL)).call_run()
+        check("14 wasi stdout rides the render buffer",
+              r["trapped"] is False and b"hello" in r["outputs"], r)
+        check("14b the preopened root exists while the applet lives",
+              b._wasi_root and os.path.isdir(b._wasi_root), b._wasi_root)
+        root = b._wasi_root
+        b.close()
+        check("14c close() removes the applet's filesystem",
+              not os.path.exists(root), root)
+    except Exception as e:
+        check("14 wasi stdout rides the render buffer", False, repr(e))
 
 print()
 print(f"applet bridge: {len(PASS)} passed, {len(FAIL)} failed")

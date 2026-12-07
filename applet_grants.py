@@ -23,10 +23,13 @@ import time
 TOKEN_PREFIX = "v1"
 DEFAULT_TTL_S = 900
 
-# The v1 capability registry (spec section 4): every capability a manifest
-# may request and a grant may carry. Anything else is rejected at signing
-# time so the wire format can never carry an unregistered permission.
-CAPABILITIES = ("get_state", "set_state", "fetch_page")
+# The capability registry (spec sections 4 and 12): every capability a
+# manifest may request and a grant may carry. Anything else is rejected at
+# signing time so the wire format can never carry an unregistered
+# permission. "wasi" covers the whole wasi_snapshot_preview1 surface behind
+# a preopened per-applet root (spec section 12) — one gate for the whole
+# "Linux in wasm" surface, not one per syscall.
+CAPABILITIES = ("get_state", "set_state", "fetch_page", "wasi")
 
 
 def ensure_secret(cfg_get, cfg_set):

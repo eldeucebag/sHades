@@ -157,3 +157,34 @@ no-fetcher error). Section 9.2 resolved: state is CLIENT-side per-page kv;
 the grant scope is (page, viewer). Section 9.1 (opt-in per channel) remains
 with the owner; the transport integration of signed manifests rides the
 site-partial work (section 8) and lands with the client's manifest fetch.
+
+## 12. v2 — WASI: the "Linux in wasm" surface (implemented)
+
+The user's direction: applets get a Linux-like surface client-side. WASI
+(`wasi_snapshot_preview1`) is bound as a WHOLE NAMESPACE under ONE registry
+capability, `"wasi"` — one gate for the whole surface, not one per syscall.
+The v0 rule "no WASI" is superseded by the v2 two-gate rule; everything
+else about the sandbox stands.
+
+- **Gate**: a module importing `wasi_snapshot_preview1` binds only when the
+  hub-signed grant carries `"wasi"` AND the user's floor allows — otherwise
+  REFUSED before instantiation, exactly like every other gated import
+  (v0 posture preserved when the capability is absent).
+- **Filesystem**: `WasiConfig.preopen_dir(root, "/")` with a per-applet
+  tempdir as the preopened root. The preopen IS the sandbox boundary: no
+  host paths, no other channels' state, and `close()` removes the root —
+  nothing an applet writes outlives the page.
+- **stdio**: stdin is `/dev/null`; stdout and stderr are tapped into the
+  page's render buffer (drained per `run` call, so each tick reports only
+  fresh output).
+- **Budgets unchanged**: fuel, epoch deadline, and the linear-memory cap
+  apply to WASI modules exactly as to v0 modules.
+- **Module contract reconciliation**: WASI's own contract requires the
+  memory export to be named `memory`; v0 pages export `mem`. The bridge
+  accepts either (`mem` preferred, `memory` for WASI modules).
+
+Receipt: `tests/test_applet_bridge.py` sections 12–14 — ungranted wasi
+REFUSED, granted-but-denied REFUSED with provenance, and the allowed path
+(`fd_write` stdout landing in the render buffer, the preopened root
+existing for the applet's lifetime, `close()` wiping it); grants battery
+covers the registry extension.
