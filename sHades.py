@@ -154,7 +154,7 @@ FIELD_ATTACHMENTS = LXMF.FIELD_FILE_ATTACHMENTS  # 0x05 — envelope ours (plan 
 
 # P11 version bridge: the server knows its own version. Lockstep with
 # buildozer.spec and kivy_client.APP_VERSION (tests/test_update_meta.py).
-SERVER_VERSION = "0.36.39"
+SERVER_VERSION = "0.36.40"
 
 # ----------------------------------------------------------------------------------
 # Database
@@ -4037,6 +4037,18 @@ def api_v1_site_applet_manifest(viewer, data, link_id):
     rel = _site_safe_rel(data.get("path"))
     if not rel or not rel.lower().endswith(".wasm"):
         return {"ok": 0, "error": "invalid applet path", "code": 400}
+    # Opt-in per channel (spec section 9.1, decided: DEFAULT OFF). A
+    # channel's site manifest carries {"applets": true} to allow applets;
+    # without it the hub signs nothing and the client refuses.
+    try:
+        row = store.channel_row(db, db_lock, cid)
+        channel_manifest = json.loads((row or {}).get("manifest") or "{}")
+    except Exception:
+        channel_manifest = {}
+    if not isinstance(channel_manifest, dict) or not channel_manifest.get(
+            "applets"):
+        return {"ok": 0, "error": "applets are disabled for this channel",
+                "code": 403}
     # the manifest sits beside the module: foo.wasm -> foo.applet.json
     fpath = _site_file_path(cid, rel[:-5] + ".applet.json")
     if fpath is None or not os.path.isfile(fpath):

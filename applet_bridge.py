@@ -20,6 +20,7 @@ Dependencies: wasmtime (pinned in CI server-tests deps). Stdlib otherwise.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import os
 import shutil
 import tempfile
@@ -173,7 +174,21 @@ class MicronAppletBridge:
         if cap in self._denied:
             self.provenance.append(_prov("deny-remembered", cap))
             return False
-        allowed = bool(self._decide(cap)) if self._decide else False
+        allowed = False
+        if self._decide:
+            page = self.grant.page if self.grant else ""
+            # the floor may take (capability) or (capability, page)
+            try:
+                params = inspect.signature(self._decide).parameters
+                takes_page = any(p.kind == p.VAR_POSITIONAL
+                                 for p in params.values()) or len(
+                    [p for p in params.values()
+                     if p.kind in (p.POSITIONAL_ONLY,
+                                   p.POSITIONAL_OR_KEYWORD)]) >= 2
+            except (TypeError, ValueError):
+                takes_page = False
+            allowed = bool(self._decide(cap, page) if takes_page
+                           else self._decide(cap))
         (self._approved if allowed else self._denied).add(cap)
         self.provenance.append(_prov("allow" if allowed else "deny", cap))
         return allowed

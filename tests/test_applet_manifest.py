@@ -66,6 +66,10 @@ def main():
     sHades._site_file_path = lambda cid, rel: (
         manifests.get(rel) if cid == CID else None)
     store["applet_grant_secret"] = SECRET
+    # the channel's site manifest carries the opt-in (spec 9.1: default off)
+    channel_manifest = {"applets": True}
+    sHades.store.channel_row = lambda conn, lock, cid: (
+        {"manifest": json.dumps(channel_manifest)} if cid == CID else None)
 
     # ---- 5. the boundary (the hub must not run applets) ------------------
     with open(os.path.join(REPO, "sHades.py"), encoding="utf-8") as f:
@@ -136,6 +140,20 @@ def main():
     res = call({"channel": CID, "path": "/x.wasm"})
     check("4e a malformed manifest is refused",
           res.get("ok") == 0 and res.get("code") == 400, res)
+
+    # ---- 6. the per-channel opt-in (spec 9.1: default OFF) ----------------
+    channel_manifest = {}
+    res = call({"channel": CID, "path": "/x.wasm"})
+    check("6a a channel without the opt-in gets no grant",
+          res.get("ok") == 0 and res.get("code") == 403
+          and "disabled" in (res.get("error") or ""), res)
+    channel_manifest = {"applets": True}
+    with open("/tmp/x.applet.json", "w", encoding="utf-8") as f:
+        json.dump({"sha256": "ab" * 32, "capabilities": ["get_state"]}, f)
+    res = call({"channel": CID, "path": "/x.wasm"})
+    check("6b an opted-in channel is served a signed manifest",
+          res.get("ok") == 1 and bool((res.get("manifest") or {}).get("grant")),
+          res)
 
     print("applet manifest: %d checks, %d failed" % (len(PASS) + len(FAIL),
                                                      len(FAIL)))

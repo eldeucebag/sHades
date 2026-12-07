@@ -112,7 +112,11 @@ executes page code. The manifest file sits beside the module:
 
 ## 9. Open questions for the owner
 
-1. Should applets be opt-in per channel (manifest flag) or global default-off?
+1. ~~Should applets be opt-in per channel (manifest flag) or global
+   default-off?~~ RESOLVED: **per channel, default off.** A site channel
+   opts in with `{"applets": true}` in its channel manifest; without it the
+   hub signs nothing (the manifest endpoint answers 403 "applets are
+   disabled for this channel") and the client refuses.
 2. v1 state model: channel-scoped kv with per-page namespaces, signed grants?
 3. Cache policy: keep verified modules in memory only (no disk cache) unless
    the owner prefers disk under the existing blobs directory rules?
@@ -158,6 +162,13 @@ access is bounds-checked; keys ≤ 256 B, values/pages ≤ 4096 B):
 Every floor decision — allow, deny, remembered denial, breaker reset — is
 appended to `bridge.provenance` (`{ts, event, cap}`): the
 approval-provenance rule, sized to the client.
+
+The floor's UI (client side, `ui_applet_approval.py`): the request is
+raised from the load worker, the modal is built on the MAIN thread
+(Clock.schedule_once), and the answer travels back over an Event. Three
+answers: **Allow once**, **Always** (remembered for the client session,
+per page+capability), **Deny** (remembered the same way). Asking from the
+UI thread itself fails closed with a short leash rather than deadlocking.
 
 Receipt: `tests/test_applet_grants.py` (20 checks: secret lifecycle,
 round-trip, tamper-fails-closed, scope, expiry, registry filtering,

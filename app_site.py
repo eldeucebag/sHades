@@ -14,6 +14,7 @@ import webbrowser
 from client_util import _escape
 from client_widgets import MicronRefLabel
 from client_applets import AppletHost
+from ui_applet_approval import AppletApprover
 
 # Kivy (guarded so the module can be imported for linting without Kivy present)
 try:
@@ -541,10 +542,13 @@ class SiteMixin:
                     raise RuntimeError("applet fetch incomplete")
                 decide = getattr(self, "_applet_decide", None)
                 if not callable(decide):
-                    # fail-closed: without an approval hook, no capability
-                    # is ever allowed
-                    def decide(cap, _f=False):
-                        return False
+                    # the default: ask the USER (a modal on the main
+                    # thread). Without an approver the applet is refused.
+                    approver = getattr(self, "_applet_approver", None)
+                    if approver is None:
+                        approver = AppletApprover()
+                        self._applet_approver = approver
+                    decide = approver.decide
 
                 def fetcher(path):
                     try:

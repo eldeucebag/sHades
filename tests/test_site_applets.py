@@ -211,16 +211,24 @@ def main():
     check("5 a denied capability is refused on screen",
           "denied by user" in text, text)
 
-    # ---- 6. no approval hook -> fail-closed -------------------------------
+    # ---- 6. no approval hook -> the default approver asks the USER --------
+    from ui_applet_approval import ALLOW_ONCE, AppletApprover
+    asked = []
+
+    def fake_prompt(capability, page, respond):
+        asked.append(capability)
+        respond(ALLOW_ONCE)
+
     api = FakeApi(SECRET, gmanifest, gated)
     app = StubApp(api)
+    app._applet_approver = AppletApprover(prompt_factory=fake_prompt)
     container = BoxLayout()
     app._add_site_applet(container, CID,
                          {"link": "/file/sites/%s/x.wasm" % CID})
-    pump(1.0)
+    pump(1.5)
     text = region_text(container)
-    check("6 without an approval hook the applet is refused",
-          "denied by user" in text, text)
+    check("6 without a hook the user is asked (the default approver)",
+          asked == ["get_state"] and "refused" not in text, (asked, text))
 
     # ---- 7. navigating away closes the sandbox ----------------------------
     api = FakeApi(SECRET, manifest, blob)
