@@ -154,7 +154,7 @@ FIELD_ATTACHMENTS = LXMF.FIELD_FILE_ATTACHMENTS  # 0x05 — envelope ours (plan 
 
 # P11 version bridge: the server knows its own version. Lockstep with
 # buildozer.spec and kivy_client.APP_VERSION (tests/test_update_meta.py).
-SERVER_VERSION = "0.36.40"
+SERVER_VERSION = "0.36.41"
 
 # ----------------------------------------------------------------------------------
 # Database
@@ -2024,6 +2024,7 @@ def page_llm(path, data, request_id, link_id, remote_identity, requested_at):
                "`prompt|token=" + token + "]\n")
     ntoken = issue_token(viewer, "llmnew:" + viewer)
     out.append("`[New chat`:/page/sHades/llm_new.mu`token=" + ntoken + "]")
+    out.append("  `[Harness status`:/page/SHades/llm_status.mu]\n")
     with LLM_STATE_LOCK:
         busy = LLM_STATE.get(viewer, _llm_state_default())["busy"]
     if busy:
@@ -2034,6 +2035,59 @@ def page_llm(path, data, request_id, link_id, remote_identity, requested_at):
         # endpoint config lives in settings; keep it discoverable here
         out.append("`F555[Endpoint config`:/page/sHades/settings.mu]\n")
     return "".join(out).encode("utf-8")
+
+@route("/page/sHades/llm_status.mu")
+def page_llm_status(path, data, request_id, link_id, remote_identity,
+                    requested_at):
+    """What the harness currently knows: the active provider profile, the
+    skills it can fetch, the curated memory it carries, and how much
+    transcript it can recall. Visibility for the owner -- the applet and
+    harness features are invisible otherwise.
+
+    Never renders the API token (only whether one is set)."""
+    viewer = viewer_of(remote_identity)
+    if viewer is None:
+        return PAGE_IDENTITY_REQUIRED.encode("utf-8")
+    out = [page_header()]
+    out.append("> AI harness status\n-\n")
+    cfg = _llm_cfg()
+    out.append("provider profile: `!" +
+               (esc_micron_text(cfg["profile"]) or "legacy config") + "!`\n")
+    out.append("model: `" + (esc_micron_text(cfg["model"]) or
+                             "(not configured)") + "`\n")
+    out.append("endpoint: " + esc_micron_text(cfg["base_url"]) + "\n")
+    out.append("auth: " + cfg["auth_type"] +
+               (", token set" if cfg["api_key"] else ", no token") + "\n")
+    out.append("-\n> Skills (fetched on demand)\n")
+    index = _llm_skill_index()
+    if index:
+        for name, desc in index:
+            out.append("- `" + esc_micron_text(name) + "`" +
+                       (": " + esc_micron_text(desc) if desc else "") + "\n")
+    else:
+        out.append("c none yet -- drop SKILL.md files under the hub's "
+                   "storage llm/skills/<name>/\n")
+    out.append("-\n> Memory\n")
+    mem = _llm_memory_snapshot(viewer)
+    out.append("your notes: " + ("present" if mem else "empty") + "\n")
+    guild_mem = _llm_read_file(_llm_guild_memory_path(), LLM_MEMORY_MAX)
+    out.append("guild notes: " +
+               ("present" if guild_mem.strip() else "empty") + "\n")
+    try:
+        with db_lock:
+            rows = db.execute("SELECT COUNT(*) AS n FROM llm_turns"
+                              " WHERE viewer=?", (viewer,)).fetchone()
+        out.append("your transcript: %d turn(s) searchable\n"
+                   % int(rows["n"] if rows else 0))
+    except Exception:
+        out.append("your transcript: unavailable\n")
+    out.append("-\n")
+    out.append("`[Back to the chat`:/page/SHades/llm.mu]  "
+               "`[Channels`:/page/index.mu]\n")
+    if _llm_admin(viewer):
+        out.append("`[AI model providers`:/page/SHades/llm_providers.mu]\n")
+    return "".join(out).encode("utf-8")
+
 
 @route("/page/sHades/llm_live.mu")
 def page_llm_live(path, data, request_id, link_id, remote_identity,

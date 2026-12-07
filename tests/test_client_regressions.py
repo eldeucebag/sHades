@@ -1202,6 +1202,43 @@ def test_restore_without_server_row_dials_default():
     check("an invalid kit port parks with prefill instead of dialing",
           started3 is False and app3.deliveries == [], app3.deliveries)
 
+def test_pending_attachment_initialised():
+    """The staged attachment must EXIST from the start: send_message's
+    landing callback compares self._pending_attachment against the
+    snapshot it took, and a read before any file was ever picked raised
+    AttributeError on EVERY send (device receipt: "sHadesClientApp object
+    has no attribute '_pending_attachment'")."""
+    import ast
+    with open(os.path.join(os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__))), "kivy_client.py"),
+            encoding="utf-8") as f:
+        tree = ast.parse(f.read())
+    init = None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef) and node.name == "sHadesClientApp":
+            for sub in node.body:
+                if isinstance(sub, ast.FunctionDef) and sub.name == "__init__":
+                    init = sub
+    check("the app class has an __init__ to inspect", init is not None)
+    assigns = []
+    if init is not None:
+        for node in ast.walk(init):
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if (isinstance(target, ast.Attribute)
+                            and target.attr == "_pending_attachment"):
+                        assigns.append(node)
+    check("__init__ seeds _pending_attachment", len(assigns) >= 1)
+    # and the send path must not read it unguarded
+    with open(os.path.join(os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__))), "kivy_client.py"),
+            encoding="utf-8") as f:
+        source = f.read()
+    check("the send path reads it defensively",
+          "self._pending_attachment is att" not in source,
+          "unguarded read still present")
+
+
 def main():
     for fn in (test_display_name_preserved,
                test_update_applied_once,
@@ -1221,7 +1258,8 @@ def main():
                test_resume_heal_rebuilds_lxmf_and_dead_links,
                test_channel_management_gates_and_kinds,
                test_send_failure_restores_compose,
-               test_restore_without_server_row_dials_default):
+               test_restore_without_server_row_dials_default,
+               test_pending_attachment_initialised):
         try:
             fn()
         except Exception as e:

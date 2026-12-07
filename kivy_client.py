@@ -39,7 +39,7 @@ import client_util
 # ---------------------------------------------------------------------------
 # P11 version bridge: the running build knows its own version.
 # ---------------------------------------------------------------------------
-APP_VERSION = "0.36.40"
+APP_VERSION = "0.36.41"
 
 # buildozer.spec, kivy_client.APP_VERSION and sHades.SERVER_VERSION must all
 # match (tests/test_update_meta.py keeps them in lockstep). On-device the
@@ -1838,6 +1838,13 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
         self._purged_before = {}
         self._forgotten_cache_guilds = set()
         self._pending_reply = None
+        # The staged attachment (set by app_attachments when a file is
+        # picked). It MUST exist from the start: send_message's landing
+        # callback compares self._pending_attachment against the snapshot
+        # it took, and a read before any file was ever picked raised
+        # AttributeError on EVERY send (device receipt: "sHadesClientApp
+        # object has no attribute '_pending_attachment'").
+        self._pending_attachment = None
         self._scroll_bound = False
 
         # Banner images - random selection from media folder on startup.
@@ -5826,7 +5833,7 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
                 def land(dt):
                     if current_channel():
                         self._render_message(main.ids.message_grid, m, animate=True)
-                    if self._pending_attachment is att:
+                    if getattr(self, "_pending_attachment", None) is att:
                         self._pending_attachment = None
                 Clock.schedule_once(land, 0)
             else:
