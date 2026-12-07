@@ -154,7 +154,7 @@ FIELD_ATTACHMENTS = LXMF.FIELD_FILE_ATTACHMENTS  # 0x05 — envelope ours (plan 
 
 # P11 version bridge: the server knows its own version. Lockstep with
 # buildozer.spec and kivy_client.APP_VERSION (tests/test_update_meta.py).
-SERVER_VERSION = "0.36.38"
+SERVER_VERSION = "0.36.39"
 
 # ----------------------------------------------------------------------------------
 # Database
@@ -4018,6 +4018,45 @@ def api_v1_site_get(viewer, data, link_id):
             "mime": EXT_MIME.get(ext, "application/octet-stream"),
             "can_edit": bool(can_edit),
             "data_b64": base64.b64encode(chunk).decode("ascii")}
+
+@api_route("/api/v1/site/applet_manifest")
+@wrap_json_api
+def api_v1_site_applet_manifest(viewer, data, link_id):
+    """The SIGNED applet manifest for a .wasm resource: {channel, path}.
+
+    The hub signs the manifest's declared capabilities for THIS viewer
+    (scope: the wasm path), so page bytes cannot widen their own
+    permissions. A manifest that declares no registered capability is
+    served UNSIGNED -- the client then refuses the applet (fail-closed).
+    The hub never executes applet code; the client does."""
+    cid = data.get("channel")
+    if not _site_channel(cid):
+        return {"ok": 0, "error": "unknown or non-site channel", "code": 404}
+    if not has_perm(viewer, cid, PERMS["VIEW"]):
+        return {"ok": 0, "error": "view permission required", "code": 403}
+    rel = _site_safe_rel(data.get("path"))
+    if not rel or not rel.lower().endswith(".wasm"):
+        return {"ok": 0, "error": "invalid applet path", "code": 400}
+    # the manifest sits beside the module: foo.wasm -> foo.applet.json
+    fpath = _site_file_path(cid, rel[:-5] + ".applet.json")
+    if fpath is None or not os.path.isfile(fpath):
+        return {"ok": 0, "error": "applet manifest not found", "code": 404}
+    try:
+        with open(fpath, encoding="utf-8") as f:
+            manifest = json.load(f)
+    except Exception:
+        return {"ok": 0, "error": "applet manifest is not valid json",
+                "code": 400}
+    if not isinstance(manifest, dict):
+        return {"ok": 0, "error": "applet manifest must be an object",
+                "code": 400}
+    secret = applet_grants.ensure_secret(_cfg_get, _cfg_set)
+    try:
+        signed = applet_grants.sign_manifest(secret, "/" + rel, viewer,
+                                             manifest)
+    except ValueError:
+        signed = manifest        # no registered capability: served unsigned
+    return {"ok": 1, "channel": cid, "path": "/" + rel, "manifest": signed}
 
 @api_route("/api/v1/site/manifest")
 @wrap_json_api

@@ -98,6 +98,18 @@ target has an `.wasm` media extension is fetched in chunks through
 loaded. Chunk sizes follow existing site blob limits. The host renders ONLY
 after hash verification passes.
 
+Implemented (v1 transport): a `.wasm` link in a page is an APPLET
+reference. The client fetches the module bytes with the usual chunked
+site read and the manifest from a dedicated endpoint,
+`/api/v1/site/applet_manifest` — the hub signs the manifest's declared
+capabilities for THIS viewer (scope: the wasm path) and returns them
+inline. A manifest with no registered capability comes back UNSIGNED, and
+the client refuses the applet. The client verifies the grant against the
+verification secret it fetched from `/api/v1/applets/key`, hash-checks the
+bytes against the manifest, and runs the applet locally; the server never
+executes page code. The manifest file sits beside the module:
+`foo.wasm` -> `foo.applet.json`.
+
 ## 9. Open questions for the owner
 
 1. Should applets be opt-in per channel (manifest flag) or global default-off?

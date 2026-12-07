@@ -13,6 +13,7 @@ import threading
 import webbrowser
 from client_util import _escape
 from client_widgets import MicronRefLabel
+from client_applets import AppletHost
 
 # Kivy (guarded so the module can be imported for linting without Kivy present)
 try:
@@ -33,6 +34,18 @@ try:
 except Exception as _e:  # pragma: no cover - Kivy missing at import time
     KIVY = False
     _KIVY_IMPORT_ERROR = _e
+
+
+def _applet_target(target):
+    """The link target when it points at a WebAssembly applet (a .wasm
+    site resource); else None. Applets are CLIENT-side compute: the hub
+    signs their grants, the client runs them."""
+    t = (target or "").split("`")[0].strip()
+    if not t.startswith("/file/"):
+        return None
+    if not t.lower().endswith(".wasm"):
+        return None
+    return t
 
 
 def _resolve_micron_path(base_path, target):
@@ -469,6 +482,16 @@ class SiteMixin:
                             r.get("field", "") for r in runs
                             if "field" in r))))
                 continue
+            if len(runs) == 1 and _applet_target(runs[0].get("link") or ""):
+                # a .wasm applet reference: the CLIENT runs it in the
+                # sandbox (the server never executes page code)
+                if media_ok:
+                    self._add_site_applet(container, cid, runs[0])
+                else:
+                    container.add_widget(self._micron_label(
+                        "[i][applet: %s][/i]" % _escape(
+                            runs[0].get("link") or "")))
+                continue
             if len(runs) == 1 and micron_media_target(runs[0].get("link") or ""):
                 if media_ok:
                     self._add_site_media(container, cid, runs[0])
@@ -479,15 +502,122 @@ class SiteMixin:
                 container.add_widget(self._micron_label(
                     runs_to_markup(runs, _escape), center=b.get("center")))
 
+    def _add_site_applet(self, container, cid, run):
+        """A .wasm applet reference: fetch the module bytes and the hub's
+        SIGNED manifest, verify it, and run it in the client-side sandbox.
+        The server never executes page code — it only signs the grant.
+
+        The user approves any capability through the ``_applet_decide``
+        hook (the app wires it to a prompt); with no hook the applet is
+        REFUSED (fail-closed, spec section 12). The applet's output is
+        appended to the region below, one tick at a time."""
+        target = (run.get("link") or "").split("`")[0].strip()
+        region = BoxLayout(orientation="vertical", size_hint_y=None,
+                           height=dp(1))
+        region.bind(minimum_height=region.setter("height"))
+        out = self._micron_label("[i]applet: loading...[/i]")
+        region.add_widget(out)
+        container.add_widget(region)
+        m = re.match(r"^/file/sites/([0-9a-f]{64})/(.+)$", target)
+        if not m:
+            out.text = "[i]applet: bad target[/i]"
+            return
+        acid, rel = m.group(1), m.group(2)
+
+        def work():
+            host = None
+            try:
+                api = self.guild_api
+                key_res = api.applets_key()
+                secret = (key_res.get("secret")
+                          if isinstance(key_res, dict) else None)
+                man_res = api.applet_manifest(acid, rel)
+                manifest = ((man_res.get("manifest")
+                             if isinstance(man_res, dict) else None) or {})
+                blob_res = api.site_get_all(acid, rel)
+                blob = (blob_res.get("data")
+                        if isinstance(blob_res, dict) else None)
+                if not secret or not manifest or not blob:
+                    raise RuntimeError("applet fetch incomplete")
+                decide = getattr(self, "_applet_decide", None)
+                if not callable(decide):
+                    # fail-closed: without an approval hook, no capability
+                    # is ever allowed
+                    def decide(cap, _f=False):
+                        return False
+
+                def fetcher(path):
+                    try:
+                        res = api.site_get_all(acid, path)
+                        if isinstance(res, dict) and res.get("ok"):
+                            return res.get("data")
+                    except Exception:
+                        pass
+                    return None
+
+                host = AppletHost("/" + rel,
+                                  getattr(self, "my_hash", "") or "",
+                                  manifest, blob, secret,
+                                  decide=decide, page_fetcher=fetcher)
+            except Exception as e:
+                print("applet fetch failed:", repr(e))
+
+            def land(dt):
+                if host is None:
+                    out.text = "[i]applet: unavailable[/i]"
+                    return
+                if host.refusal:
+                    out.text = "[i]%s[/i]" % _escape(host.refusal)
+                    return
+                hosts = getattr(self, "_site_applet_hosts", None)
+                if hosts is None:
+                    hosts = []
+                    self._site_applet_hosts = hosts
+                hosts.append(host)
+                events = getattr(self, "_site_applet_events", None)
+                if events is None:
+                    events = []
+                    self._site_applet_events = events
+
+                def tick(dt2):
+                    try:
+                        r = host.run_tick()
+                    except Exception:
+                        return
+                    chunk = (r.get("outputs") or b"").decode("utf-8", "replace")
+                    if chunk:
+                        out.text = (out.text or "") + _escape(chunk)
+                    if r.get("trapped"):
+                        out.text = (out.text or "") + "\n[applet stopped]"
+
+                events.append(Clock.schedule_interval(tick, 0.25))
+            Clock.schedule_once(land, 0)
+        threading.Thread(target=work, daemon=True).start()
+
     def _cancel_site_live(self):
         """Stop every auto-refresh partial scheduled by the page on
-        screen; called before any navigation and every page render."""
+        screen; called before any navigation and every page render. The
+        applet sandboxes stop with it: their tick timers are cancelled and
+        their hosts closed (the preopened roots and stdout taps die with
+        them)."""
         for ev in getattr(self, "_site_live_clocks", None) or []:
             try:
                 ev.cancel()
             except Exception:
                 pass
         self._site_live_clocks = []
+        for ev in getattr(self, "_site_applet_events", None) or []:
+            try:
+                ev.cancel()
+            except Exception:
+                pass
+        self._site_applet_events = []
+        for host in getattr(self, "_site_applet_hosts", None) or []:
+            try:
+                host.close()
+            except Exception:
+                pass
+        self._site_applet_hosts = []
 
     def _schedule_site_live(self, cid, target, interval, region):
         """Re-fetch one auto-refresh partial and re-render it in place

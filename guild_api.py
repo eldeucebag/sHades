@@ -449,6 +449,18 @@ class GuildAPI:
             data["len"] = length
         return self._request_json("/api/v1/site/get", data)
 
+    def applets_key(self):
+        """The hub's applet-grant verification secret. Client-side use
+        only: the hub signs grants, the client executes applets."""
+        return self._request_json("/api/v1/applets/key", {})
+
+    def applet_manifest(self, channel, path):
+        """The hub-signed applet manifest for a .wasm resource: the grant
+        is scoped to (path, this viewer), so page bytes cannot widen
+        their own permissions."""
+        return self._request_json("/api/v1/site/applet_manifest",
+                                  {"channel": channel, "path": path})
+
     def site_get_all(self, channel, path):
         """Assemble a complete site resource before decoding or rendering it."""
         content = bytearray()

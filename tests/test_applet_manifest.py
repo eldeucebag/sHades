@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""Applet manifests on the hub: the hub SIGNS, the client RUNS.
+
+The hub's side of the applet transport: /api/v1/site/applet_manifest
+returns the manifest beside a .wasm resource with the declared
+capabilities signed for THIS viewer (scope: the wasm path). What is
+proven:
+  1. a manifest with registered capabilities comes back signed, and the
+     grant verifies for (path, viewer);
+  2. the grant is path-scoped and viewer-scoped (no replay elsewhere);
+  3. a manifest with no registered capability is served UNSIGNED (the
+     client then refuses -- fail-closed);
+  4. the gates: view permission, .wasm paths only, manifest must exist
+     and be a JSON object;
+  5. the hub NEVER imports the sandbox (the AST boundary check from
+     tests/test_client_applets.py holds here too).
+"""
+import ast
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+os.chdir(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import applet_grants  # noqa: E402
+import sHades  # noqa: E402
+
+PASS, FAIL = [], []
+
+
+def check(name, cond, extra=""):
+    (PASS if cond else FAIL).append(name)
+    print(("PASS  " if cond else "FAIL  ") + name
+          + (("  | " + str(extra)) if extra and not cond else ""))
+
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+VIEWER = "a" * 32
+OTHER = "c" * 32
+CID = "b" * 64
+SECRET = "d" * 64
+
+
+def call(payload, viewer=VIEWER):
+    raw = sHades.API_ROUTES["/api/v1/site/applet_manifest"](
+        "/api/v1/site/applet_manifest", payload, "req-1", "L1", viewer, None)
+    return json.loads(raw.decode("utf-8"))
+
+
+def main():
+    store = {}
+    manifests = {}
+
+    def cfg_get(k, d=None):
+        return store.get(k, d)
+
+    def cfg_set(k, v):
+        store.update({k: v})
+
+    sHades._cfg_get = cfg_get
+    sHades._cfg_set = cfg_set
+    sHades.viewer_of = lambda ri: ri
+    sHades._site_channel = lambda cid: cid == CID
+    sHades.has_perm = lambda viewer, cid, bits: True
+    sHades._site_file_path = lambda cid, rel: (
+        manifests.get(rel) if cid == CID else None)
+    store["applet_grant_secret"] = SECRET
+
+    # ---- 5. the boundary (the hub must not run applets) ------------------
+    with open(os.path.join(REPO, "sHades.py"), encoding="utf-8") as f:
+        tree = ast.parse(f.read())
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imported.add(alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module.split(".")[0])
+    check("5 the hub imports no sandbox module",
+          not [m for m in ("applet_bridge", "client_applets", "wasmtime")
+               if m in imported], sorted(imported))
+
+    # ---- 1. a signed manifest --------------------------------------------
+    manifests["x.applet.json"] = "/tmp/x.applet.json"
+    with open("/tmp/x.applet.json", "w", encoding="utf-8") as f:
+        json.dump({"sha256": "ab" * 32, "size": 10,
+                   "capabilities": ["get_state", "fetch_page"]}, f)
+    res = call({"channel": CID, "path": "/x.wasm"})
+    check("1a the manifest comes back ok", res.get("ok") == 1, res)
+    manifest = res.get("manifest") or {}
+    check("1b the manifest carries a grant",
+          bool(manifest.get("grant")), manifest)
+    ok, caps, why = applet_grants.verify_grant(
+        SECRET, manifest.get("grant") or "", "/x.wasm", VIEWER)
+    check("1c the grant verifies for (path, viewer)",
+          ok and caps == ["fetch_page", "get_state"], (ok, caps, why))
+
+    # ---- 2. scope ---------------------------------------------------------
+    ok, caps, why = applet_grants.verify_grant(
+        SECRET, manifest["grant"], "/other.wasm", VIEWER)
+    check("2a the grant is path-scoped",
+          not ok and "page mismatch" in why, why)
+    ok, caps, why = applet_grants.verify_grant(
+        SECRET, manifest["grant"], "/x.wasm", OTHER)
+    check("2b the grant is viewer-scoped",
+          not ok and "viewer mismatch" in why, why)
+
+    # ---- 3. no registered capability -> unsigned --------------------------
+    with open("/tmp/x.applet.json", "w", encoding="utf-8") as f:
+        json.dump({"sha256": "ab" * 32, "capabilities": ["bogus"]}, f)
+    res = call({"channel": CID, "path": "/x.wasm"})
+    manifest = res.get("manifest") or {}
+    check("3 a manifest with no registered capability is served unsigned",
+          res.get("ok") == 1 and not manifest.get("grant"), manifest)
+
+    # ---- 4. the gates ------------------------------------------------------
+    res = call({"channel": CID, "path": "/x.txt"})
+    check("4a a non-wasm path is refused",
+          res.get("ok") == 0 and res.get("code") == 400, res)
+    res = call({"channel": "e" * 64, "path": "/x.wasm"})
+    check("4b an unknown channel is refused",
+          res.get("ok") == 0 and res.get("code") == 404, res)
+    sHades.has_perm = lambda viewer, cid, bits: False
+    res = call({"channel": CID, "path": "/x.wasm"})
+    check("4c view permission is required",
+          res.get("ok") == 0 and res.get("code") == 403, res)
+    sHades.has_perm = lambda viewer, cid, bits: True
+    del manifests["x.applet.json"]
+    res = call({"channel": CID, "path": "/x.wasm"})
+    check("4d a missing manifest file is refused",
+          res.get("ok") == 0 and res.get("code") == 404, res)
+    with open("/tmp/x.applet.json", "w", encoding="utf-8") as f:
+        f.write("{not json")
+    manifests["x.applet.json"] = "/tmp/x.applet.json"
+    res = call({"channel": CID, "path": "/x.wasm"})
+    check("4e a malformed manifest is refused",
+          res.get("ok") == 0 and res.get("code") == 400, res)
+
+    print("applet manifest: %d checks, %d failed" % (len(PASS) + len(FAIL),
+                                                     len(FAIL)))
+    sys.exit(1 if FAIL else 0)
+
+
+if __name__ == "__main__":
+    main()
