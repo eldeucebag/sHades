@@ -60,6 +60,44 @@ if HAVE:
     (unreachable))
 )
 """)
+    # v1 fixtures: state round-trip (set then render the stored value), a
+    # state miss surfaced through run's return, and a page fetch.
+    STATE = wat2wasm("""
+(module
+  (import "env" "set_state" (func $set (param i32 i32 i32 i32) (result i32)))
+  (import "env" "get_state" (func $get (param i32 i32 i32 i32) (result i32)))
+  (import "env" "render_runs" (func $rr (param i32 i32)))
+  (memory (export "mem") 2)
+  (data (i32.const 64) "color")
+  (data (i32.const 128) "blue")
+  (func (export "run") (param i32) (result i32)
+    (drop (call $set (i32.const 64) (i32.const 5) (i32.const 128) (i32.const 4)))
+    (call $rr (i32.const 256)
+              (call $get (i32.const 64) (i32.const 5) (i32.const 256) (i32.const 64)))
+    (i32.const 0))
+)
+""")
+    STATE_MISS = wat2wasm("""
+(module
+  (import "env" "get_state" (func $get (param i32 i32 i32 i32) (result i32)))
+  (memory (export "mem") 2)
+  (data (i32.const 64) "ghost")
+  (func (export "run") (param i32) (result i32)
+    (call $get (i32.const 64) (i32.const 5) (i32.const 256) (i32.const 64)))
+)
+""")
+    FETCH = wat2wasm("""
+(module
+  (import "env" "fetch_page" (func $fp (param i32 i32 i32 i32) (result i32)))
+  (import "env" "render_runs" (func $rr (param i32 i32)))
+  (memory (export "mem") 2)
+  (data (i32.const 64) "data.mu")
+  (func (export "run") (param i32) (result i32)
+    (call $rr (i32.const 256)
+              (call $fp (i32.const 64) (i32.const 7) (i32.const 256) (i32.const 512)))
+    (i32.const 0))
+)
+""")
     UNKNOWN_IMPORT = wat2wasm("""
 (module
   (import "env" "missing_fn" (func $m))
@@ -78,6 +116,7 @@ if HAVE:
 """)
 else:
     ECHO = RUNAWAY = UNKNOWN_IMPORT = BIG_MEMORY = None
+    STATE = STATE_MISS = FETCH = None
 
 SMALL = dict(fuel=250_000, epoch_ticks=2, memory_cap=1 << 20, size_cap=65_536)
 
@@ -150,6 +189,107 @@ if HAVE:
         check("6b wallclock bound", time.time() - t0 < 3.0, round(time.time() - t0, 2))
     except Exception as e:
         check("6 epoch deadline trapped", False, repr(e))
+
+    # ---- v1 (spec section 11): the two-gate matrix -------------------------
+    # 7. a reserved import WITHOUT the capability in its grant: REFUSED
+    #    pre-instantiation, exactly like an unknown import.
+    refused = None
+    try:
+        b = MicronAppletBridge(run_epoch_thread=False)
+        b.load(STATE, grant_for(STATE, **SMALL))
+        b.close()
+    except AppletRefused as e:
+        refused = e
+    except Exception as e:
+        refused = f"wrong exc: {e!r}"
+    check("7 ungranted reserved import REFUSED",
+          refused is not None and "capability grant" in str(refused), refused)
+
+    # 8. granted but the floor denies: REFUSED, decision in provenance;
+    #    reset_denials + re-load binds (the denial breaker works).
+    decisions = []
+    try:
+        b = MicronAppletBridge(run_epoch_thread=False,
+                               decide=lambda cap: decisions.append(cap) or False)
+        b.load(STATE, grant_for(STATE, capabilities=("get_state", "set_state"),
+                                **SMALL))
+        b.close()
+        check("8 denied capability REFUSED", False, "load succeeded")
+    except AppletRefused as e:
+        check("8 denied capability REFUSED", "denied by user" in str(e), e)
+    except Exception as e:
+        check("8 denied capability REFUSED", False, repr(e))
+    try:
+        b = MicronAppletBridge(run_epoch_thread=False,
+                               decide=lambda cap: True)
+        b.load(STATE, grant_for(STATE, capabilities=("get_state", "set_state"),
+                                **SMALL))
+        r = b.call_run()
+        b.close()
+        check("8b allowed capability binds and round-trips",
+              r["outputs"] == b"blue", r)
+        check("8c floor decisions land in provenance",
+              any(p["event"] == "allow" and p["cap"] == "set_state"
+                  for p in b.provenance)
+              and any(p["event"] == "allow" and p["cap"] == "get_state"
+                      for p in b.provenance), b.provenance)
+    except Exception as e:
+        check("8b allowed capability binds and round-trips", False, repr(e))
+
+    # 9. fail-closed default: no decide callback at all -> every reserved
+    #    import is refused even when granted (v0 posture preserved).
+    refused = None
+    try:
+        b = MicronAppletBridge(run_epoch_thread=False)
+        b.load(STATE, grant_for(STATE, capabilities=("get_state", "set_state"),
+                                **SMALL))
+        b.close()
+    except AppletRefused as e:
+        refused = e
+    except Exception as e:
+        refused = f"wrong exc: {e!r}"
+    check("9 no floor means fail-closed",
+          refused is not None and "denied by user" in str(refused), refused)
+
+    # 10. state namespacing: two bridges never share a kv namespace, a miss
+    #     returns -1, and close() wipes the store.
+    try:
+        b1 = MicronAppletBridge(run_epoch_thread=False, decide=lambda c: True)
+        b2 = MicronAppletBridge(run_epoch_thread=False, decide=lambda c: True)
+        g = grant_for(STATE, capabilities=("get_state", "set_state"), **SMALL)
+        b1.load(STATE, g).call_run()
+        check("10 bridge namespaces state per page (b2 empty)",
+              b2.load(STATE_MISS, grant_for(STATE_MISS,
+                                            capabilities=("get_state",),
+                                            **SMALL)).call_run()["return"] == -1,
+              b2.state_kv)
+        check("10b close() wipes the namespace",
+              b1.close() is None and b1.state_kv == {})
+    except Exception as e:
+        check("10 bridge namespaces state per page", False, repr(e))
+
+    # 11. fetch_page rides the host's page_fetcher callable; without one the
+    #     host reports a clean error instead of crashing the client.
+    def fake_fetcher(path):
+        return b"page-bytes!" if path == "data.mu" else None
+
+    try:
+        b = MicronAppletBridge(run_epoch_thread=False, decide=lambda c: True,
+                               page_fetcher=fake_fetcher)
+        r = b.load(FETCH, grant_for(FETCH, capabilities=("fetch_page",),
+                                    **SMALL)).call_run()
+        check("11 fetch_page returns the fetched bytes",
+              r["outputs"] == b"page-bytes!", r)
+        b2 = MicronAppletBridge(run_epoch_thread=False, decide=lambda c: True)
+        r2 = b2.load(FETCH, grant_for(FETCH, capabilities=("fetch_page",),
+                                      **SMALL)).call_run()
+        check("11b no fetcher wired -> clean host error",
+              r2["outputs"] == b"" and b2.render_error is not None
+              and "no page fetcher" in (b2.render_error or ""), r2)
+        b.close()
+        b2.close()
+    except Exception as e:
+        check("11 fetch_page returns the fetched bytes", False, repr(e))
 
 print()
 print(f"applet bridge: {len(PASS)} passed, {len(FAIL)} failed")

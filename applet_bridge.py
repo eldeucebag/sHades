@@ -1,11 +1,19 @@
 #!/usr/bin/env python3
-"""Micron Applet Bridge (v0) — sandboxed client-side compute for micron pages.
+"""Micron Applet Bridge (v1) — sandboxed client-side compute for micron pages.
 
-Implements micron_applet_bridge_spec.md (v0): untrusted WebAssembly applets
-run inside wasmtime with fuel metering, epoch-deadline wall clock, a linear
-memory cap, and a closed import allowlist. No WASI, no filesystem, no
+Implements micron_applet_bridge_spec.md (v0 + v1): untrusted WebAssembly
+applets run inside wasmtime with fuel metering, epoch-deadline wall clock, a
+linear memory cap, and a closed import allowlist. No WASI, no filesystem, no
 network, no ambient authority of any kind. Failure modes are REFUSED (before
 instantiation) and TRAP (per call); neither blocks static micron rendering.
+
+v1 (spec section 11): the reserved imports env.get_state / env.set_state /
+env.fetch_page bind ONLY when (a) the applet's grant carries the capability
+— signed by the hub via applet_grants.py, so a hostile page cannot mint it —
+AND (b) the user's approval floor allows it. Decisions are remembered per
+bridge (deny = load-time refusal, exactly like an ungranted import) and
+every decision lands in the provenance log. With no capabilities granted and
+no floor, v0 behavior is preserved bit for bit.
 
 Dependencies: wasmtime (pinned in CI server-tests deps). Stdlib otherwise.
 """
@@ -13,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import threading
+import time
 from dataclasses import dataclass
 
 try:
@@ -37,7 +46,17 @@ DEFAULT_MEMORY_CAP = 16 * 1024 * 1024
 DEFAULT_SIZE_CAP = 256 * 1024
 
 # v0 allowlist: closed under naming. Anything else is REFUSED at load.
+# v1: the reserved imports bind only under a granted capability AND the
+# user's approval floor (see RESERVED_IMPORTS below); everything else is
+# still REFUSED at load.
 ALLOWED_IMPORTS = frozenset({("env", "render_runs")})
+
+# Reserved imports (spec section 4, bound since v1 under two gates).
+RESERVED_IMPORTS = frozenset({
+    ("env", "get_state"), ("env", "set_state"), ("env", "fetch_page")})
+
+DEFAULT_KEY_CAP = 256      # bytes of one state key
+DEFAULT_VALUE_CAP = 4096   # bytes of one state value / fetched page chunk
 
 
 @dataclass
@@ -48,10 +67,21 @@ class AppletGrant:
     epoch_ticks: int = DEFAULT_EPOCH_TICKS
     memory_cap: int = DEFAULT_MEMORY_CAP
     size_cap: int = DEFAULT_SIZE_CAP
+    # v1: hub-signed capabilities (subset of get_state/set_state/fetch_page)
+    # and the page path the grant was issued for.
+    capabilities: tuple = ()
+    page: str = ""
 
 
 class AppletRefused(Exception):
     """Load-time refusal (spec section 6 steps 1-3). Never instantiated."""
+
+
+def _prov(event: str, cap: str | None) -> dict:
+    """One provenance record: every floor decision (and its breaker) is
+    logged with a timestamp — Hermes' approval-provenance rule, sized to
+    the bridge."""
+    return {"ts": round(time.time(), 3), "event": event, "cap": cap}
 
 
 class MicronAppletBridge:
@@ -63,6 +93,8 @@ class MicronAppletBridge:
         run_epoch_thread: bool = True,
         on_refused=None,
         on_trap=None,
+        decide=None,
+        page_fetcher=None,
     ):
         if not HAVE_WASMTIME:
             raise AppletRefused("wasmtime not installed")
@@ -73,6 +105,14 @@ class MicronAppletBridge:
         self.epoch_interval = epoch_interval
         self.on_refused = on_refused or (lambda reason: None)
         self.on_trap = on_trap or (lambda reason: None)
+        # v1 approval floor: decide(capability) -> bool. None (or a falsy
+        # return) DENIES every reserved import — fail-closed, v0 behavior.
+        self._decide = decide
+        self._page_fetcher = page_fetcher
+        self._approved: set = set()
+        self._denied: set = set()
+        self.provenance: list[dict] = []
+        self.state_kv: dict = {}
         self._epoch_stop = threading.Event()
         self._epoch_thread = None
         if run_epoch_thread and epoch_interval > 0:
@@ -94,6 +134,30 @@ class MicronAppletBridge:
         self._epoch_stop.set()
         self.instance = None
         self.grant = None
+        self.state_kv = {}   # the per-page namespace dies with the instance
+
+    # -- v1 approval floor ------------------------------------------------
+    def _floor_allow(self, cap: str) -> bool:
+        """A granted capability still needs the user's decision. Decisions
+        are remembered for this bridge: allow binds for the applet's
+        lifetime, deny refuses at load exactly like an ungranted import
+        (spec section 6 step 3). Every decision — including a remembered
+        denial — lands in the provenance log."""
+        if cap in self._approved:
+            return True
+        if cap in self._denied:
+            self.provenance.append(_prov("deny-remembered", cap))
+            return False
+        allowed = bool(self._decide(cap)) if self._decide else False
+        (self._approved if allowed else self._denied).add(cap)
+        self.provenance.append(_prov("allow" if allowed else "deny", cap))
+        return allowed
+
+    def reset_denials(self):
+        """The denial breaker: forget remembered denials so the user can
+        change their mind without restarting the client."""
+        self._denied.clear()
+        self.provenance.append(_prov("denials-reset", None))
 
     # -- load pipeline (order = spec section 6) --------------------------
     def load(self, module_bytes: bytes, grant: AppletGrant):
@@ -110,13 +174,32 @@ class MicronAppletBridge:
         if len(module_bytes) > grant.size_cap:
             self.on_refused(f"module too big: {len(module_bytes)} > {grant.size_cap}")
             raise AppletRefused(f"module size {len(module_bytes)} exceeds cap {grant.size_cap}")
-        # 3. Imports (enumerate BEFORE instantiation; unknown = refuse)
+        # 3. Imports (enumerate BEFORE instantiation; unknown = refuse).
+        #    v1: a reserved import passes only when the grant carries its
+        #    capability AND the floor allows; the checks happen here, at
+        #    binding time, so a denial is a clean pre-instantiation refusal.
         module = Module(self.engine, module_bytes)
-        bad = [(i.module, i.name) for i in module.imports
-               if (i.module, i.name) not in ALLOWED_IMPORTS]
+        requested = [(i.module, i.name) for i in module.imports]
+        reserved = [pair for pair in requested if pair in RESERVED_IMPORTS]
+        bad = [pair for pair in requested
+               if pair not in ALLOWED_IMPORTS and pair not in RESERVED_IMPORTS]
         if bad:
             self.on_refused(f"unknown import(s): {bad}")
-            raise AppletRefused(f"unknown import(s) {bad}; allowlist is {sorted(ALLOWED_IMPORTS)}")
+            raise AppletRefused(
+                f"unknown import(s) {bad}; allowlist is "
+                f"{sorted(ALLOWED_IMPORTS | RESERVED_IMPORTS)} "
+                f"(reserved imports need a capability grant)")
+        for imod, iname in sorted(set(reserved)):
+            if iname not in grant.capabilities:
+                reason = (f"import env.{iname} needs a capability grant "
+                          f"(not in the page manifest)")
+                self.on_refused(reason)
+                raise AppletRefused(reason)
+            if not self._floor_allow(iname):
+                reason = (f"capability {iname} denied by user "
+                          f"(applet refused)")
+                self.on_refused(reason)
+                raise AppletRefused(reason)
         # 4. Instantiate with store already limited.
         #    wasmtime v50 charges fuel to INSTANTIATION itself (default store
         #    fuel is 0 -> "all fuel consumed" before a single instruction of
@@ -135,6 +218,10 @@ class MicronAppletBridge:
             Func(self.store, FuncType([ValType.i32(), ValType.i32()], []),
                  self._render_runs, access_caller=True),
         )
+        # v1: bind exactly the reserved imports the module requested and the
+        # two gates approved (grant + floor) — nothing else.
+        for imod, iname in sorted(set(reserved)):
+            linker.define(self.store, imod, iname, self._reserved_func(iname))
         try:
             self.instance = linker.instantiate(self.store, module)
         except Exception as e:  # WasmtimeError: e.g. memory minimum exceeds limits
@@ -159,6 +246,85 @@ class MicronAppletBridge:
             self.outputs.append(bytes(data))
         except Exception as e:  # bounds-checked; a page cannot crash the client
             self.render_error = f"render_runs read failed: {e}"
+
+    # -- v1 reserved imports ----------------------------------------------
+    _I32 = ValType.i32()
+
+    def _reserved_func(self, name: str):
+        """Host function for one approved reserved import. Signatures
+        (spec section 11): buffers live in the applet's OWN memory; every
+        access is bounds-checked, a page cannot crash the client."""
+        if name == "get_state":
+            return Func(self.store, FuncType([self._I32] * 4, [self._I32]),
+                        self._get_state, access_caller=True)
+        if name == "set_state":
+            return Func(self.store, FuncType([self._I32] * 4, [self._I32]),
+                        self._set_state, access_caller=True)
+        if name == "fetch_page":
+            return Func(self.store, FuncType([self._I32] * 4, [self._I32]),
+                        self._fetch_page, access_caller=True)
+        raise AppletRefused(f"no host function for reserved import {name}")
+
+    def _mem_read(self, caller, ptr: int, ln: int, cap: int, what: str) -> bytes:
+        if ln < 0 or ln > cap:
+            raise ValueError(f"{what} length {ln} exceeds cap {cap}")
+        mem = caller.get("mem")
+        if ptr < 0 or ptr + ln > mem.data_len(caller):
+            raise ValueError(f"{what} range [{ptr},{ptr + ln}) outside memory")
+        return bytes(mem.read(caller, ptr, ptr + ln))
+
+    def _mem_write(self, caller, data: bytes, ptr: int):
+        mem = caller.get("mem")
+        if ptr < 0 or ptr + len(data) > mem.data_len(caller):
+            raise ValueError("write range outside memory")
+        mem.write(caller, data, ptr)
+
+    def _get_state(self, caller, kp, kl, op, oc):
+        """(key_ptr, key_len, out_ptr, out_cap) -> out_len | -1 on miss."""
+        try:
+            key = self._mem_read(caller, kp, kl, DEFAULT_KEY_CAP, "state key")
+            val = self.state_kv.get(key)
+            if val is None:
+                return -1
+            n = min(len(val), max(oc, 0), DEFAULT_VALUE_CAP)
+            self._mem_write(caller, val[:n], op)
+            return n
+        except Exception as e:
+            self.render_error = f"get_state failed: {e}"
+            return -1
+
+    def _set_state(self, caller, kp, kl, vp, vl):
+        """(key_ptr, key_len, val_ptr, val_len) -> 0 | -1. State lives in
+        this bridge instance only: per-page namespace, never on disk."""
+        try:
+            key = self._mem_read(caller, kp, kl, DEFAULT_KEY_CAP, "state key")
+            val = self._mem_read(caller, vp, vl, DEFAULT_VALUE_CAP,
+                                 "state value")
+            self.state_kv[key] = val
+            return 0
+        except Exception as e:
+            self.render_error = f"set_state failed: {e}"
+            return -1
+
+    def _fetch_page(self, caller, pp, pl, op, oc):
+        """(path_ptr, path_len, out_ptr, out_cap) -> out_len | -1. Pages
+        come from the host's page_fetcher callable (the client wires its
+        site cache); the sandbox itself stays network-free."""
+        try:
+            path = self._mem_read(caller, pp, pl, DEFAULT_KEY_CAP,
+                                  "page path").decode("utf-8", "replace")
+            if self._page_fetcher is None:
+                self.render_error = "fetch_page: no page fetcher wired"
+                return -1
+            data = self._page_fetcher(path)
+            if data is None:
+                return -1
+            n = min(len(data), max(oc, 0), DEFAULT_VALUE_CAP)
+            self._mem_write(caller, data[:n], op)
+            return n
+        except Exception as e:
+            self.render_error = f"fetch_page failed: {e}"
+            return -1
 
     # -- per-tick call ----------------------------------------------------
     def call_run(self, state: int = 0) -> dict:

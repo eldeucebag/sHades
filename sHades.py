@@ -30,6 +30,7 @@ import urllib.request
 import updater
 import store
 import llm_guard
+import applet_grants
 from collections import defaultdict, deque
 
 import RNS
@@ -153,7 +154,7 @@ FIELD_ATTACHMENTS = LXMF.FIELD_FILE_ATTACHMENTS  # 0x05 — envelope ours (plan 
 
 # P11 version bridge: the server knows its own version. Lockstep with
 # buildozer.spec and kivy_client.APP_VERSION (tests/test_update_meta.py).
-SERVER_VERSION = "0.36.35"
+SERVER_VERSION = "0.36.36"
 
 # ----------------------------------------------------------------------------------
 # Database
@@ -2966,6 +2967,16 @@ def api_v1_channels_info(viewer, data, link_id):
 
 # ---- stream -----------------------------------------------------------------------
 
+@api_route("/api/v1/applets/key")
+def api_applets_key(viewer, data):
+    """The applet-grant VERIFICATION secret (plan_ai.md stage 3). Any
+    member may hold it: it only lets a client verify hub-signed applet
+    manifests. Minting grants requires the hub's own secret, which never
+    leaves the server — a hostile page cannot forge one, no matter what
+    it ships."""
+    return msgpack.packb({"ok": 1,
+                          "secret": _cfg_get("applet_grant_secret")})
+
 @api_route("/api/v1/stream/subscribe")
 @wrap_json_api
 def api_v1_stream_subscribe(viewer, data, link_id):
@@ -5556,6 +5567,10 @@ def run(argv=None):
     _GUILD_BOOT = now()
 
     db = open_db(os.path.join(STORAGE, "sHades.db"))
+
+    # Applet capability grants (plan_ai.md stage 3): the hub-side signing
+    # secret, generated once and persisted so grants survive restarts.
+    applet_grants.ensure_secret(_cfg_get, _cfg_set)
 
     # Reticulum — RNS.initialize() does not exist in 1.1.3; construct the instance.
     # On first run, write our own config: standalone (share_instance = no, so the

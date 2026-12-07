@@ -56,6 +56,7 @@ Rule: the allowlist is closed under naming. There is no dynamic import
 resolution, no WASI, no `wasi_*`, no `wasi_unstable`, no host environment
 leakage. A v1 module that needs state or paging gets it through signed
 per-page capability grants declared in the channel manifest, never ambient.
+(Section 11 specifies those grants; they are implemented.)
 
 ## 5. Resource budgets (v0 defaults)
 
@@ -110,3 +111,49 @@ Spike: `applet_bridge.py` + `tests/test_applet_bridge.py` (engine-agnostic
 CLI test, `wasmtime` pinned in CI's server-tests deps). Six checks: allowlist
 bind + echo output, unknown-import refusal pre-instantiation, fuel-exhaustion
 trap, hash mismatch refusal, memory-cap enforcement, epoch deadline trip.
+
+## 11. v1 — capability grants, approval floor, provenance (implemented)
+
+The reserved imports bind under TWO gates, both required:
+
+1. **Hub-signed grant** (`applet_grants.py`). The page's applet manifest
+   declares `capabilities`; the hub signs
+   `v1.<b64url(payload)>.<hex hmac-sha256>` over the payload
+   `{p: page, v: viewer, c: sorted caps, x: expiry, n: nonce}` with a
+   secret in `server_config` (`applet_grant_secret`, generated once at
+   boot, persisted across restarts). Clients receive the VERIFICATION
+   secret through the authenticated guild API (`/api/v1/applets/key`) —
+   never from page content — so a hostile page cannot mint a grant:
+   `sign_manifest()` attaches the token and filters declared capabilities
+   to the registry (`get_state`, `set_state`, `fetch_page`); the manifest's
+   hash/size/budget fields are untouched.
+2. **User approval floor** (the bridge's `decide(capability) -> bool`).
+   A granted capability binds only when the user allows it. Decisions are
+   remembered per bridge instance; a denial refuses at load exactly like
+   an ungranted import (pre-instantiation, section 6 step 3), and
+   `reset_denials()` is the breaker. With no `decide` wired, everything
+   reserved is refused — fail-closed, the v0 posture preserved.
+
+Import signatures (buffers live in the applet's OWN linear memory; every
+access is bounds-checked; keys ≤ 256 B, values/pages ≤ 4096 B):
+
+| Import | Signature | Behavior |
+|---|---|---|
+| `env.get_state` | (key_ptr, key_len, out_ptr, out_cap) -> out_len \| -1 | per-page kv in the bridge instance's namespace, never on disk |
+| `env.set_state` | (key_ptr, key_len, val_ptr, val_len) -> 0 \| -1 | ditto; `close()` wipes the namespace |
+| `env.fetch_page` | (path_ptr, path_len, out_ptr, out_cap) -> out_len \| -1 | rides the host's `page_fetcher` (the client's site cache); the sandbox itself stays network-free |
+
+Every floor decision — allow, deny, remembered denial, breaker reset — is
+appended to `bridge.provenance` (`{ts, event, cap}`): the
+approval-provenance rule, sized to the client.
+
+Receipt: `tests/test_applet_grants.py` (20 checks: secret lifecycle,
+round-trip, tamper-fails-closed, scope, expiry, registry filtering,
+manifest signing, nonce uniqueness) and `tests/test_applet_bridge.py`
+sections 7–11 (two-gate matrix: ungranted refused, granted-but-denied
+refused with provenance, fail-closed default, per-page state namespacing
+with close-wipe, fetch_page through the host fetcher plus the clean
+no-fetcher error). Section 9.2 resolved: state is CLIENT-side per-page kv;
+the grant scope is (page, viewer). Section 9.1 (opt-in per channel) remains
+with the owner; the transport integration of signed manifests rides the
+site-partial work (section 8) and lands with the client's manifest fetch.
