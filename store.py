@@ -92,7 +92,8 @@ CREATE INDEX IF NOT EXISTS idx_messages_channel ON messages(channel_id, id);
 CREATE TABLE IF NOT EXISTS llm_turns (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     viewer TEXT NOT NULL, role TEXT NOT NULL,
-    content TEXT NOT NULL, ts REAL NOT NULL);
+    content TEXT NOT NULL, ts REAL NOT NULL,
+    sid TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS idx_llm_turns_viewer ON llm_turns(viewer, id);
 CREATE VIRTUAL TABLE IF NOT EXISTS llm_turns_fts USING fts5(
     content, viewer, content='llm_turns', content_rowid='id');
@@ -139,7 +140,7 @@ def migrate_schema(conn):
         conn.execute("ALTER TABLE invites ADD COLUMN channel_id TEXT")
     have_turns = {r["name"] for r in
                   conn.execute("PRAGMA table_info(llm_turns)").fetchall()}
-    if "sid" not in have_turns:
+    if have_turns and "sid" not in have_turns:
         # per-session transcripts: the column that existed before sessions
         # is the default session's history
         conn.execute("ALTER TABLE llm_turns ADD COLUMN sid TEXT NOT NULL DEFAULT ''")
