@@ -98,6 +98,12 @@ def main():
     check("3b with no skills the page says so",
           "none yet" in page, page[:400])
 
+    # the page must say WHICH client build can run code, otherwise
+    # "NOT attached" is a dead end the member cannot act on
+    check("the page names the client build that can run code",
+          sHades.SANDBOX_MIN_CLIENT_VERSION in page,
+          sHades.SANDBOX_MIN_CLIENT_VERSION)
+
     print("harness status: %d checks, %d failed" % (len(PASS) + len(FAIL),
                                                     len(FAIL)))
     sys.exit(1 if FAIL else 0)

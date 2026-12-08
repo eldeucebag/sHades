@@ -154,7 +154,7 @@ FIELD_ATTACHMENTS = LXMF.FIELD_FILE_ATTACHMENTS  # 0x05 — envelope ours (plan 
 
 # P11 version bridge: the server knows its own version. Lockstep with
 # buildozer.spec and kivy_client.APP_VERSION (tests/test_update_meta.py).
-SERVER_VERSION = "0.36.48"
+SERVER_VERSION = "0.36.49"
 
 # ----------------------------------------------------------------------------------
 # Database
@@ -2039,6 +2039,11 @@ class _LLMToolsUnsupported(Exception):
     """The endpoint refused a request that carried tools (HTTP 400/404/422)."""
 
 
+# the first client build that can run the harness sandbox (the sandbox
+# landed client-side in v0.36.42); an older client never answers the
+# hub's relay, so the model gets no code executed
+SANDBOX_MIN_CLIENT_VERSION = "0.36.42"
+
 LLM_CLIENT_VERS = {}   # viewer -> the build of the client that last ran
 """the member's sandbox. A member whose client is old sees the version in
 the tool result and in the status page, so a missing command has an
@@ -2538,7 +2543,8 @@ def page_llm_status(path, data, request_id, link_id, remote_identity,
     else:
         out.append("`F855sandbox client: NOT attached -- the sandbox runs on "
                    "your own client, so the model cannot run code until the "
-                   "client is watching the guild.`f\n")
+                   "client is watching the guild (client build "
+                   + SANDBOX_MIN_CLIENT_VERSION + " or newer).`f\n")
     out.append("-\n> Sessions\n")
     rows = _llm_session_list(viewer)
     sid = _llm_session_active(viewer)
