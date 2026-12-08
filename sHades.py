@@ -154,7 +154,7 @@ FIELD_ATTACHMENTS = LXMF.FIELD_FILE_ATTACHMENTS  # 0x05 — envelope ours (plan 
 
 # P11 version bridge: the server knows its own version. Lockstep with
 # buildozer.spec and kivy_client.APP_VERSION (tests/test_update_meta.py).
-SERVER_VERSION = "0.36.44"
+SERVER_VERSION = "0.36.45"
 
 # ----------------------------------------------------------------------------------
 # Database
@@ -1446,8 +1446,49 @@ def _llm_dir():
     return d
 
 
-def _llm_thread_path(viewer):
-    return os.path.join(_llm_dir(), _llm_viewer_digest(viewer) + ".json")
+def _llm_thread_path(viewer, sid=None):
+    """The thread file for one session of one member.
+
+    Sessions live in their own file, so switching sessions shows that
+    session's conversation and nothing else. The pre-session layout was
+    one file per member; that file is adopted by the default session the
+    first time it is needed, so an existing conversation survives.
+    """
+    base = _llm_viewer_digest(viewer)
+    if not sid:
+        sid = _llm_session_active(viewer)
+    if sid == store.DEFAULT_SESSION:
+        legacy = os.path.join(_llm_dir(), base + ".json")
+        path = os.path.join(_llm_dir(), base + "-" + sid + ".json")
+        if not os.path.exists(path) and os.path.exists(legacy):
+            try:
+                os.replace(legacy, path)
+            except OSError:
+                pass
+        return path
+    return os.path.join(_llm_dir(), base + "-" + sid + ".json")
+
+
+def _llm_session_active(viewer):
+    """The member's active session id (the default session if none)."""
+    try:
+        return store.llm_session_active(db, db_lock, viewer)
+    except Exception:
+        return store.DEFAULT_SESSION
+
+
+def _llm_session_list(viewer):
+    try:
+        return store.llm_session_list(db, db_lock, viewer)
+    except Exception:
+        return []
+
+
+def _llm_session_row(viewer, sid):
+    for row in _llm_session_list(viewer):
+        if row.get("sid") == sid:
+            return row
+    return None
 
 
 def _llm_agents_path():
@@ -1547,9 +1588,9 @@ def _llm_skills_prompt_block():
     lines.append("When a task matches a skill, fetch it before answering.")
     return "\n".join(lines)
 
-def _llm_thread_load(viewer):
+def _llm_thread_load(viewer, sid=None):
     try:
-        with open(_llm_thread_path(viewer), encoding="utf-8") as f:
+        with open(_llm_thread_path(viewer, sid), encoding="utf-8") as f:
             data = json.load(f)
         if isinstance(data, dict) and isinstance(data.get("turns"), list):
             return data
@@ -1557,11 +1598,12 @@ def _llm_thread_load(viewer):
         pass
     return {"turns": []}
 
-def _llm_thread_save(viewer, thread):
-    tmp = _llm_thread_path(viewer) + ".tmp"
+def _llm_thread_save(viewer, thread, sid=None):
+    path = _llm_thread_path(viewer, sid)
+    tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(thread, f)
-    os.replace(tmp, _llm_thread_path(viewer))
+    os.replace(tmp, path)
 
 def _llm_state(viewer):
     """Locked state accessor. NEVER call while already holding
@@ -1903,13 +1945,15 @@ def _llm_exec_tool(viewer, name, args_json, is_admin):
     return json.dumps(out)[:LLM_TOOL_RESULT_MAX]
 
 
-def _llm_turn_persist(viewer, role, content, ts):
+def _llm_turn_persist(viewer, role, content, ts, sid=None):
     """Durable transcript row (search_history's corpus). DB failures never
     break the chat: the JSON thread file remains the live state."""
     if db is None:
         return
+    if sid is None:
+        sid = _llm_session_active(viewer)
     try:
-        store.llm_turn_add(db, db_lock, viewer, role, content[:20000], ts)
+        store.llm_turn_add(db, db_lock, viewer, role, content[:20000], ts, sid)
     except Exception as e:
         RNS.log("llm turn persist failed: %s" % e, RNS.LOG_DEBUG)
 
@@ -2001,7 +2045,7 @@ _COMPRESS_PROMPT = ("Compress this conversation excerpt into a dense summary "
                     "summary.")
 
 
-def _llm_maybe_compress(cfg, viewer, thread, state):
+def _llm_maybe_compress(cfg, viewer, thread, state, sid=None):
     """Rolling summary (plan_ai.md §6): once the thread outgrows
     LLM_COMPRESS_AT turns, everything except the recent tail is summarized
     into thread['summary'] (merged with the prior summary) and dropped.
@@ -2032,24 +2076,29 @@ def _llm_maybe_compress(cfg, viewer, thread, state):
               + summary.strip())[:LLM_SUMMARY_MAX]
     thread["summary"] = merged
     thread["turns"] = recent
-    _llm_thread_save(viewer, thread)
+    _llm_thread_save(viewer, thread, sid)
     return True
 
 
-def _llm_generate(viewer):
+def _llm_generate(viewer, sid=None):
     """Worker thread: run the tool loop for the stored thread, then append
     the assistant turn. Compression runs first when the thread outgrew its
     cap; iteration 1 of the loop streams (the live draft); tool iterations
     ride non-streaming requests. Every exit path clears busy so the shell
-    unblocks."""
+    unblocks.
+
+    The session is captured ONCE: a member who switches sessions while
+    the model is thinking must not have the reply land in the new one."""
     state = _llm_state(viewer)
+    if sid is None:
+        sid = _llm_session_active(viewer)
     try:
         cfg = _llm_cfg()
         if not cfg["model"]:
             raise RuntimeError("llm_model is not configured")
         is_admin = _llm_admin(viewer)
-        thread = _llm_thread_load(viewer)
-        _llm_maybe_compress(cfg, viewer, thread, state)
+        thread = _llm_thread_load(viewer, sid)
+        _llm_maybe_compress(cfg, viewer, thread, state, sid)
         turns = thread["turns"][-LLM_MAX_TURNS:]
         messages = _llm_system_messages(cfg, viewer, thread)
         messages += [{"role": t["role"], "content": t["content"]}
@@ -2089,8 +2138,8 @@ def _llm_generate(viewer):
             reply = (content or "") + "\n\n[tool iteration cap reached]"
         thread["turns"].append({"role": "assistant", "content": reply,
                                 "ts": now()})
-        _llm_thread_save(viewer, thread)
-        _llm_turn_persist(viewer, "assistant", reply, now())
+        _llm_thread_save(viewer, thread, sid)
+        _llm_turn_persist(viewer, "assistant", reply, now(), sid)
         with LLM_STATE_LOCK:
             state["draft"] = ""
             state["busy"] = False
@@ -2120,6 +2169,13 @@ def page_llm(path, data, request_id, link_id, remote_identity, requested_at):
     if cfg["profile"]:
         out.append("`F555profile: " + esc_micron_text(cfg["profile"])
                    + "`f\n")
+    # the session this chat is talking to (a member may have several)
+    sid = _llm_session_active(viewer)
+    srow = _llm_session_row(viewer, sid) or {}
+    sname = srow.get("name") or sid
+    n_sessions = len(_llm_session_list(viewer))
+    out.append("`F8a8session`f " + esc_micron_text(sname) +
+               " `F555(" + str(n_sessions) + " session(s))`f\n")
     # the live subframe: the thread re-renders itself every LLM_REFRESH_S,
     # which is what makes a streamed reply appear token by token
     out.append("`{:/page/sHades/llm_live.mu`%d}\n" % LLM_REFRESH_S)
@@ -2129,6 +2185,10 @@ def page_llm(path, data, request_id, link_id, remote_identity, requested_at):
                "`prompt|token=" + token + "]\n")
     ntoken = issue_token(viewer, "llmnew:" + viewer)
     out.append("`[New chat`:/page/sHades/llm_new.mu`token=" + ntoken + "]")
+    stoken = issue_token(viewer, "llmsess:" + viewer)
+    out.append("  `[Sessions`:/page/sHades/llm_sessions.mu]  "
+               "`[New session`:/page/sHades/llm_session_new.mu`token="
+               + stoken + "]")
     out.append("  `[Harness status`:/page/SHades/llm_status.mu]\n")
     with LLM_STATE_LOCK:
         busy = LLM_STATE.get(viewer, _llm_state_default())["busy"]
@@ -2186,6 +2246,118 @@ def _llm_sandbox_request(viewer, code, lang="wat", cmd="", args=None,
     return entry["result"]
 
 
+@route("/page/sHades/llm_sessions.mu")
+def page_llm_sessions(path, data, request_id, link_id, remote_identity,
+                      requested_at):
+    """The member's own harness sessions: each is a separate conversation
+    with its own thread and its own transcript slice. Only this member's
+    sessions are listed."""
+    viewer = viewer_of(remote_identity)
+    if viewer is None:
+        return PAGE_IDENTITY_REQUIRED.encode("utf-8")
+    out = [page_header()]
+    out.append("> AI sessions\n-\n")
+    rows = _llm_session_list(viewer)
+    if not rows:
+        out.append("cNo sessions yet. The chat creates one for you.\n")
+    else:
+        try:
+            counts = store.llm_session_turn_counts(db, db_lock, viewer)
+        except Exception:
+            counts = {}
+        active = _llm_session_active(viewer)
+        for row in rows:
+            sid = row.get("sid") or ""
+            name = row.get("name") or sid
+            n = counts.get(sid, 0)
+            when = fmt_time(row.get("updated") or 0)
+            mark = " `F8a8(active)`f" if sid == active else ""
+            out.append("- `" + esc_micron_text(name) + "` `F555" + when +
+                       " - " + str(n) + " turn(s)`f" + mark + "\n")
+            tok = issue_token(viewer, "llmsess:" + viewer)
+            out.append("  `[open`:/page/sHades/llm_session_open.mu`sid=" +
+                       sid + "|token=" + tok + "]  "
+                       "`[delete`:/page/sHades/llm_session_delete.mu`sid=" +
+                       sid + "|token=" + tok + "]\n")
+    tok = issue_token(viewer, "llmsess:" + viewer)
+    out.append("-\n")
+    out.append("`[New session`:/page/sHades/llm_session_new.mu`token=" +
+               tok + "]  `[Back to the chat`:/page/SHades/llm.mu]\n")
+    return "".join(out).encode("utf-8")
+
+
+@route("/page/sHades/llm_session_new.mu")
+def page_llm_session_new(path, data, request_id, link_id, remote_identity,
+                         requested_at):
+    """Start a new session and make it the active one."""
+    viewer = viewer_of(remote_identity)
+    if viewer is None:
+        return PAGE_IDENTITY_REQUIRED.encode("utf-8")
+    token = get_data(data, "token") or ""
+    if not check_token(viewer, "llmsess:" + viewer, token):
+        return (page_header() + "> Expired form\n"
+                "cReload the sessions page and retry.\n").encode("utf-8")
+    name = (get_data(data, "name") or "").strip()[:60]
+    try:
+        store.llm_session_create(db, db_lock, viewer, name)
+    except Exception as e:
+        return (page_header() + "> Could not start a session\n"
+                "c" + esc_micron_text(str(e)[:120]) + "\n").encode("utf-8")
+    return page_llm(path, data, request_id, link_id, remote_identity,
+                    requested_at)
+
+
+@route("/page/sHades/llm_session_open.mu")
+def page_llm_session_open(path, data, request_id, link_id, remote_identity,
+                          requested_at):
+    """Switch to one of the member's sessions."""
+    viewer = viewer_of(remote_identity)
+    if viewer is None:
+        return PAGE_IDENTITY_REQUIRED.encode("utf-8")
+    token = get_data(data, "token") or ""
+    if not check_token(viewer, "llmsess:" + viewer, token):
+        return (page_header() + "> Expired form\n"
+                "cReload the sessions page and retry.\n").encode("utf-8")
+    sid = (get_data(data, "sid") or "").strip()
+    try:
+        ok = store.llm_session_activate(db, db_lock, viewer, sid)
+    except Exception:
+        ok = False
+    if not ok:
+        return (page_header() + "> No such session\n"
+                "cIt belongs to another member, or it was deleted.\n"
+                ).encode("utf-8")
+    return page_llm(path, data, request_id, link_id, remote_identity,
+                    requested_at)
+
+
+@route("/page/sHades/llm_session_delete.mu")
+def page_llm_session_delete(path, data, request_id, link_id, remote_identity,
+                            requested_at):
+    """Delete one of the member's sessions. The durable transcript stays:
+    it is what search_history recalls from."""
+    viewer = viewer_of(remote_identity)
+    if viewer is None:
+        return PAGE_IDENTITY_REQUIRED.encode("utf-8")
+    token = get_data(data, "token") or ""
+    if not check_token(viewer, "llmsess:" + viewer, token):
+        return (page_header() + "> Expired form\n"
+                "cReload the sessions page and retry.\n").encode("utf-8")
+    sid = (get_data(data, "sid") or "").strip()
+    try:
+        deleted = store.llm_session_delete(db, db_lock, viewer, sid)
+    except Exception:
+        deleted = False
+    if deleted:
+        # the thread file goes with it; the transcript rows stay
+        try:
+            os.remove(_llm_thread_path(viewer, sid))
+        except OSError:
+            pass
+    return page_llm_sessions(path, data, request_id, link_id, remote_identity,
+                             requested_at)
+
+
 @route("/page/sHades/llm_status.mu")
 def page_llm_status(path, data, request_id, link_id, remote_identity,
                     requested_at):
@@ -2240,6 +2412,13 @@ def page_llm_status(path, data, request_id, link_id, remote_identity,
                "`append` `run` `sh` `python`\n")
     out.append("the working directory persists between calls, so the model "
                "can build up files\n")
+    out.append("-\n> Sessions\n")
+    rows = _llm_session_list(viewer)
+    sid = _llm_session_active(viewer)
+    srow = _llm_session_row(viewer, sid) or {}
+    out.append("sessions: %d (active: %s)\n"
+               % (len(rows), esc_micron_text(srow.get("name") or sid)))
+    out.append("`[Sessions`:/page/sHades/llm_sessions.mu]\n")
     out.append("-\n")
     out.append("`[Back to the chat`:/page/SHades/llm.mu]  "
                "`[Channels`:/page/index.mu]\n")
@@ -2308,18 +2487,19 @@ def page_llm_send(path, data, request_id, link_id, remote_identity,
                 "cRate limit: too many prompts per minute.\n").encode("utf-8")
     if not _llm_cfg()["model"]:
         return (page_header() + LLM_UNCONFIGURED).encode("utf-8")
-    thread = _llm_thread_load(viewer)
+    sid = _llm_session_active(viewer)
+    thread = _llm_thread_load(viewer, sid)
     thread["turns"].append({"role": "user",
                             "content": prompt[:MAX_CONTENT_LEN], "ts": now()})
     thread["turns"] = thread["turns"][-LLM_MAX_TURNS:]
-    _llm_thread_save(viewer, thread)
-    _llm_turn_persist(viewer, "user", prompt[:MAX_CONTENT_LEN], now())
+    _llm_thread_save(viewer, thread, sid)
+    _llm_turn_persist(viewer, "user", prompt[:MAX_CONTENT_LEN], now(), sid)
     with LLM_STATE_LOCK:
         state["draft"] = ""
         state["busy"] = True
         state["cancel"] = False
         state["error"] = ""
-    threading.Thread(target=_llm_generate, args=(viewer,),
+    threading.Thread(target=_llm_generate, args=(viewer, sid),
                      daemon=True).start()
     # Return the full chat shell, NOT the bare llm_live snapshot: the
     # snapshot has no auto-refresh partial, so "assistant is thinking"
@@ -2580,6 +2760,7 @@ AI_HARNESS_INDEX_MU = (
     "`{:/page/sHades/llm_live.mu`2}\n"
     "-\n"
     "`[Open the AI chat`:/page/sHades/llm.mu]  "
+    "`[Sessions`:/page/sHades/llm_sessions.mu]  "
     "`[Back to channels`:/page/index.mu]\n"
 )
 

@@ -14,6 +14,7 @@ unit tests (only stdlib + RNS, for the channel-id hash).
 """
 
 import re
+import secrets
 import sqlite3
 import time
 
@@ -111,6 +112,15 @@ CREATE TABLE IF NOT EXISTS llm_providers (
     api_key TEXT NOT NULL DEFAULT '',
     model TEXT NOT NULL DEFAULT '',
     active INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS llm_sessions (
+    viewer TEXT NOT NULL,
+    sid TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    created REAL NOT NULL,
+    updated REAL NOT NULL,
+    active INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (viewer, sid));
+CREATE INDEX IF NOT EXISTS idx_llm_sessions_viewer ON llm_sessions(viewer, updated);
 """
 
 
@@ -127,6 +137,12 @@ def migrate_schema(conn):
     have_inv = {r["name"] for r in conn.execute("PRAGMA table_info(invites)").fetchall()}
     if "channel_id" not in have_inv:
         conn.execute("ALTER TABLE invites ADD COLUMN channel_id TEXT")
+    have_turns = {r["name"] for r in
+                  conn.execute("PRAGMA table_info(llm_turns)").fetchall()}
+    if "sid" not in have_turns:
+        # per-session transcripts: the column that existed before sessions
+        # is the default session's history
+        conn.execute("ALTER TABLE llm_turns ADD COLUMN sid TEXT NOT NULL DEFAULT ''")
 
 
 def open_db(path):
@@ -388,11 +404,121 @@ def config_set(conn, lock, key, value):
 # broken index) degrades to a LIKE substring route inside llm_turn_search.
 # ---------------------------------------------------------------------------
 
-def llm_turn_add(conn, lock, viewer, role, content, ts):
+def llm_turn_add(conn, lock, viewer, role, content, ts, sid=""):
     with lock:
-        conn.execute("INSERT INTO llm_turns (viewer, role, content, ts) "
-                     "VALUES (?, ?, ?, ?)", (viewer, role, content, ts))
+        conn.execute("INSERT INTO llm_turns (viewer, role, content, ts, sid) "
+                     "VALUES (?, ?, ?, ?, ?)",
+                     (viewer, role, content, ts, sid or ""))
         conn.commit()
+
+
+# ---------------------------------------------------------------------------
+# LLM harness sessions: one member may have several conversations, each with
+# its own thread, its own transcript slice and its own name. The active
+# session is the one the chat page talks to.
+# ---------------------------------------------------------------------------
+
+DEFAULT_SESSION = "main"
+
+
+def llm_session_ensure(conn, lock, viewer, sid=DEFAULT_SESSION, name=""):
+    """Make sure a session row exists and return it. The default session
+    ('main') is what a member has before they make any of their own."""
+    with lock:
+        row = conn.execute("SELECT viewer, sid, name, created, updated, active "
+                           "FROM llm_sessions WHERE viewer=? AND sid=?",
+                           (viewer, sid)).fetchone()
+        if row is None:
+            ts = time.time()
+            conn.execute("INSERT INTO llm_sessions "
+                         "(viewer, sid, name, created, updated, active) "
+                         "VALUES (?, ?, ?, ?, ?, ?)",
+                         (viewer, sid, name or sid, ts, ts,
+                          1 if sid == DEFAULT_SESSION else 0))
+            conn.commit()
+            row = conn.execute("SELECT viewer, sid, name, created, updated, "
+                               "active FROM llm_sessions WHERE viewer=? AND sid=?",
+                               (viewer, sid)).fetchone()
+        elif not row["name"] and name:
+            conn.execute("UPDATE llm_sessions SET name=? WHERE viewer=? AND sid=?",
+                         (name, viewer, sid))
+            conn.commit()
+        return dict(row)
+
+
+def llm_session_list(conn, lock, viewer):
+    """The member's sessions, newest activity first."""
+    with lock:
+        rows = conn.execute(
+            "SELECT viewer, sid, name, created, updated, active "
+            "FROM llm_sessions WHERE viewer=? ORDER BY updated DESC",
+            (viewer,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def llm_session_active(conn, lock, viewer):
+    """The member's active session id (the default session if none)."""
+    with lock:
+        row = conn.execute("SELECT sid FROM llm_sessions "
+                           "WHERE viewer=? AND active=1 LIMIT 1",
+                           (viewer,)).fetchone()
+    if row is not None:
+        return row["sid"]
+    llm_session_ensure(conn, lock, viewer)
+    return DEFAULT_SESSION
+
+
+def llm_session_create(conn, lock, viewer, name=""):
+    """Create a new session and make it the active one."""
+    sid = secrets.token_hex(6)
+    llm_session_ensure(conn, lock, viewer, sid, name or ("session " + sid[:4]))
+    with lock:
+        conn.execute("UPDATE llm_sessions SET active=0 WHERE viewer=?", (viewer,))
+        conn.execute("UPDATE llm_sessions SET active=1, updated=? "
+                     "WHERE viewer=? AND sid=?", (time.time(), viewer, sid))
+        conn.commit()
+    return sid
+
+
+def llm_session_activate(conn, lock, viewer, sid):
+    """Switch to an existing session. False when it is not this member's."""
+    with lock:
+        row = conn.execute("SELECT sid FROM llm_sessions WHERE viewer=? AND sid=?",
+                           (viewer, sid)).fetchone()
+        if row is None:
+            return False
+        conn.execute("UPDATE llm_sessions SET active=0 WHERE viewer=?", (viewer,))
+        conn.execute("UPDATE llm_sessions SET active=1, updated=? "
+                     "WHERE viewer=? AND sid=?", (time.time(), viewer, sid))
+        conn.commit()
+    return True
+
+
+def llm_session_touch(conn, lock, viewer, sid):
+    """Record activity on a session (its timestamp is the sort key)."""
+    with lock:
+        conn.execute("UPDATE llm_sessions SET updated=? WHERE viewer=? AND sid=?",
+                     (time.time(), viewer, sid))
+        conn.commit()
+
+
+def llm_session_delete(conn, lock, viewer, sid):
+    """Delete a session. The transcript stays: it is the durable record
+    search_history recalls from, not the live thread."""
+    with lock:
+        cur = conn.execute("DELETE FROM llm_sessions WHERE viewer=? AND sid=?",
+                           (viewer, sid))
+        conn.commit()
+        deleted = cur.rowcount > 0
+    return deleted
+
+
+def llm_session_turn_counts(conn, lock, viewer):
+    """How many turns each session holds (for the sessions page)."""
+    with lock:
+        rows = conn.execute("SELECT sid, COUNT(*) AS n FROM llm_turns "
+                            "WHERE viewer=? GROUP BY sid", (viewer,)).fetchall()
+    return {r["sid"]: r["n"] for r in rows}
 
 
 def _fts_match(query):
