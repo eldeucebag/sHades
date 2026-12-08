@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import base64
 import os
+import re
 import shutil
 
 try:
@@ -129,7 +130,32 @@ class ClientSandbox:
         ok / stdout / stderr / exit_code / trapped / files."""
         if not HAVE_WASMTIME:
             raise SandboxError("wasmtime is not installed on this client")
-        wasm_bytes = compile_program(code, lang)
+        return self._execute(compile_program(code, lang))
+
+    def run_command(self, cmd, args=None, timeout_s=None):
+        """Run one toolbox command (ls, cat, grep, sed, ...) in the sandbox.
+
+        WASI preview1 has no fork/exec, so the toolbox is a single module
+        that carries the commands and dispatches on argv[1]; the model
+        names a command instead of shipping a program.
+        """
+        if not HAVE_WASMTIME:
+            raise SandboxError("wasmtime is not installed on this client")
+        try:
+            import client_toolbox
+            wasm_bytes = client_toolbox.toolbox_bytes()
+        except Exception as e:
+            raise SandboxError("the toolbox is missing from this build: %s" % e)
+        name = (cmd or "").strip()
+        if not name:
+            raise SandboxError("a command needs a name")
+        argv = ["toolbox", name] + [str(a) for a in (args or [])]
+        result = self._execute(wasm_bytes, argv=argv)
+        result["command"] = " ".join(argv[1:])
+        return result
+
+    def _execute(self, wasm_bytes, argv=None, env=None):
+        """Run one wasm module in the sandbox and collect its output."""
         out_path = os.path.join(self.root, ".stdout")
         err_path = os.path.join(self.root, ".stderr")
         wasi = WasiConfig()
@@ -137,6 +163,10 @@ class ClientSandbox:
         wasi.stdin_file = os.devnull
         wasi.stdout_file = out_path
         wasi.stderr_file = err_path
+        if argv:
+            wasi.argv = list(argv)
+        if env:
+            wasi.env = [(str(k), str(v)) for k, v in env]
         store = Store(self.engine)
         store.set_wasi(wasi)
         store.set_limits(memory_size=self.memory_cap)
@@ -160,15 +190,12 @@ class ClientSandbox:
             raise
         except Exception as e:
             msg = str(e)
-            if "exit code" in msg or "exited with status" in msg:
-                # a WASI proc_exit is a normal termination, not a trap
-                digits = ""
-                for ch in msg:
-                    if ch.isdigit():
-                        digits += ch
-                    elif digits:
-                        break
-                exit_code = int(digits) if digits else 1
+            # a WASI proc_exit is a normal termination, not a trap. The
+            # message reads "Exited with i32 exit status 125" (wasmtime
+            # puts the width in the middle), so match the status loosely.
+            m = re.search(r"exit (?:status|code)[: ]+(\d+)", msg, re.I)
+            if m:
+                exit_code = int(m.group(1))
             else:
                 trapped = True
                 error = msg[:400]

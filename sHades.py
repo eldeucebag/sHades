@@ -154,7 +154,7 @@ FIELD_ATTACHMENTS = LXMF.FIELD_FILE_ATTACHMENTS  # 0x05 — envelope ours (plan 
 
 # P11 version bridge: the server knows its own version. Lockstep with
 # buildozer.spec and kivy_client.APP_VERSION (tests/test_update_meta.py).
-SERVER_VERSION = "0.36.42"
+SERVER_VERSION = "0.36.43"
 
 # ----------------------------------------------------------------------------------
 # Database
@@ -1746,23 +1746,33 @@ def _llm_tool_schemas():
                 "required": ["name"]}}},
         {"type": "function", "function": {
             "name": "sandbox_exec",
-            "description": ("Run a program in YOUR sandbox -- the member's "
-                            "own client-side WASI box (a writable working "
+            "description": ("Work in YOUR sandbox -- the member's own "
+                            "client-side WASI box (a writable working "
                             "directory, stdout/stderr captured back to you, "
-                            "CPU/memory bounded). Send WebAssembly text "
-                            "(lang 'wat') or a base64 wasm module (lang "
-                            "'wasm_b64'); the module must export '_start'. "
-                            "Use it to compute, to keep state in files "
-                            "between calls, and to check results."),
+                            "CPU/memory bounded). Two ways in: (1) name a "
+                            "COMMAND: cmd='ls' | 'cat' | 'head' | 'tail' | "
+                            "'wc' | 'grep' | 'sed' | 'find' | 'mkdir' | "
+                            "'rm' | 'cp' | 'mv' | 'touch' | 'du' | 'df' | "
+                            "'echo' | 'pwd' | 'env' | 'date' | 'uname' | "
+                            "'whoami' | 'which' | 'usage', with args: a "
+                            "list of strings. (2) send a PROGRAM: code as "
+                            "WebAssembly text (lang 'wat') or a base64 wasm "
+                            "module (lang 'wasm_b64') exporting '_start'. "
+                            "The working directory persists between calls, "
+                            "so state you write stays there."),
             "parameters": {"type": "object", "properties": {
+                "cmd": {"type": "string",
+                        "description": "a toolbox command name (preferred)"},
+                "args": {"type": "array", "items": {"type": "string"},
+                         "description": "arguments for the command"},
                 "code": {"type": "string",
-                         "description": "the program (WAT text or base64 "
-                                        "wasm)"},
+                         "description": "a program (WAT text or base64 "
+                                        "wasm), when no command is named"},
                 "lang": {"type": "string",
                          "description": "wat (default) or wasm_b64"},
                 "timeout_s": {"type": "integer",
                               "description": "optional wall-clock leash"}}},
-            "required": ["code"]}},
+            "required": []}},
         {"type": "function", "function": {
             "name": "search_history",
             "description": ("Full-text search over this member's OWN past "
@@ -1805,8 +1815,16 @@ def _llm_exec_tool(viewer, name, args_json, is_admin):
     elif name == "sandbox_exec":
         # the execution environment is the member's CLIENT: the hub
         # relays the request and waits for the client's answer
+        cmd = str(args.get("cmd") or "").strip()
+        cmd_args = args.get("args")
+        if isinstance(cmd_args, str):
+            cmd_args = [cmd_args]
+        elif not isinstance(cmd_args, list):
+            cmd_args = []
+        cmd_args = [str(a) for a in cmd_args[:64]]
         out = _llm_sandbox_request(
-            viewer, str(args.get("code") or ""), str(args.get("lang") or "wat"))
+            viewer, str(args.get("code") or ""), str(args.get("lang") or "wat"),
+            cmd=cmd, args=cmd_args)
     elif name == "search_history":
         try:
             hits = store.llm_turn_search(db, db_lock, viewer,
@@ -2065,7 +2083,7 @@ LLM_SANDBOX_LOCK = threading.Lock()
 LLM_SANDBOX_TIMEOUT_S = 60   # how long the hub waits for the client
 
 
-def _llm_sandbox_request(viewer, code, lang="wat"):
+def _llm_sandbox_request(viewer, code, lang="wat", cmd="", args=None):
     """Ask the member's CLIENT to run code in ITS sandbox.
 
     The harness's execution environment is client-side: the hub never
@@ -2092,7 +2110,8 @@ def _llm_sandbox_request(viewer, code, lang="wat"):
                          "sandbox runs on the client, so the model cannot "
                          "execute anything right now"}
     _emit_event(cid, "sandbox_exec",
-                {"req_id": req_id, "code": code, "lang": lang})
+                {"req_id": req_id, "code": code, "lang": lang,
+                 "cmd": cmd or "", "args": list(args or [])})
     answered = done.wait(LLM_SANDBOX_TIMEOUT_S)
     with LLM_SANDBOX_LOCK:
         entry = LLM_SANDBOX_REQS.pop(req_id, None)

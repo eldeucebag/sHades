@@ -187,6 +187,69 @@ def main():
     except Exception as e:
         check("8 an unknown lang is refused", "unknown lang" in str(e), e)
 
+    # ---- 9. the toolbox: the model names a command -----------------------
+    tb = b""
+    try:
+        import client_toolbox
+        tb = client_toolbox.toolbox_bytes()
+    except Exception as e:
+        check("9a the toolbox is embedded in the client", False, str(e))
+    if tb:
+        check("9a the toolbox is embedded in the client",
+              len(tb) == client_toolbox.WASM_SIZE, len(tb))
+        r = sb.run_command("echo", ["hello", "world"])
+        check("9b a named command runs in the box",
+              r["stdout"] == "hello world\n" and r["exit_code"] == 0
+              and not r["trapped"], r)
+        sb.write_file("notes.txt", b"alpha\nbeta\n")
+        r = sb.run_command("cat", ["notes.txt"])
+        check("9c the command sees the box's files",
+              r["stdout"] == "alpha\nbeta\n", r)
+        r = sb.run_command("grep", ["beta", "notes.txt"])
+        check("9d grep filters the file", r["stdout"] == "beta\n", r)
+        r = sb.run_command("ls")
+        check("9e ls lists the working directory",
+              "notes.txt" in (r["stdout"] or ""), r)
+        r = sb.run_command("wc", ["-l", "notes.txt"])
+        check("9f wc counts lines", r["stdout"].strip() == "2", r)
+        r = sb.run_command("definitely-not-a-command")
+        check("9g an unknown command is refused",
+              r["exit_code"] != 0 and "not found" in (r["stderr"] or ""), r)
+        try:
+            sb.run_command("")
+            check("9h an empty command is refused", False)
+        except Exception as e:
+            check("9h an empty command is refused", "needs a name" in str(e), e)
+
+    # ---- 10. the hub relays a command request ---------------------------
+    events[:] = []
+    sHades.SUBSCRIPTIONS = {"L1": {"channel": CID, "user_hash": VIEWER,
+                                   "cursor": 0}}
+
+    def fake_client_cmd():
+        deadline = time.time() + 5
+        while time.time() < deadline and not events:
+            time.sleep(0.01)
+        if not events:
+            return
+        cid, kind, data = events[0]
+        check("10a the request carries the command and its args",
+              data.get("cmd") == "ls" and data.get("args") == ["-l"],
+              data)
+        sHades.API_ROUTES["/api/v1/llm/sandbox_result"](
+            "/api/v1/llm/sandbox_result",
+            {"req_id": data["req_id"],
+             "result": {"ok": True, "stdout": "notes.txt\n", "stderr": "",
+                        "exit_code": 0, "trapped": False, "error": "",
+                        "files": []}}, "req-1", "L1", VIEWER, None)
+
+    threading.Thread(target=fake_client_cmd, daemon=True).start()
+    out = json.loads(sHades._llm_exec_tool(
+        VIEWER, "sandbox_exec",
+        json.dumps({"cmd": "ls", "args": ["-l"]}), False))
+    check("10b the command's output is the tool result",
+          out.get("stdout") == "notes.txt\n", out)
+
     print("sandbox round trip: %d checks, %d failed" % (len(PASS) + len(FAIL),
                                                         len(FAIL)))
     sys.exit(1 if FAIL else 0)

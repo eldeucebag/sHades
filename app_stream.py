@@ -266,18 +266,26 @@ class StreamMixin:
         return sb
 
     def _run_harness_sandbox(self, data):
-        """Run one model-supplied program in the client sandbox and answer
-        the hub. The run happens on a worker (wasmtime stores are not
-        thread-safe); the answer goes back over the guild API."""
+        """Run one model-supplied program (or one toolbox command) in the
+        client sandbox and answer the hub. The run happens on a worker
+        (wasmtime stores are not thread-safe); the answer goes back over
+        the guild API."""
         req_id = str(data.get("req_id") or "")
         code = data.get("code") or ""
         lang = data.get("lang") or "wat"
+        cmd = (data.get("cmd") or "").strip()
+        cmd_args = data.get("args") or []
         if not req_id:
             return
 
         def work():
             try:
-                result = self._harness_sandbox().run(code, lang=lang)
+                box = self._harness_sandbox()
+                if cmd:
+                    # a named command from the toolbox (ls, cat, grep, ...)
+                    result = box.run_command(cmd, cmd_args)
+                else:
+                    result = box.run(code, lang=lang)
             except Exception as e:
                 result = {"ok": False, "stdout": "", "stderr": "",
                           "exit_code": -1, "trapped": False,
