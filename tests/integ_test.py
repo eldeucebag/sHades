@@ -254,6 +254,25 @@ def main():
               deleted and deleted[0]["deleted_at"] and deleted[0]["content"] == "", deleted)
 
         # ---- page rendering over the same link ----
+        # RNS matches request-handler paths byte for byte, so a link
+        # whose spelling differs from the registered route reaches no
+        # handler and the client sees "no response". The hub registers
+        # the case variants; prove it over the real mesh.
+        lower = page("/page/sHades/llm_status.mu", {})
+        upper = page("/page/SHades/llm_status.mu", {})
+        check("status page answers under either case over the mesh",
+              lower != b"" and upper != b""
+              and b"AI harness status" in lower
+              and b"AI harness status" in upper,
+              (lower[:80], upper[:80]))
+        lower_idx = page("/page/index.mu", {})
+        upper_idx = page("/page/Index.mu", {})
+        check("the index answers under either case over the mesh",
+              lower_idx != b"" and upper_idx != b""
+              and b"sHades Hub" in lower_idx
+              and b"sHades Hub" in upper_idx,
+              (lower_idx[:60], upper_idx[:60]))
+
         idx = page("/page/index.mu", {})
         check("index page lists #test", b"#test" in idx, idx[:200])
         chan = page("/page/sHades/channel.mu", {"var_channel": test_cid})

@@ -154,7 +154,7 @@ FIELD_ATTACHMENTS = LXMF.FIELD_FILE_ATTACHMENTS  # 0x05 — envelope ours (plan 
 
 # P11 version bridge: the server knows its own version. Lockstep with
 # buildozer.spec and kivy_client.APP_VERSION (tests/test_update_meta.py).
-SERVER_VERSION = "0.36.47"
+SERVER_VERSION = "0.36.48"
 
 # ----------------------------------------------------------------------------------
 # Database
@@ -907,6 +907,13 @@ def _page_path_variants(path):
         cap = "/page/SHades/" + lower[len("/page/shades/"):]
         if cap not in variants:
             variants.append(cap)
+    # the file segment capitalised too ("/page/Index.mu")
+    head, sep, tail = lower.rpartition("/")
+    if sep and tail.endswith(".mu"):
+        fname = tail[:-3]
+        cap_file = head + sep + fname.capitalize() + ".mu"
+        if cap_file not in variants:
+            variants.append(cap_file)
     return variants
 
 
