@@ -339,6 +339,40 @@ def main():
     finally:
         srv.shutdown()
 
+    # ---- page links must resolve -------------------------------------
+    # RNS matches request-handler paths byte for byte: a link whose case
+    # differs from the registered route reaches no handler, and the
+    # client shows "no response" after its timeout. Every page the hub
+    # renders must only link to paths the hub serves.
+    import re as _re
+    served = set(sHades.PAGE_ROUTES.keys())
+    for v in sHades.PAGE_ROUTES.keys():
+        served.update(sHades._page_path_variants(v))
+    canonical = set(sHades.PAGE_ROUTES.keys())
+    bad_links = []
+    for ppath in sorted(canonical):
+        try:
+            body = sHades.PAGE_ROUTES[ppath](ppath, {}, None, None, "viewer", None)
+        except Exception:
+            continue
+        if not isinstance(body, bytes):
+            continue
+        text = body.decode("utf-8", "replace")
+        for link in _re.findall(r"/page/[A-Za-z0-9_./-]+\.mu", text):
+            # the canonical spelling is what the hub registers: a link
+            # that differs only in case reaches the variant handler today
+            # but breaks the moment the variants are dropped
+            if link not in canonical:
+                bad_links.append((ppath, link))
+    check("every page link uses the canonical path the hub serves",
+          not bad_links, bad_links[:6])
+
+    cap = "/page/SHades/llm_status.mu"
+    low = "/page/sHades/llm_status.mu"
+    check("the status page answers under either case",
+          cap in served and low in served,
+          sorted(x for x in served if "llm_status" in x))
+
     print(f"\n{len(PASS)} passed, {len(FAIL)} failed")
     if FAIL:
         print("FAILED:", FAIL)

@@ -154,7 +154,7 @@ FIELD_ATTACHMENTS = LXMF.FIELD_FILE_ATTACHMENTS  # 0x05 — envelope ours (plan 
 
 # P11 version bridge: the server knows its own version. Lockstep with
 # buildozer.spec and kivy_client.APP_VERSION (tests/test_update_meta.py).
-SERVER_VERSION = "0.36.46"
+SERVER_VERSION = "0.36.47"
 
 # ----------------------------------------------------------------------------------
 # Database
@@ -856,10 +856,51 @@ PAGE_ROUTES = {}   # filled by @route at import time
 API_ROUTES  = {}
 
 def route(path):
+    """Register a page handler.
+
+    The handler is wrapped: a page that raises must NOT answer with
+    nothing (the client renders that as 'no response' and nobody learns
+    why). It renders the error instead -- the page says what failed, and
+    the log keeps the traceback.
+    """
     def deco(fn):
-        PAGE_ROUTES[path] = fn
+        def guarded(*args, **kwargs):
+            try:
+                return fn(*args, **kwargs)
+            except Exception as e:
+                RNS.log("page %s failed: %r" % (path, e), RNS.LOG_ERROR)
+                try:
+                    msg = esc_micron_text(str(e)[:200]) or "unknown error"
+                except Exception:
+                    msg = "unknown error"
+                return (page_header() + "> This page failed\n\n"
+                        "c" + msg + "\n").encode("utf-8")
+        guarded.__name__ = getattr(fn, "__name__", "page")
+        PAGE_ROUTES[path] = guarded
         return fn
     return deco
+
+def _page_path_variants(path):
+    """The spellings of a page path that must all resolve.
+
+    RNS request handlers match paths byte for byte, so the hub answers
+    "/page/sHades/x.mu" and not "/page/SHades/x.mu". Clients and older
+    pages disagree about the case of the "sHades" segment, and a link
+    that misses its handler looks exactly like an offline hub. Register
+    the lowercase form, the canonical capitalised form and the fully
+    lowercased path.
+    """
+    variants = []
+    lower = path.lower()
+    for cand in (lower, path):
+        if cand not in variants:
+            variants.append(cand)
+    if lower.startswith("/page/shades/"):
+        cap = "/page/SHades/" + lower[len("/page/shades/"):]
+        if cap not in variants:
+            variants.append(cap)
+    return variants
+
 
 def api_route(path):
     def deco(fn):
@@ -2225,7 +2266,7 @@ def page_llm(path, data, request_id, link_id, remote_identity, requested_at):
     out.append("  `[Sessions`:/page/sHades/llm_sessions.mu]  "
                "`[New session`:/page/sHades/llm_session_new.mu`token="
                + stoken + "]")
-    out.append("  `[Harness status`:/page/SHades/llm_status.mu]\n")
+    out.append("  `[Harness status`:/page/sHades/llm_status.mu]\n")
     with LLM_STATE_LOCK:
         busy = LLM_STATE.get(viewer, _llm_state_default())["busy"]
     if busy:
@@ -2318,7 +2359,7 @@ def page_llm_sessions(path, data, request_id, link_id, remote_identity,
     tok = issue_token(viewer, "llmsess:" + viewer)
     out.append("-\n")
     out.append("`[New session`:/page/sHades/llm_session_new.mu`token=" +
-               tok + "]  `[Back to the chat`:/page/SHades/llm.mu]\n")
+               tok + "]  `[Back to the chat`:/page/sHades/llm.mu]\n")
     return "".join(out).encode("utf-8")
 
 
@@ -2450,8 +2491,10 @@ def page_llm_status(path, data, request_id, link_id, remote_identity,
                "can build up files\n")
     out.append("-\n> Running code\n")
     out.append("hub version: " + esc_micron_text(SERVER_VERSION) + "\n")
-    with LLM_STATE_LOCK:
-        cver = LLM_CLIENT_VERS.get(viewer) or ""
+    # a page render has a 15 s budget on the client, so every lookup here
+    # is lock-free or best-effort: a diagnostic must never be the reason
+    # a page fails to load
+    cver = LLM_CLIENT_VERS.get(viewer) or ""
     out.append("client build that last ran code: " +
                (esc_micron_text(cver) if cver else "(none yet)") + "\n")
     ok = LLM_TOOLS_STATE.get("ok")
@@ -2467,11 +2510,14 @@ def page_llm_status(path, data, request_id, link_id, remote_identity,
         out.append("tools: not tested yet (the model has not been asked "
                    "to call one)\n")
     attached = False
-    with SUB_LOCK:
-        for sub in SUBSCRIPTIONS.values():
-            if sub.get("user_hash") == viewer:
+    try:
+        # a copy, not the lock: the page must not wait on the stream
+        for sub in list(SUBSCRIPTIONS.values()):
+            if isinstance(sub, dict) and sub.get("user_hash") == viewer:
                 attached = True
                 break
+    except Exception:
+        pass
     if attached:
         out.append("sandbox client: attached (your client runs the code)\n")
     else:
@@ -2486,10 +2532,10 @@ def page_llm_status(path, data, request_id, link_id, remote_identity,
                % (len(rows), esc_micron_text(srow.get("name") or sid)))
     out.append("`[Sessions`:/page/sHades/llm_sessions.mu]\n")
     out.append("-\n")
-    out.append("`[Back to the chat`:/page/SHades/llm.mu]  "
+    out.append("`[Back to the chat`:/page/sHades/llm.mu]  "
                "`[Channels`:/page/index.mu]\n")
     if _llm_admin(viewer):
-        out.append("`[AI model providers`:/page/SHades/llm_providers.mu]\n")
+        out.append("`[AI model providers`:/page/sHades/llm_providers.mu]\n")
     return "".join(out).encode("utf-8")
 
 
@@ -6197,6 +6243,16 @@ def run(argv=None):
     for path, fn in PAGE_ROUTES.items():
         node_destination.register_request_handler(path, response_generator=fn,
                                                   allow=RNS.Destination.ALLOW_ALL)
+        # RNS matches request-handler paths EXACTLY. A link written with
+        # a different case than the registered route (e.g. /page/SHades/
+        # vs /page/sHades/) resolves to no handler, and the client shows
+        # "no response" after its timeout. Register the case variants so
+        # a page answers however its path is spelled.
+        for variant in _page_path_variants(path):
+            if variant != path:
+                node_destination.register_request_handler(
+                    variant, response_generator=fn,
+                    allow=RNS.Destination.ALLOW_ALL)
     for path, fn in API_ROUTES.items():
         node_destination.register_request_handler(path, response_generator=fn,
                                                   allow=RNS.Destination.ALLOW_ALL)
