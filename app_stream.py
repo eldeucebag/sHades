@@ -275,12 +275,16 @@ class StreamMixin:
         lang = data.get("lang") or "wat"
         cmd = (data.get("cmd") or "").strip()
         cmd_args = data.get("args") or []
+        backend = (data.get("backend") or "").strip().lower()
         if not req_id:
             return
 
         def work():
             try:
                 box = self._harness_sandbox()
+                if backend:
+                    # the model asked for a specific backend
+                    box.set_backend(backend)
                 if cmd:
                     # a named command from the toolbox (ls, cat, grep, ...)
                     result = box.run_command(cmd, cmd_args)

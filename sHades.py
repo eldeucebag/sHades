@@ -154,7 +154,7 @@ FIELD_ATTACHMENTS = LXMF.FIELD_FILE_ATTACHMENTS  # 0x05 — envelope ours (plan 
 
 # P11 version bridge: the server knows its own version. Lockstep with
 # buildozer.spec and kivy_client.APP_VERSION (tests/test_update_meta.py).
-SERVER_VERSION = "0.36.43"
+SERVER_VERSION = "0.36.44"
 
 # ----------------------------------------------------------------------------------
 # Database
@@ -1604,6 +1604,56 @@ def _llm_memory_snapshot(viewer):
     return "\n\n".join(blocks)
 
 
+LLM_SANDBOX_PROMPT = """## Sandbox
+
+You have a real Linux-like sandbox and it runs on the member's OWN client
+(the hub only relays your calls -- it never runs code itself).
+
+Drive it with the sandbox_exec tool. Two ways in:
+
+- cmd + args: run one of the built-in commands
+  ls, cat, head, tail, wc, grep, sed, find, mkdir, rm, cp, mv, touch, du,
+  df, echo, pwd, env, date, uname, whoami, which, usage, write, append,
+  run, sh, python
+- code + lang: send a WebAssembly program (WAT text or base64 wasm) that
+  exports '_start'. Use this ONLY for something the commands cannot do --
+  ordinary scripts never need compiling.
+
+The working directory PERSISTS between calls: it is the sandbox's only
+filesystem, so a file you write is still there on the next call. Treat it
+exactly like a shell's working directory.
+
+Writing and running a script (do this, do not ask the member to):
+
+1. write <name> <content>      create a file (append <name> <content> adds)
+2. run <name>                  execute it as a shell script
+   python <name>               execute it as Python
+   sh <name>                   same as run
+
+Scripts may use ; && | > >> and quoted arguments. Each pipeline stage is
+one of the built-in commands: there is no separate shell process, so no
+external programs, no globbing and no shell variables.
+
+python is MicroPython (the latest, compiled to WebAssembly): the usual
+pure-Python standard library works (json, re, os, math, time, ...). There
+is no pip and no apt -- the sandbox has no network and no package
+manager, so nothing can be installed.
+
+Backends: the sandbox has two, and you choose per call with backend:
+
+- wasi (the default): the box described above -- the toolbox commands and
+  MicroPython, fast and small.
+- linux: a FULL emulated minimal Linux (v86, a real kernel and a real
+  userland) for when you need ordinary Linux tools. It is much slower and
+  its disk can be kept between calls (persistence) or reset each time.
+  Use it for package managers, compilers and anything else the toolbox
+  does not have.
+
+Never tell the member that a script has to be compiled to WebAssembly, and
+never ask them to copy anything into the sandbox themselves: write the file
+with write and run it with run or python. You have the tools -- use them."""
+
+
 def _llm_system_messages(cfg, viewer, thread=None):
     """cfg['system'] + the rolling summary + the context chain + the frozen
     memory snapshot + the skills index. Blocked context files are replaced
@@ -1611,7 +1661,8 @@ def _llm_system_messages(cfg, viewer, thread=None):
     attached (Hermes' context rules). Built ONCE per generate() call, so a
     memory tool write mid-loop never retro-injects into the in-flight
     request."""
-    msgs = [{"role": "system", "content": cfg["system"]}]
+    msgs = [{"role": "system", "content": cfg["system"]},
+            {"role": "system", "content": LLM_SANDBOX_PROMPT}]
     summary = ((thread or {}).get("summary") or "").strip()
     if summary:
         msgs.append({"role": "system", "content":
@@ -1765,6 +1816,9 @@ def _llm_tool_schemas():
                         "description": "a toolbox command name (preferred)"},
                 "args": {"type": "array", "items": {"type": "string"},
                          "description": "arguments for the command"},
+                "backend": {"type": "string",
+                            "description": "'wasi' (default) or 'linux' -- "
+                                           "the emulated minimal Linux"},
                 "code": {"type": "string",
                          "description": "a program (WAT text or base64 "
                                         "wasm), when no command is named"},
@@ -1822,9 +1876,16 @@ def _llm_exec_tool(viewer, name, args_json, is_admin):
         elif not isinstance(cmd_args, list):
             cmd_args = []
         cmd_args = [str(a) for a in cmd_args[:64]]
-        out = _llm_sandbox_request(
-            viewer, str(args.get("code") or ""), str(args.get("lang") or "wat"),
-            cmd=cmd, args=cmd_args)
+        backend = str(args.get("backend") or "").strip().lower()
+        if backend and backend not in ("wasi", "linux"):
+            out = {"ok": False,
+                   "error": "unknown sandbox backend %r (use 'wasi' or "
+                            "'linux')" % backend}
+        else:
+            out = _llm_sandbox_request(
+                viewer, str(args.get("code") or ""),
+                str(args.get("lang") or "wat"),
+                cmd=cmd, args=cmd_args, backend=backend)
     elif name == "search_history":
         try:
             hits = store.llm_turn_search(db, db_lock, viewer,
@@ -2083,7 +2144,8 @@ LLM_SANDBOX_LOCK = threading.Lock()
 LLM_SANDBOX_TIMEOUT_S = 60   # how long the hub waits for the client
 
 
-def _llm_sandbox_request(viewer, code, lang="wat", cmd="", args=None):
+def _llm_sandbox_request(viewer, code, lang="wat", cmd="", args=None,
+                        backend=""):
     """Ask the member's CLIENT to run code in ITS sandbox.
 
     The harness's execution environment is client-side: the hub never
@@ -2111,7 +2173,8 @@ def _llm_sandbox_request(viewer, code, lang="wat", cmd="", args=None):
                          "execute anything right now"}
     _emit_event(cid, "sandbox_exec",
                 {"req_id": req_id, "code": code, "lang": lang,
-                 "cmd": cmd or "", "args": list(args or [])})
+                 "cmd": cmd or "", "args": list(args or []),
+                 "backend": backend or ""})
     answered = done.wait(LLM_SANDBOX_TIMEOUT_S)
     with LLM_SANDBOX_LOCK:
         entry = LLM_SANDBOX_REQS.pop(req_id, None)
@@ -2171,7 +2234,8 @@ def page_llm_status(path, data, request_id, link_id, remote_identity,
                "model's calls -- it never runs the code\n")
     out.append("commands: `ls` `cat` `head` `tail` `wc` `grep` `sed` "
                "`find` `mkdir` `rm` `cp` `mv` `touch` `du` `df` `echo` "
-               "`pwd` `env` `date` `uname` `whoami` `which` `sh -c`\n")
+               "`pwd` `env` `date` `uname` `whoami` `which` `write` "
+               "`append` `run` `sh` `python`\n")
     out.append("the working directory persists between calls, so the model "
                "can build up files\n")
     out.append("-\n")

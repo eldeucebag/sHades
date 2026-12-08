@@ -63,15 +63,37 @@ def compile_program(code, lang="wat"):
     raise SandboxError("unknown lang %r (use wat or wasm_b64)" % (lang,))
 
 
+BACKENDS = ("wasi", "linux")
+
+
 class ClientSandbox:
-    """One sandbox per member: a persistent WASI root, fresh stores per
-    run (a store is not thread-safe, and runs happen on worker threads)."""
+    """One sandbox per member.
+
+    Two backends, both client-side:
+
+      - "wasi": the WASI box. A preopened root is the only filesystem the
+        model can see, the toolbox commands run in-process, and python is
+        MicroPython compiled to wasm. Cheap and fast.
+      - "linux": a full emulated minimal Linux (v86 + a small distro),
+        for when the model needs a real userland. Heavier and slower.
+
+    persistence: the WASI backend keeps its root between runs (a shell's
+    working directory does not vanish). The Linux backend can either keep
+    its disk image between runs or start from a clean image each time.
+    """
 
     def __init__(self, root, fuel=DEFAULT_FUEL,
                  epoch_ticks=DEFAULT_EPOCH_TICKS,
-                 memory_cap=DEFAULT_MEMORY_CAP):
+                 memory_cap=DEFAULT_MEMORY_CAP,
+                 backend="wasi", persist=True):
         if not HAVE_WASMTIME:
             raise SandboxError("wasmtime is not installed on this client")
+        backend = (backend or "wasi").strip().lower()
+        if backend not in BACKENDS:
+            raise SandboxError("unknown sandbox backend %r (use %s)"
+                               % (backend, " or ".join(BACKENDS)))
+        self.backend = backend
+        self.persist = bool(persist)
         self.root = os.path.abspath(root)
         os.makedirs(self.root, exist_ok=True)
         self.fuel = fuel
@@ -81,6 +103,50 @@ class ClientSandbox:
         cfg.consume_fuel = True
         cfg.epoch_interruption = True
         self.engine = Engine(cfg)
+        self._linux = None
+
+    def set_backend(self, backend):
+        """Switch backends. Returns a note about what changed."""
+        backend = (backend or "").strip().lower()
+        if not backend:
+            return {"backend": self.backend, "changed": False}
+        if backend not in BACKENDS:
+            raise SandboxError("unknown sandbox backend %r (use %s)"
+                               % (backend, " or ".join(BACKENDS)))
+        if backend == self.backend:
+            return {"backend": backend, "changed": False}
+        self.backend = backend
+        self._linux = None
+        note = ""
+        if backend == "linux":
+            try:
+                missing = self._linux_box().ready()
+            except Exception as e:
+                missing = [str(e)]
+            if missing:
+                note = ("the Linux backend is not ready on this client "
+                        "(missing: %s)" % ", ".join(missing))
+        return {"backend": backend, "changed": True, "note": note}
+
+    # -- the Linux backend ------------------------------------------------
+    def _linux_box(self):
+        """The emulated minimal Linux (v86 + a distro image)."""
+        if self._linux is None:
+            from client_linux import LinuxSandbox
+            self._linux = LinuxSandbox(self.root, persist=self.persist)
+        return self._linux
+
+    def describe(self):
+        """What this sandbox is (for the harness status / the model)."""
+        if self.backend == "linux":
+            return {"backend": "linux", "persist": self.persist,
+                    "root": self.root,
+                    "note": "a full emulated minimal Linux (v86); the "
+                            "image and its disk live in the client's own "
+                            "sandbox directory"}
+        return {"backend": "wasi", "persist": True, "root": self.root,
+                "note": "a WASI box: the preopened root is the whole "
+                        "filesystem, toolbox commands + MicroPython"}
 
     # -- the model's view of the box ---------------------------------------
     def files(self, limit=200):
@@ -133,26 +199,58 @@ class ClientSandbox:
         return self._execute(compile_program(code, lang))
 
     def run_command(self, cmd, args=None, timeout_s=None):
-        """Run one toolbox command (ls, cat, grep, sed, ...) in the sandbox.
+        """Run one command in the sandbox: a toolbox command (ls, cat,
+        grep, sed, ...) or python.
 
         WASI preview1 has no fork/exec, so the toolbox is a single module
         that carries the commands and dispatches on argv[1]; the model
-        names a command instead of shipping a program.
+        names a command instead of shipping a program. python is a
+        separate module (a wasm program cannot load another one), so the
+        client dispatches it itself.
         """
         if not HAVE_WASMTIME:
             raise SandboxError("wasmtime is not installed on this client")
-        try:
-            import client_toolbox
-            wasm_bytes = client_toolbox.toolbox_bytes()
-        except Exception as e:
-            raise SandboxError("the toolbox is missing from this build: %s" % e)
         name = (cmd or "").strip()
         if not name:
             raise SandboxError("a command needs a name")
-        argv = ["toolbox", name] + [str(a) for a in (args or [])]
-        result = self._execute(wasm_bytes, argv=argv)
-        result["command"] = " ".join(argv[1:])
+        args = [str(a) for a in (args or [])]
+        if self.backend == "linux":
+            result = self._linux_box().run_command(name, args)
+            result["command"] = " ".join([name] + args)
+            return result
+        if name in ("python", "python3"):
+            result = self._execute(self._python_module(), argv=["python"] + args)
+        else:
+            try:
+                import client_toolbox
+                wasm_bytes = client_toolbox.toolbox_bytes()
+            except Exception as e:
+                raise SandboxError("the toolbox is missing from this build: %s" % e)
+            result = self._execute(wasm_bytes, argv=["toolbox", name] + args)
+        result["command"] = " ".join([name] + args)
         return result
+
+    def _python_module(self):  # noqa: D401
+        """The python module for the sandbox.
+
+        A full CPython wasm dropped into the working directory wins (it
+        brings pip, for local wheels only); otherwise the compact python
+        that ships with the client is used.
+        """
+        for candidate in ("python3.wasm", "python.wasm"):
+            path = os.path.join(self.root, candidate)
+            if os.path.isfile(path):
+                try:
+                    with open(path, "rb") as f:
+                        return f.read()
+                except OSError:
+                    pass
+        try:
+            import client_python
+            return client_python.python_bytes()
+        except Exception as e:
+            raise SandboxError(
+                "python is not available in this build: %s" % e)
 
     def _execute(self, wasm_bytes, argv=None, env=None):
         """Run one wasm module in the sandbox and collect its output."""

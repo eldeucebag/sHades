@@ -28,6 +28,62 @@
 
 static int g_status = 0;
 
+/* ---- output sink -------------------------------------------------------
+ * WASI has no dup/dup2, so a pipe stage cannot be captured by swapping fd
+ * 1. Instead every printf goes through this sink: normally it writes
+ * straight to stdout, and while a stage is running it collects the
+ * output so the next stage can read it as stdin. */
+static char *g_capture = NULL;
+static size_t g_capture_len = 0;
+static size_t g_capture_cap = 0;
+static int g_capturing = 0;
+
+static void sink_write(const char *data, size_t len) {
+    if (!g_capturing) {
+        fwrite(data, 1, len, stdout);
+        return;
+    }
+    if (g_capture_len + len + 1 > g_capture_cap) {
+        size_t cap = g_capture_cap ? g_capture_cap * 2 : 4096;
+        while (cap < g_capture_len + len + 1) cap *= 2;
+        char *nb = (char *)realloc(g_capture, cap);
+        if (!nb) return;
+        g_capture = nb;
+        g_capture_cap = cap;
+    }
+    memcpy(g_capture + g_capture_len, data, len);
+    g_capture_len += len;
+    g_capture[g_capture_len] = 0;
+}
+
+static void sink_puts(const char *s) {
+    sink_write(s, strlen(s));
+}
+
+static int sink_printf(const char *fmt, ...) {
+    va_list ap;
+    char stackbuf[1024];
+    va_start(ap, fmt);
+    int n = vsnprintf(stackbuf, sizeof(stackbuf), fmt, ap);
+    va_end(ap);
+    if (n < 0) return n;
+    if ((size_t)n < sizeof(stackbuf)) {
+        sink_write(stackbuf, (size_t)n);
+        return n;
+    }
+    char *big = (char *)malloc((size_t)n + 1);
+    if (!big) return n;
+    va_start(ap, fmt);
+    vsnprintf(big, (size_t)n + 1, fmt, ap);
+    va_end(ap);
+    sink_write(big, (size_t)n);
+    free(big);
+    return n;
+}
+
+#define printf sink_printf
+
+
 static void fail(const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
@@ -68,7 +124,7 @@ static void print_mode(unsigned int m) {
     if (m & S_IROTH) buf[7] = 'r';
     if (m & S_IWOTH) buf[8] = 'w';
     if (m & S_IXOTH) buf[9] = 'x';
-    fputs(buf, stdout);
+    printf("%s", buf);
 }
 
 static int cmp_name(const void *a, const void *b) {
@@ -142,7 +198,7 @@ static int cmd_cat(int argc, char **argv) {
         if (!f) { fail("cat: %s: %s", argv[i], strerror(errno)); continue; }
         char buf[8192];
         size_t n;
-        while ((n = fread(buf, 1, sizeof(buf), f)) > 0) fwrite(buf, 1, n, stdout);
+        while ((n = fread(buf, 1, sizeof(buf), f)) > 0) sink_write(buf, n);
         fclose(f);
     }
     return g_status;
@@ -158,7 +214,7 @@ static int cmd_head(int argc, char **argv) {
         char *line = NULL;
         size_t cap = 0;
         long count = 0;
-        while (count < want && getline(&line, &cap, f) > 0) { fputs(line, stdout); count++; }
+        while (count < want && getline(&line, &cap, f) > 0) { sink_write(line, strlen(line)); count++; }
         free(line);
         fclose(f);
     }
@@ -181,7 +237,7 @@ static int cmd_tail(int argc, char **argv) {
         long idx = 0;
         while (getline(&line, &cap, f) > 0) {
             if (idx++ < skip) continue;
-            fputs(line, stdout);
+            sink_write(line, strlen(line));
         }
         free(line);
         fclose(f);
@@ -260,7 +316,7 @@ static int cmd_grep(int argc, char **argv) {
             else if (!hit && invert) hit = 1;
             if (hit) {
                 if (number) printf("%ld:", no);
-                fputs(line, stdout);
+                sink_write(line, strlen(line));
             }
             free(copy);
             free(patcopy);
@@ -319,7 +375,7 @@ static int cmd_sed(int argc, char **argv) {
             }
             if (*s && o + 1 < sizeof(out)) out[o++] = *s;
             out[o] = 0;
-            fputs(out, stdout);
+            sink_write(out, o);
         }
         free(line);
         fclose(f);
@@ -464,10 +520,10 @@ static int cmd_df(int argc, char **argv) {
 
 static int cmd_echo(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
-        if (i > 1) fputc(' ', stdout);
-        fputs(argv[i], stdout);
+        if (i > 1) sink_puts(" ");
+        sink_puts(argv[i]);
     }
-    fputc('\n', stdout);
+    sink_puts("\n");
     return 0;
 }
 
@@ -515,25 +571,78 @@ static int cmd_usage(int argc, char **argv) {
     (void)argc; (void)argv;
     printf("toolbox: ls cat head tail wc grep sed find mkdir rm cp mv "
            "touch du df echo pwd env date uname whoami which true false "
-           "sh\n");
+           "write append run sh\n");
+    printf("script lines may use ; && | > >> and quoted arguments\n");
     return 0;
 }
 
-/* split on spaces/tabs, in place. Hand-rolled: wasi-libc's strtok_r is
- * not dependable enough to trust for the sh -c path. */
-static int split_words(char *s, char **out, int max) {
-    int n = 0;
-    while (*s && n < max - 1) {
-        while (*s == ' ' || *s == '\t') s++;
-        if (!*s) break;
-        out[n++] = s;
-        while (*s && *s != ' ' && *s != '\t') s++;
-        if (*s) *s++ = '\0';
+
+/* ---- stdin: a pipeline stage's input ---------------------------------
+ * The sandbox has no fork/exec, so a pipe is run in-process: the previous
+ * stage's output is kept here and handed to the next stage. Commands that
+ * take a file argument fall back to this data when given none. */
+static char *g_stdin = NULL;
+static size_t g_stdin_len = 0;
+static int g_stdin_active = 0;
+
+static void set_stdin(const char *data, size_t len) {
+    free(g_stdin);
+    g_stdin = NULL;
+    g_stdin_len = 0;
+    g_stdin_active = 1;
+    if (data && len) {
+        g_stdin = (char *)malloc(len + 1);
+        if (g_stdin) {
+            memcpy(g_stdin, data, len);
+            g_stdin[len] = 0;
+            g_stdin_len = len;
+        }
     }
-    out[n] = NULL;
-    return n;
 }
 
+/* materialise the pending stdin into a file so the file-taking commands
+ * can reuse their normal code path */
+static const char *stdin_as_file(void) {
+    static char path[64];
+    if (!g_stdin_active) return NULL;
+    snprintf(path, sizeof(path), ".stdin");
+    FILE *f = fopen(path, "wb");
+    if (!f) return NULL;
+    if (g_stdin_len) fwrite(g_stdin, 1, g_stdin_len, f);
+    fclose(f);
+    return path;
+}
+
+static int write_file_cmd(int argc, char **argv, int append) {
+    if (argc < 2) {
+        fail("%s: usage: %s name content", append ? "append" : "write",
+             append ? "append" : "write");
+        return 1;
+    }
+    const char *name = argv[1];
+    if (!name || !*name) { fail("write: a file needs a name"); return 1; }
+    FILE *f = fopen(name, append ? "ab" : "wb");
+    if (!f) { fail("write: %s: %s", name, strerror(errno)); return 1; }
+    for (int i = 2; i < argc; i++) {
+        if (i > 2) fputc(' ', f);
+        fputs(argv[i], f);
+    }
+    fputc('\n', f);
+    fclose(f);
+    printf("%s %s\n", append ? "appended" : "wrote", name);
+    return 0;
+}
+
+static int cmd_write(int argc, char **argv) {
+    return write_file_cmd(argc, argv, 0);
+}
+
+static int cmd_append(int argc, char **argv) {
+    return write_file_cmd(argc, argv, 1);
+}
+/* forward declarations: the shell runs the table's commands in-process */
+static int cmd_run(int argc, char **argv);
+static int cmd_sh(int argc, char **argv);
 /* dispatch table: the tool set the model can invoke by name */
 struct tool { const char *name; int (*fn)(int, char **); };
 static const struct tool TOOLS[] = {
@@ -544,7 +653,257 @@ static const struct tool TOOLS[] = {
     {"pwd", cmd_pwd}, {"env", cmd_env}, {"date", cmd_date},
     {"uname", cmd_uname}, {"whoami", cmd_whoami}, {"which", cmd_which},
     {"true", NULL}, {"false", NULL}, {"usage", cmd_usage},
+    {"write", cmd_write}, {"append", cmd_append}, {"run", cmd_run},
+    {"sh", cmd_sh},
 };
+
+/* the shell needs the table, so it comes after it */
+
+/* ---- the built-in shell ------------------------------------------------
+ * WASI preview1 has no fork/exec, so there is no shell PROCESS: a script
+ * line is interpreted here and every command runs in-process. Supported:
+ * ';' '&&' '|' '>' '>>' and quoted arguments. No globbing, no variables,
+ * no external programs -- each stage is one of the built-in commands. */
+
+#define MAX_TOKS 128
+
+static char g_pool[MAX_TOKS * 64];
+static size_t g_pool_used = 0;
+
+static char *pool_take(const char *s, size_t n) {
+    if (g_pool_used + n + 1 >= sizeof(g_pool)) return NULL;
+    char *p = g_pool + g_pool_used;
+    memcpy(p, s, n);
+    p[n] = 0;
+    g_pool_used += n + 1;
+    return p;
+}
+
+static int tokenize(const char *line, char **out, int max) {
+    int n = 0;
+    g_pool_used = 0;
+    const char *p = line;
+    while (*p && n < max - 1) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p || *p == '\n') break;
+        if (*p == ';' || *p == '|') {
+            char one[2];
+            one[0] = *p;
+            one[1] = 0;
+            out[n++] = pool_take(one, 1);
+            p++;
+            continue;
+        }
+        if (*p == '>') {
+            if (p[1] == '>') { out[n++] = pool_take(">>", 2); p += 2; }
+            else { out[n++] = pool_take(">", 1); p++; }
+            continue;
+        }
+        if (*p == '&' && p[1] == '&') {
+            out[n++] = pool_take("&&", 2);
+            p += 2;
+            continue;
+        }
+        char buf[512];
+        size_t bl = 0;
+        while (*p && bl + 1 < sizeof(buf)) {
+            char c = *p;
+            if (c == '"' || c == '\'') {
+                char q = c;
+                p++;
+                while (*p && *p != q && bl + 1 < sizeof(buf)) buf[bl++] = *p++;
+                if (*p == q) p++;
+                continue;
+            }
+            if (c == ' ' || c == '\t' || c == '\n' || c == ';' || c == '|' ||
+                c == '>' || (c == '&' && p[1] == '&')) break;
+            buf[bl++] = c;
+            p++;
+        }
+        if (bl == 0) { p++; continue; }
+        buf[bl] = 0;
+        out[n++] = pool_take(buf, bl);
+    }
+    out[n] = NULL;
+    return n;
+}
+
+/* commands that read a file: the index of the first file argument (grep
+ * takes the pattern first, so its files start at 2) */
+static int tool_file_arg_index(const char *name) {
+    if (!strcmp(name, "grep")) return 2;
+    if (!strcmp(name, "cat") || !strcmp(name, "head") ||
+        !strcmp(name, "tail") || !strcmp(name, "wc") ||
+        !strcmp(name, "sed")) return 1;
+    return -1;
+}
+
+/* run one command, optionally capturing its stdout (a pipe stage) */
+static int run_stage(int (*fn)(int, char **), int argc, char **argv,
+                     char **out, size_t *outlen) {
+    g_capturing = 1;
+    g_capture_len = 0;
+    if (g_capture) g_capture[0] = 0;
+    int rc = fn(argc, argv);
+    g_capturing = 0;
+    if (out) {
+        *out = g_capture;
+        if (outlen) *outlen = g_capture_len;
+        g_capture = NULL;
+        g_capture_cap = 0;
+        g_capture_len = 0;
+    } else {
+        free(g_capture);
+        g_capture = NULL;
+        g_capture_cap = 0;
+        g_capture_len = 0;
+    }
+    return rc;
+}
+
+static int run_command_tokens(char **tok, int ntok);
+
+/* one command line: ';' sequences, '&&' chains, '|' pipes, '>' / '>>' */
+static int run_command_tokens(char **tok, int ntok) {
+    int redir = 0;                 /* 0 none, 1 truncate, 2 append */
+    const char *redir_file = NULL;
+    int end = ntok;
+    for (int i = 0; i < ntok; i++) {
+        if (!strcmp(tok[i], ">") || !strcmp(tok[i], ">>")) {
+            redir = (tok[i][1] == '>') ? 2 : 1;
+            redir_file = (i + 1 < ntok) ? tok[i + 1] : NULL;
+            end = i;
+            break;
+        }
+    }
+    int starts[MAX_TOKS], ends[MAX_TOKS];
+    int nstages = 0;
+    int s = 0;
+    for (int i = 0; i <= end; i++) {
+        if (i == end || !strcmp(tok[i], "|")) {
+            starts[nstages] = s;
+            ends[nstages] = i;
+            nstages++;
+            s = i + 1;
+        }
+    }
+    int rc = 0;
+    for (int st = 0; st < nstages; st++) {
+        int n = ends[st] - starts[st];
+        if (n <= 0) continue;
+        char *stage_argv[MAX_TOKS + 2];
+        stage_argv[0] = tok[starts[st]];
+        for (int k = 1; k < n; k++) stage_argv[k] = tok[starts[st] + k];
+        stage_argv[n] = NULL;
+        int idx = -1;
+        for (size_t t = 0; t < sizeof(TOOLS) / sizeof(TOOLS[0]); t++) {
+            if (!strcmp(TOOLS[t].name, stage_argv[0])) { idx = (int)t; break; }
+        }
+        if (idx < 0) {
+            fail("toolbox: %s: command not found (try 'usage')", stage_argv[0]);
+            rc = 125;
+            break;
+        }
+        /* a file-taking command with no file reads the pending stdin;
+         * the file goes where its file arguments go (grep keeps its
+         * pattern in argv[1]) */
+        if (g_stdin_active && n == tool_file_arg_index(stage_argv[0])) {
+            const char *sf = stdin_as_file();
+            if (sf) {
+                stage_argv[n] = (char *)sf;
+                stage_argv[n + 1] = NULL;
+                n++;
+            }
+        }
+        int last = (st == nstages - 1);
+        if (last && !redir) {
+            if (!TOOLS[idx].fn) rc = strcmp(stage_argv[0], "true") == 0 ? 0 : 1;
+            else rc = TOOLS[idx].fn(n, stage_argv);
+        } else {
+            char *cap = NULL;
+            size_t caplen = 0;
+            if (!TOOLS[idx].fn) rc = strcmp(stage_argv[0], "true") == 0 ? 0 : 1;
+            else rc = run_stage(TOOLS[idx].fn, n, stage_argv, &cap, &caplen);
+            set_stdin(cap, caplen);
+            free(cap);
+        }
+    }
+    remove(".stdin");
+    if (redir && redir_file) {
+        FILE *f = fopen(redir_file, (redir == 2) ? "ab" : "wb");
+        if (!f) {
+            fail("write: %s: %s", redir_file, strerror(errno));
+            return 1;
+        }
+        if (g_stdin_len) fwrite(g_stdin, 1, g_stdin_len, f);
+        fclose(f);
+        printf("wrote %s\n", redir_file);
+    }
+    return rc;
+}
+
+/* a whole script line */
+static int run_line(char *line) {
+    char *tok[MAX_TOKS];
+    int n = tokenize(line, tok, MAX_TOKS);
+    int rc = 0;
+    int seg_start = 0;
+    for (int i = 0; i <= n; i++) {
+        if (i < n && strcmp(tok[i], ";") != 0) continue;
+        int cmd_start = seg_start;
+        int ok = 1;
+        for (int k = seg_start; k <= i; k++) {
+            if (k < i && strcmp(tok[k], "&&") != 0) continue;
+            int cmd_n = k - cmd_start;
+            if (cmd_n > 0) {
+                if (ok) {
+                    rc = run_command_tokens(tok + cmd_start, cmd_n);
+                    ok = (rc == 0);
+                }
+            }
+            cmd_start = k + 1;
+        }
+        seg_start = i + 1;
+        if (i == n) break;
+    }
+    return rc;
+}
+
+/* a script file: one command line per line */
+static int run_script_file(const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        fail("run: %s: %s", path, strerror(errno));
+        return 1;
+    }
+    char line[4096];
+    int rc = 0;
+    while (fgets(line, sizeof(line), f)) {
+        size_t l = strlen(line);
+        while (l && (line[l - 1] == '\n' || line[l - 1] == '\r')) line[--l] = 0;
+        const char *p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p || *p == '#') continue;
+        rc = run_line((char *)p);
+    }
+    fclose(f);
+    return rc;
+}
+
+static int cmd_run(int argc, char **argv) {
+    if (argc < 2) { fail("run: usage: run script.sh"); return 1; }
+    return run_script_file(argv[1]);
+}
+
+static int cmd_sh(int argc, char **argv) {
+    if (argc < 2) { fail("sh: usage: sh script.sh | sh -c 'command'"); return 1; }
+    if (!strcmp(argv[1], "-c")) {
+        if (argc < 3) { fail("sh: usage: sh -c 'command'"); return 1; }
+        return run_line(argv[2]);
+    }
+    return run_script_file(argv[1]);
+}
+
 
 int main(int argc, char **argv) {
     if (argc < 2) { cmd_usage(0, NULL); return 1; }
@@ -555,23 +914,8 @@ int main(int argc, char **argv) {
     char cmdbuf[128];
     char *args[64];
     int nargs = 0;
-    char shbuf[4096];      /* function scope: the sh args point into it */
-    char *shwords[64];
-    if (!strcmp(argv[1], "sh")) {
-        /* one command, no pipes: sh -c "cmd args..." */
-        if (argc < 4 || strcmp(argv[2], "-c") != 0) {
-            fail("sh: usage: sh -c 'command'");
-            return 1;
-        }
-        snprintf(shbuf, sizeof(shbuf), "%s", argv[3]);
-        int n = split_words(shbuf, shwords, 64);
-        if (n == 0) { cmd_usage(0, NULL); return 1; }
-        snprintf(cmdbuf, sizeof(cmdbuf), "%s", shwords[0]);
-        for (int i = 1; i < n && nargs < 63; i++) args[nargs++] = shwords[i];
-    } else {
-        snprintf(cmdbuf, sizeof(cmdbuf), "%s", argv[1]);
-        for (int i = 2; i < argc && nargs < 63; i++) args[nargs++] = argv[i];
-    }
+    snprintf(cmdbuf, sizeof(cmdbuf), "%s", argv[1]);
+    for (int i = 2; i < argc && nargs < 63; i++) args[nargs++] = argv[i];
     char *toolargv[66];
     toolargv[0] = (char *)"toolbox";
     for (int i = 0; i < nargs; i++) toolargv[i + 1] = args[i];

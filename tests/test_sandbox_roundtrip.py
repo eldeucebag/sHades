@@ -221,6 +221,67 @@ def main():
         except Exception as e:
             check("9h an empty command is refused", "needs a name" in str(e), e)
 
+    # ---- 9i. the model can write and run a script -----------------------
+    r = sb.run_command("write", ["hello.txt", "alpha", "beta"])
+    check("9i a script file can be written from the model",
+          "wrote hello.txt" in (r["stdout"] or ""), r)
+    r = sb.run_command("cat", ["hello.txt"])
+    check("9j the file holds what the model wrote",
+          r["stdout"] == "alpha beta\n", r)
+    r = sb.run_command("append", ["hello.txt", "gamma"])
+    r = sb.run_command("cat", ["hello.txt"])
+    check("9k append adds to the file",
+          r["stdout"] == "alpha beta\ngamma\n", r)
+    # a script file with a pipe and a redirection
+    sb.write_file("demo.sh", b"cat hello.txt | grep beta\n")
+    r = sb.run_command("run", ["demo.sh"])
+    check("9l a script runs and its pipeline works",
+          r["stdout"] == "alpha beta\n" and r["exit_code"] == 0, r)
+    sb.write_file("out.sh", b"echo written > out.txt\n")
+    r = sb.run_command("run", ["out.sh"])
+    r = sb.run_command("cat", ["out.txt"])
+    check("9m a script can redirect into a file",
+          r["stdout"] == "written\n", r)
+
+    # ---- 9n. python: MicroPython in the sandbox -------------------------
+    try:
+        import client_python
+        pyb = client_python.python_bytes()
+    except Exception as e:
+        pyb = b""
+        check("9n python is embedded in the client", False, str(e))
+    if pyb:
+        check("9n python is embedded in the client",
+              len(pyb) == client_python.WASM_SIZE, len(pyb))
+        sb.write_file("script.py",
+                      b"import sys\n"
+                      b"print('python', sys.implementation.version[0])\n"
+                      b"open('made.txt','w').write('by python')\n")
+        r = sb.run_command("python", ["script.py"])
+        check("9o a python script runs in the sandbox",
+              r["exit_code"] == 0 and "python" in (r["stdout"] or "")
+              and not r["trapped"], r)
+        r = sb.run_command("cat", ["made.txt"])
+        check("9p the python script's files are in the box",
+              r["stdout"] == "by python", r)
+        r = sb.run_command("python", ["-c", "print('inline', 6*7)"])
+        check("9q python runs an inline expression",
+              r["stdout"].strip() == "inline 42", r)
+
+    # ---- 9r. the backend selector ---------------------------------------
+    from client_sandbox import BACKENDS
+    check("9s wasi and linux are both offered",
+          "wasi" in BACKENDS and "linux" in BACKENDS, BACKENDS)
+    note = sb.set_backend("linux")
+    check("9t the backend can be switched", sb.backend == "linux", note)
+    note = sb.set_backend("wasi")
+    check("9u and switched back", sb.backend == "wasi", note)
+    try:
+        sb.set_backend("plan9")
+        check("9v an unknown backend is refused", False)
+    except Exception as e:
+        check("9v an unknown backend is refused", "unknown sandbox backend" in str(e), e)
+
     # ---- 10. the hub relays a command request ---------------------------
     events[:] = []
     sHades.SUBSCRIPTIONS = {"L1": {"channel": CID, "user_hash": VIEWER,
@@ -249,6 +310,53 @@ def main():
         json.dumps({"cmd": "ls", "args": ["-l"]}), False))
     check("10b the command's output is the tool result",
           out.get("stdout") == "notes.txt\n", out)
+
+    # ---- 11. the backend choice travels hub -> client -------------------
+    events[:] = []
+    sHades.SUBSCRIPTIONS = {"L1": {"channel": CID, "user_hash": VIEWER,
+                                   "cursor": 0}}
+
+    def fake_client_backend():
+        deadline = time.time() + 5
+        while time.time() < deadline and not events:
+            time.sleep(0.01)
+        if not events:
+            return
+        cid, kind, data = events[0]
+        check("11a the request carries the chosen backend",
+              data.get("backend") == "linux", data)
+        sHades.API_ROUTES["/api/v1/llm/sandbox_result"](
+            "/api/v1/llm/sandbox_result",
+            {"req_id": data["req_id"],
+             "result": {"ok": True, "stdout": "linux\n", "stderr": "",
+                        "exit_code": 0, "trapped": False, "error": "",
+                        "files": []}}, "req-1", "L1", VIEWER, None)
+
+    threading.Thread(target=fake_client_backend, daemon=True).start()
+    out = json.loads(sHades._llm_exec_tool(
+        VIEWER, "sandbox_exec",
+        json.dumps({"cmd": "uname", "backend": "linux"}), False))
+    check("11b the backend's answer is the tool result",
+          out.get("stdout") == "linux\n", out)
+    out = json.loads(sHades._llm_exec_tool(
+        VIEWER, "sandbox_exec",
+        json.dumps({"cmd": "ls", "backend": "plan9"}), False))
+    check("11c an unknown backend is refused by the hub",
+          not out.get("ok") and "unknown sandbox backend" in
+          (out.get("error") or ""), out)
+
+    # ---- 12. the model is told what the sandbox is ----------------------
+    prompt = getattr(sHades, "LLM_SANDBOX_PROMPT", "")
+    for needle, label in (
+            ("write <name> <content>", "the prompt shows how to write a file"),
+            ("run <name>", "the prompt shows how to run a script"),
+            ("python <name>", "the prompt shows python"),
+            ("MicroPython", "the prompt names the python"),
+            ("Never tell the member that a script has to be compiled",
+             "the prompt forbids the 'compile it first' answer"),
+            ("backend", "the prompt explains the backend choice"),
+            ("linux", "the prompt names the linux backend")):
+        check("12 " + label, needle in prompt, needle)
 
     print("sandbox round trip: %d checks, %d failed" % (len(PASS) + len(FAIL),
                                                         len(FAIL)))
