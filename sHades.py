@@ -154,7 +154,7 @@ FIELD_ATTACHMENTS = LXMF.FIELD_FILE_ATTACHMENTS  # 0x05 — envelope ours (plan 
 
 # P11 version bridge: the server knows its own version. Lockstep with
 # buildozer.spec and kivy_client.APP_VERSION (tests/test_update_meta.py).
-SERVER_VERSION = "0.36.45"
+SERVER_VERSION = "0.36.46"
 
 # ----------------------------------------------------------------------------------
 # Database
@@ -1657,9 +1657,9 @@ Drive it with the sandbox_exec tool. Two ways in:
   ls, cat, head, tail, wc, grep, sed, find, mkdir, rm, cp, mv, touch, du,
   df, echo, pwd, env, date, uname, whoami, which, usage, write, append,
   run, sh, python
-- code + lang: send a WebAssembly program (WAT text or base64 wasm) that
-  exports '_start'. Use this ONLY for something the commands cannot do --
-  ordinary scripts never need compiling.
+- sandbox_program: send a WebAssembly program (WAT text or base64 wasm)
+  that exports '_start'. Use this ONLY for something the commands cannot
+  do -- ordinary scripts never need compiling.
 
 The working directory PERSISTS between calls: it is the sandbox's only
 filesystem, so a file you write is still there on the next call. Treat it
@@ -1695,7 +1695,15 @@ Backends: the sandbox has two, and you choose per call with backend:
 
 Never tell the member that a script has to be compiled to WebAssembly, and
 never ask them to copy anything into the sandbox themselves: write the file
-with write and run it with run or python. You have the tools -- use them."""
+with write and run it with run or python. You have the tools -- use them.
+
+You CAN run code here, and you can run Python. Do not say that you cannot
+run scripts, that you have no sandbox, or that a script needs compiling --
+that is only true if a tool call FAILS. When a call fails, quote the
+tool's error text back to the member word for word (it names the real
+reason: no client attached, the endpoint refusing tool calls, a missing
+command, a timeout) and then say what you would do next. Never guess at a
+reason you were not given."""
 
 
 def _llm_system_messages(cfg, viewer, thread=None):
@@ -1844,33 +1852,42 @@ def _llm_tool_schemas():
             "description": ("Work in YOUR sandbox -- the member's own "
                             "client-side WASI box (a writable working "
                             "directory, stdout/stderr captured back to you, "
-                            "CPU/memory bounded). Two ways in: (1) name a "
-                            "COMMAND: cmd='ls' | 'cat' | 'head' | 'tail' | "
-                            "'wc' | 'grep' | 'sed' | 'find' | 'mkdir' | "
-                            "'rm' | 'cp' | 'mv' | 'touch' | 'du' | 'df' | "
-                            "'echo' | 'pwd' | 'env' | 'date' | 'uname' | "
-                            "'whoami' | 'which' | 'usage', with args: a "
-                            "list of strings. (2) send a PROGRAM: code as "
-                            "WebAssembly text (lang 'wat') or a base64 wasm "
-                            "module (lang 'wasm_b64') exporting '_start'. "
+                            "CPU/memory bounded). Name a COMMAND: "
+                            "cmd='ls' | 'cat' | 'head' | 'tail' | 'wc' | "
+                            "'grep' | 'sed' | 'find' | 'mkdir' | 'rm' | "
+                            "'cp' | 'mv' | 'touch' | 'du' | 'df' | 'echo' | "
+                            "'pwd' | 'env' | 'date' | 'uname' | 'whoami' | "
+                            "'which' | 'usage' | 'write' | 'append' | 'run' "
+                            "| 'sh' | 'python', with args: a list of strings. "
                             "The working directory persists between calls, "
                             "so state you write stays there."),
             "parameters": {"type": "object", "properties": {
                 "cmd": {"type": "string",
-                        "description": "a toolbox command name (preferred)"},
+                        "description": "a toolbox command name"},
                 "args": {"type": "array", "items": {"type": "string"},
                          "description": "arguments for the command"},
                 "backend": {"type": "string",
                             "description": "'wasi' (default) or 'linux' -- "
-                                           "the emulated minimal Linux"},
+                                           "the emulated minimal Linux"}},
+                "required": ["cmd"]}}},
+        {"type": "function", "function": {
+            "name": "sandbox_program",
+            "description": ("Run a WebAssembly PROGRAM in YOUR sandbox -- "
+                            "the member's own client-side WASI box. Send "
+                            "WebAssembly text (lang 'wat') or a base64 wasm "
+                            "module (lang 'wasm_b64'); the module must "
+                            "export '_start'. Use this ONLY for something "
+                            "the sandbox commands cannot do: ordinary "
+                            "scripts never need compiling."),
+            "parameters": {"type": "object", "properties": {
                 "code": {"type": "string",
-                         "description": "a program (WAT text or base64 "
-                                        "wasm), when no command is named"},
+                         "description": "the program (WAT text or base64 "
+                                        "wasm)"},
                 "lang": {"type": "string",
                          "description": "wat (default) or wasm_b64"},
                 "timeout_s": {"type": "integer",
-                              "description": "optional wall-clock leash"}}},
-            "required": []}},
+                              "description": "optional wall-clock leash"}},
+                "required": ["code"]}}},
         {"type": "function", "function": {
             "name": "search_history",
             "description": ("Full-text search over this member's OWN past "
@@ -1910,6 +1927,10 @@ def _llm_exec_tool(viewer, name, args_json, is_admin):
             else:
                 _n, _d, body = _llm_parse_skill(text)
                 out = {"ok": True, "name": sname, "body": body}
+    elif name == "sandbox_program":
+        # a raw WebAssembly program in the member's client-side sandbox
+        out = _llm_sandbox_request(
+            viewer, str(args.get("code") or ""), str(args.get("lang") or "wat"))
     elif name == "sandbox_exec":
         # the execution environment is the member's CLIENT: the hub
         # relays the request and waits for the client's answer
@@ -1962,6 +1983,17 @@ class _LLMToolsUnsupported(Exception):
     """The endpoint refused a request that carried tools (HTTP 400/404/422)."""
 
 
+LLM_CLIENT_VERS = {}   # viewer -> the build of the client that last ran
+"""the member's sandbox. A member whose client is old sees the version in
+the tool result and in the status page, so a missing command has an
+explanation."""
+
+LLM_TOOLS_STATE = {"ok": None, "at": 0.0, "detail": ""}
+"""Whether the endpoint accepts tool calls: None = not tried yet, True =
+supported, False = refused (the model then has no way to run anything, and
+the status page says so)."""
+
+
 def _llm_call(idx, tc_id, name, arguments):
     return {"id": tc_id or "call_%d" % idx, "type": "function",
             "function": {"name": name or "", "arguments": arguments or ""}}
@@ -1988,8 +2020,12 @@ def _llm_openai_chat(cfg, messages, state, stream=True, use_tools=True):
         resp = urllib.request.urlopen(req, timeout=LLM_TIMEOUT_S)
     except urllib.error.HTTPError as e:
         if use_tools and e.code in (400, 404, 422):
+            LLM_TOOLS_STATE.update({"ok": False, "at": now(),
+                                    "detail": "HTTP %s" % e.code})
             raise _LLMToolsUnsupported(str(e.code))
         raise
+    if use_tools:
+        LLM_TOOLS_STATE.update({"ok": True, "at": now(), "detail": ""})
     content = []
     calls = {}
     with resp:
@@ -2412,6 +2448,36 @@ def page_llm_status(path, data, request_id, link_id, remote_identity,
                "`append` `run` `sh` `python`\n")
     out.append("the working directory persists between calls, so the model "
                "can build up files\n")
+    out.append("-\n> Running code\n")
+    out.append("hub version: " + esc_micron_text(SERVER_VERSION) + "\n")
+    with LLM_STATE_LOCK:
+        cver = LLM_CLIENT_VERS.get(viewer) or ""
+    out.append("client build that last ran code: " +
+               (esc_micron_text(cver) if cver else "(none yet)") + "\n")
+    ok = LLM_TOOLS_STATE.get("ok")
+    if ok is True:
+        out.append("tools: the endpoint accepts tool calls\n")
+    elif ok is False:
+        out.append("`F855tools: this endpoint REFUSES tool calls"
+                   " (HTTP " + esc_micron_text(
+                       str(LLM_TOOLS_STATE.get("detail") or "?")) + ")"
+                   " -- the model cannot call anything, so it cannot run "
+                   "scripts either.`f\n")
+    else:
+        out.append("tools: not tested yet (the model has not been asked "
+                   "to call one)\n")
+    attached = False
+    with SUB_LOCK:
+        for sub in SUBSCRIPTIONS.values():
+            if sub.get("user_hash") == viewer:
+                attached = True
+                break
+    if attached:
+        out.append("sandbox client: attached (your client runs the code)\n")
+    else:
+        out.append("`F855sandbox client: NOT attached -- the sandbox runs on "
+                   "your own client, so the model cannot run code until the "
+                   "client is watching the guild.`f\n")
     out.append("-\n> Sessions\n")
     rows = _llm_session_list(viewer)
     sid = _llm_session_active(viewer)
@@ -3396,7 +3462,12 @@ def api_llm_sandbox_result(viewer, data, link_id):
             "trapped": bool(payload.get("trapped")),
             "error": str(payload.get("error") or "")[:400],
             "files": (payload.get("files") or [])[:200],
+            "client_version": str(payload.get("client_version") or "")[:32],
         }
+        cver = entry["result"].get("client_version")
+        if cver:
+            with LLM_STATE_LOCK:
+                LLM_CLIENT_VERS[viewer] = cver
         entry["event"].set()
     return {"ok": 1}
 

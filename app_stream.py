@@ -294,6 +294,14 @@ class StreamMixin:
                 result = {"ok": False, "stdout": "", "stderr": "",
                           "exit_code": -1, "trapped": False,
                           "error": str(e)[:400], "files": []}
+            # say which build ran it: a member whose client is old sees
+            # the version in the tool result and knows why a command is
+            # missing
+            try:
+                from kivy_client import APP_VERSION
+                result["client_version"] = APP_VERSION
+            except Exception:
+                pass
             try:
                 api = self.guild_api
                 if api:
