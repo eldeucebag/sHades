@@ -23,9 +23,19 @@
 
 /* ---- shims QuickJS does not have ------------------------------------- */
 var __timers = [];
-globalThis.setTimeout = function(fn, ms) { __timers.push(fn); return __timers.length; };
+/* the extra arguments matter: v86's scheduler calls
+ * setTimeout(tick => ..., t, tick) and the tick is passed that way */
+globalThis.setTimeout = function(fn, ms) {
+    var args = Array.prototype.slice.call(arguments, 2);
+    __timers.push(function() { fn.apply(null, args); });
+    return __timers.length;
+};
 globalThis.clearTimeout = function() {};
-globalThis.setInterval = function(fn, ms) { __timers.push(fn); return __timers.length; };
+globalThis.setInterval = function(fn, ms) {
+    var args = Array.prototype.slice.call(arguments, 2);
+    __timers.push(function() { fn.apply(null, args); });
+    return __timers.length;
+};
 globalThis.clearInterval = function() {};
 globalThis.requestAnimationFrame = function(fn) {
     __timers.push(function() { fn(0); });
@@ -33,8 +43,15 @@ globalThis.requestAnimationFrame = function(fn) {
 };
 globalThis.cancelAnimationFrame = function() {};
 globalThis.performance = { now: function() { return __host_now(); } };
-globalThis.setImmediate = function(fn) { __timers.push(fn); return 1; };
+globalThis.setImmediate = function(fn) {
+    var args = Array.prototype.slice.call(arguments, 1);
+    __timers.push(function() { fn.apply(null, args); });
+    return 1;
+};
 globalThis.clearImmediate = function() {};
+/* Node's alias for the global object: v86's scheduler calls
+ * global.setImmediate when it sees a process */
+globalThis.global = globalThis;
 globalThis.Date = Date || function() { return { getTime: function() { return __host_now(); } }; };
 
 /* v86 checks for a browser first and for node second; give it the
@@ -122,14 +139,22 @@ function pump(limit) {
 }
 
 /* WHERE THIS STANDS
- * The v86 runtime loads inside QuickJS and the machine starts, but the
- * guest does not advance yet: v86 schedules its work through a browser
- * or Node host, and neither is here. The Linux backend therefore still
- * refuses to run (client_linux.py fails closed) rather than pretend.
- * The next step is either to find v86's scheduling hook, or to run
- * v86's wasm core directly under wasmtime with a host-side port of its
- * Emscripten glue (much faster: the JavaScript emulator is ~16 s to
- * even evaluate inside QuickJS). */
+ * This route is a dead end, and the reason is worth keeping: v86's
+ * starter ALWAYS instantiates its WebAssembly core -- the emulator is
+ * created inside a WebAssembly.instantiate() promise
+ * (starter.js: "const emulator = this.v86 = new v86(...)"), and the
+ * pure-JavaScript emulator it used to have is gone. QuickJS has no
+ * WebAssembly, and a wasm module cannot be instantiated from inside
+ * another wasm module, so v86 cannot run inside QuickJS-in-wasm.
+ *
+ * The working route is to run v86's WASM CORE DIRECTLY under wasmtime
+ * and port the host side of its glue (the "env" imports the core
+ * expects -- memory access, the call/return helpers and the
+ * exception-handling calls) to Python. That is also far faster: the
+ * JavaScript bundle takes ~16 s just to evaluate inside QuickJS.
+ *
+ * Until that is done the Linux backend refuses to run (client_linux.py
+ * fails closed) rather than pretend. */
 
 /* ---- load v86 --------------------------------------------------------- */
 var v86src = __host_read_text("/v86.js");
@@ -198,7 +223,15 @@ function boot() {
     starter.add_listener("serial0-output-byte", onSerial);
     /* the starter does not run by itself -- the browser's main.js calls
      * run() after wiring the listeners */
-    starter.run();
+    try {
+        var pr = starter.run();
+        if (pr && pr.then) {
+            pr.then(function() { console.log("HARNESS: run resolved"); },
+                    function(e) { console.log("HARNESS: run rejected: " + e); });
+        }
+    } catch (e) {
+        console.log("HARNESS: run threw: " + e);
+    }
     started = true;
     console.log("HARNESS: machine started");
 }
