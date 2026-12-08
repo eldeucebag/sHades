@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "quickjs.h"
 
@@ -37,6 +38,55 @@ static JSValue js_read_file(JSContext *ctx, JSValueConst this_val,
     JSValue v = JS_NewArrayBuffer(ctx, buf, got, NULL, NULL, 0);
     free(buf);
     return v;
+}
+
+static JSValue js_read_text(JSContext *ctx, JSValueConst this_val,
+                            int argc, JSValueConst *argv) {
+    const char *path = JS_ToCString(ctx, argv[0]);
+    if (!path) return JS_EXCEPTION;
+    FILE *f = fopen(path, "rb");
+    JS_FreeCString(ctx, path);
+    if (!f) return JS_ThrowInternalError(ctx, "cannot open file");
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (size < 0) { fclose(f); return JS_ThrowInternalError(ctx, "bad file"); }
+    char *buf = (char *)malloc((size_t)size + 1);
+    if (!buf) { fclose(f); return JS_ThrowInternalError(ctx, "out of memory"); }
+    size_t got = fread(buf, 1, (size_t)size, f);
+    buf[got] = 0;
+    fclose(f);
+    JSValue v = JS_NewStringLen(ctx, buf, got);
+    free(buf);
+    return v;
+}
+
+static JSValue js_now(JSContext *ctx, JSValueConst this_val,
+                       int argc, JSValueConst *argv) {
+    /* wasi-libc has no clock(); clock_gettime is the portable one */
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return JS_NewInt64(ctx, 0);
+    }
+    return JS_NewInt64(ctx, (int64_t)ts.tv_sec * 1000 +
+                       (int64_t)(ts.tv_nsec / 1000000));
+}
+
+/* Drain the promise job queue: QuickJS does not run microtasks on its
+ * own, and v86's async plumbing needs them. */
+static JSValue js_pump_jobs(JSContext *ctx, JSValueConst this_val,
+                            int argc, JSValueConst *argv) {
+    JSRuntime *rt = JS_GetRuntime(ctx);
+    int n = 0;
+    while (JS_ExecutePendingJob(rt, &n) > 0) {
+        /* keep going */
+    }
+    return JS_NewInt32(ctx, n);
+}
+
+static JSValue js_noop(JSContext *ctx, JSValueConst this_val,
+                       int argc, JSValueConst *argv) {
+    return JS_UNDEFINED;
 }
 
 static JSValue js_write_file(JSContext *ctx, JSValueConst this_val,
@@ -97,8 +147,14 @@ int main(int argc, char **argv) {
     JSValue global = JS_GetGlobalObject(ctx);
     JS_SetPropertyStr(ctx, global, "__host_read_file",
                       JS_NewCFunction(ctx, js_read_file, "read_file", 1));
+    JS_SetPropertyStr(ctx, global, "__host_read_text",
+                      JS_NewCFunction(ctx, js_read_text, "read_text", 1));
     JS_SetPropertyStr(ctx, global, "__host_write_file",
                       JS_NewCFunction(ctx, js_write_file, "write_file", 2));
+    JS_SetPropertyStr(ctx, global, "__host_now",
+                      JS_NewCFunction(ctx, js_now, "now", 0));
+    JS_SetPropertyStr(ctx, global, "__host_pump_jobs",
+                      JS_NewCFunction(ctx, js_pump_jobs, "pump_jobs", 0));
     JS_SetPropertyStr(ctx, global, "__host_argv",
                       JS_NewCFunction(ctx, js_argv, "argv", 0));
     JS_SetPropertyStr(ctx, global, "__host_stdout",
@@ -107,14 +163,16 @@ int main(int argc, char **argv) {
     /* a minimal console: quickjs-libc normally provides it, but that file
      * wants termios.h, which WASI does not have */
     JSValue console = JS_NewObject(ctx);
-    JS_SetPropertyStr(ctx, console, "log",
-                      JS_NewCFunction(ctx, js_stdout, "log", 1));
-    JS_SetPropertyStr(ctx, console, "print",
-                      JS_NewCFunction(ctx, js_stdout, "print", 1));
-    JS_SetPropertyStr(ctx, console, "error",
-                      JS_NewCFunction(ctx, js_stdout, "error", 1));
-    JS_SetPropertyStr(ctx, console, "warn",
-                      JS_NewCFunction(ctx, js_stdout, "warn", 1));
+    const char *methods[] = {"log", "print", "error", "warn", "info",
+                             "debug", "trace", "dir"};
+    for (size_t i = 0; i < sizeof(methods) / sizeof(methods[0]); i++) {
+        JS_SetPropertyStr(ctx, console, methods[i],
+                          JS_NewCFunction(ctx, js_stdout, methods[i], 1));
+    }
+    /* console.assert only logs in a browser; v86 uses it for sanity
+     * checks, so keep it quiet */
+    JS_SetPropertyStr(ctx, console, "assert",
+                      JS_NewCFunction(ctx, js_noop, "assert", 2));
     JS_SetPropertyStr(ctx, global, "console", console);
 
     JSValue result = JS_Eval(ctx, code, got, script, JS_EVAL_TYPE_GLOBAL);
