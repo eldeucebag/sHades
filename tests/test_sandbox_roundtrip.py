@@ -118,6 +118,10 @@ def main():
 
     # ---- 4. no client attached -> a clean failure ------------------------
     sHades.SUBSCRIPTIONS = {}
+    # no live link either: an earlier step bound this client's link
+    # through the result API, and a CONNECTED client is a different
+    # fault with a different message (see 10z)
+    sHades.ONLINE_LINKS = {}
     events[:] = []
     out = sHades._llm_exec_tool(
         VIEWER, "sandbox_exec", json.dumps({"code": HELLO_WAT}), False)
@@ -326,6 +330,19 @@ def main():
         json.dumps({"cmd": "ls", "args": ["-l"]}), False))
     check("10b the command's output is the tool result",
           out.get("stdout") == "notes.txt\n", out)
+
+    # ---- 10z. the relay says WHY it cannot reach the client --------------
+    sHades.SUBSCRIPTIONS = {}
+    sHades.ONLINE_LINKS = {"L9": VIEWER}
+    try:
+        out = json.loads(sHades._llm_exec_tool(
+            VIEWER, "sandbox_exec",
+            json.dumps({"cmd": "ls", "args": []}), False))
+    finally:
+        sHades.ONLINE_LINKS = {}
+    check("10z a connected but unsubscribed client is named in the error",
+          "not watching any channel" in str(out.get("error", "")),
+          out)
 
     # ---- 11. the backend choice travels hub -> client -------------------
     events[:] = []

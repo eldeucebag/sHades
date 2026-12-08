@@ -336,15 +336,23 @@ def test_stream_lifecycle():
           ok and app.subscribe_calls[-1][0] == app._channels["lounge"],
           repr(app.subscribe_calls))
 
-    # 2. chat -> site: the slot is released (one subscription per link).
+    # 2. chat -> site: the subscription MOVES to the site channel.
+    #    v0.36.50: the client used to release the slot and stop
+    #    streaming, which left the hub with no subscription for the
+    #    member -- the harness sandbox relay reaches the client through
+    #    the guild stream, so the model could not run anything while
+    #    the AI chat page (a micron page) was open. The old chat
+    #    subscription is not left flowing either: subscribe replaces the
+    #    link's binding.
     app2 = _StreamApp(kinds={"s" + "0" * 31: "site"})
     app2._channels["sitech"] = "s" + "0" * 31
     app2._stream_cid = app2._channels["general"]
     app2._switch_channel("sitech")
-    tick_until(app2, lambda: app2.unsubscribed)
-    check("switch to a push-less kind releases the subscription",
-          app2.unsubscribed and app2._stream_cid is None,
-          (repr(app2.unsubscribed), repr(app2._stream_cid)))
+    ok2 = tick_until(app2, lambda: app2.subscribe_calls)
+    check("switch to a site channel keeps a subscription (the sandbox relay needs it)",
+          ok2 and app2.subscribe_calls[-1][0] == app2._channels["sitech"]
+          and app2._stream_cid == app2._channels["sitech"],
+          (repr(app2.subscribe_calls), repr(app2._stream_cid)))
 
     # A slow unsubscribe must finish before the next subscribe is sent.
     app_race = _StreamApp()

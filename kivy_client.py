@@ -39,7 +39,7 @@ import client_util
 # ---------------------------------------------------------------------------
 # P11 version bridge: the running build knows its own version.
 # ---------------------------------------------------------------------------
-APP_VERSION = "0.36.49"
+APP_VERSION = "0.36.50"
 
 # buildozer.spec, kivy_client.APP_VERSION and sHades.SERVER_VERSION must all
 # match (tests/test_update_meta.py keeps them in lockstep). On-device the
@@ -5522,7 +5522,16 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
         self._stream_cid = cid
         self._stream_cursor = None
         if kind == "site":
-            self._stream_cid = None
+            # v0.36.50: a site channel has no message timeline, but the
+            # client must STAY SUBSCRIBED. The harness sandbox is
+            # client-side and the hub reaches the client through the
+            # guild stream, so a client that unsubscribes on a micron
+            # page is unreachable: the hub reported "sandbox client: NOT
+            # attached" and the model could not run anything while the
+            # AI chat page was open. The subscription is harmless here
+            # -- a site channel carries no messages.
+            self._stream_cid = cid
+            self._stream_cursor = None
             self._start_streamer()
             self._open_site_channel(name, cid)
             return

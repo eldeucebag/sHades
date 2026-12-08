@@ -154,7 +154,7 @@ FIELD_ATTACHMENTS = LXMF.FIELD_FILE_ATTACHMENTS  # 0x05 — envelope ours (plan 
 
 # P11 version bridge: the server knows its own version. Lockstep with
 # buildozer.spec and kivy_client.APP_VERSION (tests/test_update_meta.py).
-SERVER_VERSION = "0.36.49"
+SERVER_VERSION = "0.36.50"
 
 # ----------------------------------------------------------------------------------
 # Database
@@ -2039,10 +2039,11 @@ class _LLMToolsUnsupported(Exception):
     """The endpoint refused a request that carried tools (HTTP 400/404/422)."""
 
 
-# the first client build that can run the harness sandbox (the sandbox
-# landed client-side in v0.36.42); an older client never answers the
-# hub's relay, so the model gets no code executed
-SANDBOX_MIN_CLIENT_VERSION = "0.36.42"
+# the first client build that can run the harness sandbox FROM the AI
+# chat page: the sandbox landed client-side in v0.36.42, but a client
+# that unsubscribed from the guild stream on a micron site channel was
+# unreachable, and that stopped at v0.36.50
+SANDBOX_MIN_CLIENT_VERSION = "0.36.50"
 
 LLM_CLIENT_VERS = {}   # viewer -> the build of the client that last ran
 """the member's sandbox. A member whose client is old sees the version in
@@ -2326,6 +2327,18 @@ def _llm_sandbox_request(viewer, code, lang="wat", cmd="", args=None,
     if not cid:
         with LLM_SANDBOX_LOCK:
             LLM_SANDBOX_REQS.pop(req_id, None)
+        try:
+            with ONLINE_LINKS_LOCK:
+                linked = any(uh == viewer for uh in ONLINE_LINKS.values())
+        except Exception:
+            linked = False
+        if linked:
+            return {"ok": False,
+                    "error": "this member's client is connected to the guild "
+                             "but is not watching any channel, so the "
+                             "sandbox cannot reach it -- the client must "
+                             "stay subscribed to the guild stream (client "
+                             "build %s or newer)" % SANDBOX_MIN_CLIENT_VERSION}
         return {"ok": False,
                 "error": "no client is attached for this member -- the "
                          "sandbox runs on the client, so the model cannot "
@@ -2530,6 +2543,7 @@ def page_llm_status(path, data, request_id, link_id, remote_identity,
         out.append("tools: not tested yet (the model has not been asked "
                    "to call one)\n")
     attached = False
+    linked = False
     try:
         # a copy, not the lock: the page must not wait on the stream
         for sub in list(SUBSCRIPTIONS.values()):
@@ -2538,8 +2552,23 @@ def page_llm_status(path, data, request_id, link_id, remote_identity,
                 break
     except Exception:
         pass
+    try:
+        # a live link is not the same as a subscription: the sandbox
+        # relay reaches the client through the guild stream, so a client
+        # that is connected but not watching a channel is still
+        # unreachable -- and the member must be told WHICH it is
+        with ONLINE_LINKS_LOCK:
+            linked = any(uh == viewer for uh in ONLINE_LINKS.values())
+    except Exception:
+        pass
     if attached:
         out.append("sandbox client: attached (your client runs the code)\n")
+    elif linked:
+        out.append("`F855sandbox client: connected but NOT subscribed -- "
+                   "your client is linked to the guild but is not watching "
+                   "a channel, so the sandbox cannot reach it. Client build "
+                   + SANDBOX_MIN_CLIENT_VERSION + " or newer stays "
+                   "subscribed on a micron page.`f\n")
     else:
         out.append("`F855sandbox client: NOT attached -- the sandbox runs on "
                    "your own client, so the model cannot run code until the "

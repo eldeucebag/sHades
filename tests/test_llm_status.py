@@ -104,6 +104,23 @@ def main():
           sHades.SANDBOX_MIN_CLIENT_VERSION in page,
           sHades.SANDBOX_MIN_CLIENT_VERSION)
 
+    # a client that is connected but not watching a channel is a
+    # different fault from an absent one, and the member must be told
+    # which: the sandbox relay reaches the client through the guild
+    # stream, so an unsubscribed client cannot run anything
+    sHades.SUBSCRIPTIONS.clear()
+    sHades.ONLINE_LINKS.clear()
+    sHades.ONLINE_LINKS["link-" + "0" * 8] = VIEWER
+    try:
+        connected = status(VIEWER)
+    finally:
+        sHades.ONLINE_LINKS.clear()
+    check("a connected but unsubscribed client is reported as such",
+          "connected but NOT subscribed" in connected, connected[-300:])
+    check("the report names the client build that stays subscribed",
+          sHades.SANDBOX_MIN_CLIENT_VERSION in connected,
+          sHades.SANDBOX_MIN_CLIENT_VERSION)
+
     print("harness status: %d checks, %d failed" % (len(PASS) + len(FAIL),
                                                     len(FAIL)))
     sys.exit(1 if FAIL else 0)
