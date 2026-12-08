@@ -2166,6 +2166,14 @@ def page_llm_status(path, data, request_id, link_id, remote_identity,
                    % int(rows["n"] if rows else 0))
     except Exception:
         out.append("your transcript: unavailable\n")
+    out.append("-\n> Sandbox\n")
+    out.append("runs on YOUR client (a WASI box); the hub only relays the "
+               "model's calls -- it never runs the code\n")
+    out.append("commands: `ls` `cat` `head` `tail` `wc` `grep` `sed` "
+               "`find` `mkdir` `rm` `cp` `mv` `touch` `du` `df` `echo` "
+               "`pwd` `env` `date` `uname` `whoami` `which` `sh -c`\n")
+    out.append("the working directory persists between calls, so the model "
+               "can build up files\n")
     out.append("-\n")
     out.append("`[Back to the chat`:/page/SHades/llm.mu]  "
                "`[Channels`:/page/index.mu]\n")
