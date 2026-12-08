@@ -1647,7 +1647,9 @@ Backends: the sandbox has two, and you choose per call with backend:
   userland) for when you need ordinary Linux tools. It is much slower and
   its disk can be kept between calls (persistence) or reset each time.
   Use it for package managers, compilers and anything else the toolbox
-  does not have.
+  does not have. It only works on a client that has the Linux runtime
+  installed: if a linux call reports the backend is not ready, that
+  member's client does not have it -- fall back to wasi and say so.
 
 Never tell the member that a script has to be compiled to WebAssembly, and
 never ask them to copy anything into the sandbox themselves: write the file

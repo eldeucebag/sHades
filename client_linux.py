@@ -59,9 +59,10 @@ class LinuxSandbox:
         """Where the runtime pieces live (the client ships them; the image
         is fetched once and cached here)."""
         here = os.path.dirname(os.path.abspath(__file__))
+        assets = os.path.join(here, "assets", "wasi")
         return {
-            "quickjs": os.path.join(here, "assets", "quickjs.wasm"),
-            "v86": os.path.join(here, "assets", "v86.js"),
+            "quickjs": os.path.join(assets, "quickjs.wasm"),
+            "v86": os.path.join(assets, "v86.js"),
             "image": self.image,
             "disk": self.disk,
         }
@@ -69,19 +70,23 @@ class LinuxSandbox:
     def ready(self):
         """What is present, and what is missing."""
         p = self.pieces()
-        missing = [k for k, path in p.items()
-                   if k in ("quickjs", "v86") and not os.path.isfile(path)]
+        missing = []
+        for key in ("quickjs", "v86"):
+            if not os.path.isfile(p[key]):
+                missing.append(key)
         if not os.path.isfile(p["image"]):
             missing.append("image")
         return missing
 
     def require(self):
+        """Raise unless this client can actually run the Linux backend."""
         missing = self.ready()
         if missing:
             raise LinuxSandboxError(
-                "the Linux sandbox is missing: %s -- the image and the "
-                "runtime pieces are fetched from the guild hub"
-                % ", ".join(missing))
+                "the Linux sandbox is not ready on this client (missing: %s). "
+                "The runtime pieces ship with the client; the Linux image "
+                "is fetched from the guild hub. Use backend 'wasi' until "
+                "the image is here." % ", ".join(missing))
 
     # -- running -----------------------------------------------------------
     def run_command(self, cmd, args=None, timeout_s=None):

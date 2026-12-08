@@ -88,7 +88,12 @@ int main(int argc, char **argv) {
     fclose(f);
 
     JSRuntime *rt = JS_NewRuntime();
+    /* QuickJS's parser recurses; the default 256 KB budget is more than
+     * the wasm stack can take, so give the engine a matching limit. */
+    JS_SetMaxStackSize(rt, (size_t)(1024 * 1024));
+    printf("QJS: runtime\n"); fflush(stdout);
     JSContext *ctx = JS_NewContext(rt);
+    printf("QJS: context\n"); fflush(stdout);
     JSValue global = JS_GetGlobalObject(ctx);
     JS_SetPropertyStr(ctx, global, "__host_read_file",
                       JS_NewCFunction(ctx, js_read_file, "read_file", 1));
@@ -99,21 +104,37 @@ int main(int argc, char **argv) {
     JS_SetPropertyStr(ctx, global, "__host_stdout",
                       JS_NewCFunction(ctx, js_stdout, "stdout", 1));
 
+    /* a minimal console: quickjs-libc normally provides it, but that file
+     * wants termios.h, which WASI does not have */
+    JSValue console = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, console, "log",
+                      JS_NewCFunction(ctx, js_stdout, "log", 1));
+    JS_SetPropertyStr(ctx, console, "print",
+                      JS_NewCFunction(ctx, js_stdout, "print", 1));
+    JS_SetPropertyStr(ctx, console, "error",
+                      JS_NewCFunction(ctx, js_stdout, "error", 1));
+    JS_SetPropertyStr(ctx, console, "warn",
+                      JS_NewCFunction(ctx, js_stdout, "warn", 1));
+    JS_SetPropertyStr(ctx, global, "console", console);
+
     JSValue result = JS_Eval(ctx, code, got, script, JS_EVAL_TYPE_GLOBAL);
     int rc = 0;
     if (JS_IsException(result)) {
         JSValue err = JS_GetException(ctx);
         const char *msg = JS_ToCString(ctx, err);
         if (msg) {
-            fprintf(stderr, "quickjs host: %s\n", msg);
+            printf("quickjs host: %s\n", msg);
+            fflush(stdout);
             JS_FreeCString(ctx, msg);
         }
         rc = 1;
     }
     JS_FreeValue(ctx, result);
     JS_FreeValue(ctx, global);
-    JS_FreeContext(ctx);
-    JS_FreeRuntime(rt);
+    fflush(stdout);
+    /* QuickJS's teardown asserts that no objects are left; the emulated
+     * machine and its listeners are still alive here, and the process is
+     * about to exit anyway -- so the runtime is deliberately not freed. */
     free(code);
     return rc;
 }

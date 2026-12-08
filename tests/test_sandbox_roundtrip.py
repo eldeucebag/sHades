@@ -282,6 +282,22 @@ def main():
     except Exception as e:
         check("9v an unknown backend is refused", "unknown sandbox backend" in str(e), e)
 
+    # ---- 9w. the Linux backend fails closed until it is ready -----------
+    from client_linux import LinuxSandbox, LinuxSandboxError
+    lbox = LinuxSandbox(root)
+    missing = lbox.ready()
+    check("9w the Linux backend reports what it is missing",
+          isinstance(missing, list), missing)
+    if missing:
+        try:
+            lbox.run_command("uname")
+            check("9x the Linux backend refuses while it is not ready", False)
+        except LinuxSandboxError as e:
+            check("9x the Linux backend refuses while it is not ready",
+                  "not ready" in str(e), str(e))
+    else:
+        check("9x the Linux backend refuses while it is not ready", True)
+
     # ---- 10. the hub relays a command request ---------------------------
     events[:] = []
     sHades.SUBSCRIPTIONS = {"L1": {"channel": CID, "user_hash": VIEWER,
