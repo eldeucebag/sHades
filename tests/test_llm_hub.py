@@ -367,6 +367,17 @@ def main():
     check("every page link uses the canonical path the hub serves",
           not bad_links, bad_links[:6])
 
+    # RNS dispatches on the handler's signature arity: it inspects
+    # len(parameters) and calls the handler with 5 or 6 positional args.
+    # A handler with any other arity is NEVER called and the request
+    # gets no response at all.
+    import inspect as _inspect
+    bad_arity = [(p, len(_inspect.signature(fn).parameters))
+                 for p, fn in sHades.PAGE_ROUTES.items()
+                 if len(_inspect.signature(fn).parameters) not in (5, 6)]
+    check("every page handler has the arity RNS dispatches on",
+          not bad_arity, bad_arity[:6])
+
     cap = "/page/SHades/llm_status.mu"
     low = "/page/sHades/llm_status.mu"
     check("the status page answers under either case",

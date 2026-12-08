@@ -864,9 +864,17 @@ def route(path):
     the log keeps the traceback.
     """
     def deco(fn):
-        def guarded(*args, **kwargs):
+        # RNS dispatches on the handler's SIGNATURE ARITY: it inspects
+        # len(parameters) and calls the handler with 5 or 6 positional
+        # args. A wrapper with *args/**kwargs has 2 parameters, so RNS
+        # calls neither branch and sends NO response at all -- every page
+        # silently vanishes. The wrapper must therefore carry the same
+        # six-argument signature as the page handlers.
+        def guarded(path, data, request_id, link_id, remote_identity,
+                    requested_at):
             try:
-                return fn(*args, **kwargs)
+                return fn(path, data, request_id, link_id, remote_identity,
+                          requested_at)
             except Exception as e:
                 RNS.log("page %s failed: %r" % (path, e), RNS.LOG_ERROR)
                 try:
