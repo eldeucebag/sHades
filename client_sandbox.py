@@ -24,6 +24,7 @@ import base64
 import os
 import re
 import shutil
+import threading as _threading
 
 try:
     from wasmtime import Config, Engine, Linker, Module, Store, WasiConfig
@@ -39,6 +40,32 @@ DEFAULT_FUEL = 50_000_000        # generous for a shell-ish workload
 DEFAULT_EPOCH_TICKS = 100        # 100 x 100 ms = 10 s wall clock per run
 DEFAULT_MEMORY_CAP = 256 * 1024 * 1024
 MAX_OUTPUT = 64 * 1024           # stdout/stderr kept per run
+
+
+class _EpochTicker:
+    """Advance a wasmtime engine's epoch every 100 ms.
+
+    Wasmtime's epoch deadline only trips when the host calls
+    ``engine.increment_epoch()``; without a ticker the configured epoch
+    deadline never fires and only fuel and the memory cap bound a run.
+    One ticker per Engine, daemon thread, stopped on ``stop()``."""
+
+    def __init__(self, engine, period_s=0.1):
+        self._engine = engine
+        self._period_s = period_s
+        self._stop = _threading.Event()
+        self._thread = _threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def _loop(self):
+        while not self._stop.wait(self._period_s):
+            try:
+                self._engine.increment_epoch()
+            except Exception:
+                return
+
+    def stop(self):
+        self._stop.set()
 
 
 class SandboxError(Exception):
@@ -103,6 +130,7 @@ class ClientSandbox:
         cfg.consume_fuel = True
         cfg.epoch_interruption = True
         self.engine = Engine(cfg)
+        self._ticker = _EpochTicker(self.engine)   # makes the deadline real
         self._linux = None
 
     def set_backend(self, backend):
@@ -324,6 +352,10 @@ class ClientSandbox:
 
     def close(self):
         """Wipe the sandbox (the member asked for a clean box)."""
+        try:
+            self._ticker.stop()
+        except Exception:
+            pass
         shutil.rmtree(self.root, ignore_errors=True)
 
 

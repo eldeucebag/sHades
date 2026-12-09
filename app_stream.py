@@ -26,6 +26,25 @@ except Exception as _e:  # pragma: no cover - Kivy missing at import time
     _KIVY_IMPORT_ERROR = _e
 
 
+def sandbox_exec_targets_me(data, my_hash):
+    """Is this sandbox_exec addressed to THIS member?
+
+    v0.36.51: the hub attaches ``target`` (the requester's
+    user hash) to every sandbox_exec it relays. A targeted event for
+    someone else's hash must not execute here -- before, every client
+    watching the request's channel ran the model's code in its own box.
+    An event WITHOUT a target comes from an older hub: legacy behavior
+    applies (the answer endpoint only accepts the addressed member's
+    answer, so this stays correct against the old fan-out)."""
+    target = data.get("target") if isinstance(data, dict) else None
+    if target is None:
+        return True
+    try:
+        return str(target).strip().lower() == str(my_hash or "").strip().lower()
+    except Exception:
+        return False
+
+
 class StreamMixin:
     """Live stream/polling/term: streamer, keepalive, frames, presence, update cycle."""
 
@@ -270,6 +289,10 @@ class StreamMixin:
         client sandbox and answer the hub. The run happens on a worker
         (wasmtime stores are not thread-safe); the answer goes back over
         the guild API."""
+        if not sandbox_exec_targets_me(data, getattr(self, "my_hash", None)):
+            # the hub addresses the request to one member (v0.36.51);
+            # a request for someone else must never execute here
+            return
         req_id = str(data.get("req_id") or "")
         code = data.get("code") or ""
         lang = data.get("lang") or "wat"

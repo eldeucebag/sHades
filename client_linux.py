@@ -30,6 +30,8 @@ try:
 except (ImportError, OSError):  # pragma: no cover
     HAVE_WASMTIME = False
 
+from client_sandbox import _EpochTicker   # noqa: E402 - makes deadlines real
+
 
 class LinuxSandboxError(Exception):
     """The Linux sandbox could not start."""
@@ -105,7 +107,14 @@ class LinuxSandbox:
         self.require()
         timeout_s = timeout_s or self.timeout_s
         p = self.pieces()
+        # the command reaches the guest through /cmd.txt: the preopen root
+        # is the guest's "/", and the harness script reads the file between
+        # output markers. (v0.36.50 built `line` and never delivered it.)
+        cmd_path = os.path.join(self.root, "cmd.txt")
+        with open(cmd_path, "w", encoding="utf-8") as f:
+            f.write((line or "").strip() + "\n")
         engine = Engine(_config())
+        ticker = _EpochTicker(engine)   # makes the deadline real
         wasi = WasiConfig()
         wasi.preopen_dir(self.root, "/")
         wasi.stdin_file = os.devnull
@@ -140,6 +149,12 @@ class LinuxSandbox:
             else:
                 trapped = True
                 error = msg[:400]
+        finally:
+            ticker.stop()
+            try:
+                os.remove(cmd_path)
+            except OSError:
+                pass
         stdout = _read(os.path.join(self.root, ".linux.out"))
         stderr = _read(os.path.join(self.root, ".linux.err"))
         return {"ok": not trapped,

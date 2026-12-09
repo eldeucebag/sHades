@@ -104,8 +104,11 @@ site read and the manifest from a dedicated endpoint,
 `/api/v1/site/applet_manifest` — the hub signs the manifest's declared
 capabilities for THIS viewer (scope: the wasm path) and returns them
 inline. A manifest with no registered capability comes back UNSIGNED, and
-the client refuses the applet. The client verifies the grant against the
-verification secret it fetched from `/api/v1/applets/key`, hash-checks the
+the client refuses the applet. The grant arrives hub-signed over the
+authenticated guild API; since v0.36.51 the client verifies its
+STRUCTURE (scope, viewer binding, expiry, registered capabilities —
+`applet_grants.read_grant`) and no secret is distributed for
+verification. The client hash-checks the
 bytes against the manifest, and runs the applet locally; the server never
 executes page code. The manifest file sits beside the module:
 `foo.wasm` -> `foo.applet.json`.
@@ -137,9 +140,14 @@ The reserved imports bind under TWO gates, both required:
    `v1.<b64url(payload)>.<hex hmac-sha256>` over the payload
    `{p: page, v: viewer, c: sorted caps, x: expiry, n: nonce}` with a
    secret in `server_config` (`applet_grant_secret`, generated once at
-   boot, persisted across restarts). Clients receive the VERIFICATION
-   secret through the authenticated guild API (`/api/v1/applets/key`) —
-   never from page content — so a hostile page cannot mint a grant:
+   boot, persisted across restarts). The secret is hub-side ONLY since
+   v0.36.51 (earlier builds served it at `/api/v1/applets/key` for
+   client-side verification; HMAC is symmetric, so a distributed verify
+   key equals a distributed mint key). The client verifies the grant
+   STRUCTURALLY (`read_grant`: page scope, viewer binding, expiry,
+   registered capabilities) — page bytes cannot mint a grant, and page
+   bytes never carry one: the manifest arrives over the authenticated
+   guild API.
    `sign_manifest()` attaches the token and filters declared capabilities
    to the registry (`get_state`, `set_state`, `fetch_page`); the manifest's
    hash/size/budget fields are untouched.
