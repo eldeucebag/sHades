@@ -391,6 +391,62 @@ def main():
             ("linux", "the prompt names the linux backend")):
         check("12 " + label, needle in prompt, needle)
 
+    # ---- 13. the sandbox's output is piped into the harness thread -----
+    # the sandbox runs on the client, so its stdout has to come back
+    # over the wire to be visible at all: without this a stuck run is
+    # silent and "it hangs" looks the same as "it never arrived"
+    sHades.SUBSCRIPTIONS = {"L1": {"channel": CID, "user_hash": VIEWER,
+                                   "cursor": 0}}
+    sHades.ONLINE_LINKS = {"L1": VIEWER}
+    with sHades.LLM_STATE_LOCK:
+        sHades.LLM_STATE[VIEWER] = sHades._llm_state_default()
+
+    events[:] = []
+
+    def fake_client_progress():
+        deadline = time.time() + 5
+        while time.time() < deadline and not events:
+            time.sleep(0.01)
+        if not events:
+            return
+        cid, kind, data = events[0]
+        # the client streams its progress while the run is going
+        sHades.API_ROUTES["/api/v1/llm/sandbox_progress"](
+            "/api/v1/llm/sandbox_progress",
+            {"req_id": data["req_id"],
+             "text": "running on the client: ls -l", "phase": "start"},
+            "req-1", "L1", VIEWER, None)
+        sHades.API_ROUTES["/api/v1/llm/sandbox_progress"](
+            "/api/v1/llm/sandbox_progress",
+            {"req_id": data["req_id"],
+             "text": "notes.txt\nreadme.md", "phase": "stdout"},
+            "req-1", "L1", VIEWER, None)
+        sHades.API_ROUTES["/api/v1/llm/sandbox_result"](
+            "/api/v1/llm/sandbox_result",
+            {"req_id": data["req_id"],
+             "result": {"ok": True, "stdout": "notes.txt\nreadme.md",
+                        "stderr": "", "exit_code": 0, "trapped": False,
+                        "error": "", "files": []}},
+            "req-1", "L1", VIEWER, None)
+
+    threading.Thread(target=fake_client_progress, daemon=True).start()
+    out = json.loads(sHades._llm_exec_tool(
+        VIEWER, "sandbox_exec",
+        json.dumps({"cmd": "ls", "args": ["-l"]}), False))
+    check("13a the tool result still carries the output",
+          out.get("stdout") == "notes.txt\nreadme.md", out)
+    with sHades.LLM_STATE_LOCK:
+        draft = sHades.LLM_STATE[VIEWER].get("draft") or ""
+        notes = list(sHades.LLM_STATE[VIEWER].get("notes") or [])
+    check("13b the sandbox's stdout lands in the live harness thread",
+          "notes.txt" in draft, draft[-200:])
+    check("13c the run's start is visible too",
+          "running on the client" in draft, draft[-200:])
+    check("13d the notes are kept for the thread's save",
+          any("notes.txt" in (n.get("content") or "") for n in notes),
+          notes[-2:])
+    sHades.ONLINE_LINKS = {}
+
     print("sandbox round trip: %d checks, %d failed" % (len(PASS) + len(FAIL),
                                                         len(FAIL)))
     sys.exit(1 if FAIL else 0)

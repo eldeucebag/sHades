@@ -461,6 +461,13 @@ class GuildAPI:
         return self._request_json("/api/v1/site/applet_manifest",
                                   {"channel": channel, "path": path})
 
+    def llm_sandbox_progress(self, req_id, text, phase="log"):
+        """Stream one line of the sandbox's output to the hub, so it
+        lands in the harness thread while the run is going."""
+        return self._request_json("/api/v1/llm/sandbox_progress",
+                                  {"req_id": req_id, "text": text,
+                                   "phase": phase})
+
     def llm_sandbox_result(self, req_id, result):
         """Answer a sandbox_exec request: the harness's sandbox runs on
         THIS client, so the answer travels back to the hub."""

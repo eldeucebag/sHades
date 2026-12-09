@@ -154,7 +154,7 @@ FIELD_ATTACHMENTS = LXMF.FIELD_FILE_ATTACHMENTS  # 0x05 — envelope ours (plan 
 
 # P11 version bridge: the server knows its own version. Lockstep with
 # buildozer.spec and kivy_client.APP_VERSION (tests/test_update_meta.py).
-SERVER_VERSION = "0.36.50"
+SERVER_VERSION = "0.36.51"
 
 # ----------------------------------------------------------------------------------
 # Database
@@ -1432,7 +1432,8 @@ LLM_NAME_RE = re.compile(r"^[a-zA-Z0-9_\-]{1,48}$")
 
 
 def _llm_state_default():
-    return {"draft": "", "busy": False, "cancel": False, "error": ""}
+    return {"draft": "", "busy": False, "cancel": False, "error": "",
+            "notes": []}
 
 LLM_UNCONFIGURED = ("`F855`!model not configured!`\n"
                     "cAn admin must set the endpoint on this page's"
@@ -2234,6 +2235,16 @@ def _llm_generate(viewer, sid=None):
                                  "content": result})
         else:
             reply = (content or "") + "\n\n[tool iteration cap reached]"
+        # the sandbox's output arrived while this turn ran: keep it in
+        # the thread the member reads (and in the model's context -- the
+        # model should see what its command printed)
+        with LLM_STATE_LOCK:
+            state = LLM_STATE.get(viewer)
+            notes = list(state.get("notes") or []) if state else []
+            if state is not None:
+                state["notes"] = []
+        for note in notes:
+            thread["turns"].append(note)
         thread["turns"].append({"role": "assistant", "content": reply,
                                 "ts": now()})
         _llm_thread_save(viewer, thread, sid)
@@ -2347,7 +2358,17 @@ def _llm_sandbox_request(viewer, code, lang="wat", cmd="", args=None,
                 {"req_id": req_id, "code": code, "lang": lang,
                  "cmd": cmd or "", "args": list(args or []),
                  "backend": backend or ""})
+    RNS.log("sandbox request %s sent to %s (cmd=%s)"
+            % (req_id[:8], viewer[:12], cmd or "program"), RNS.LOG_NOTICE)
+    # the member sees the request leave for the client, so "sent but
+    # never started" is distinguishable from "never arrived"
+    _llm_sandbox_note(viewer, req_id,
+                      "sent to your client: " + (cmd or "a program"),
+                      "sent")
+    started = time.time()
     answered = done.wait(LLM_SANDBOX_TIMEOUT_S)
+    RNS.log("sandbox request %s answered=%s after %.1fs"
+            % (req_id[:8], answered, time.time() - started), RNS.LOG_NOTICE)
     with LLM_SANDBOX_LOCK:
         entry = LLM_SANDBOX_REQS.pop(req_id, None)
     if not answered or not entry or entry.get("result") is None:
@@ -3532,6 +3553,52 @@ def api_applets_key(viewer, data):
     it ships."""
     return msgpack.packb({"ok": 1,
                           "secret": _cfg_get("applet_grant_secret")})
+
+def _llm_sandbox_note(viewer, req_id, text, phase="log"):
+    """Land one line of the CLIENT-side sandbox's output in the harness
+    thread.
+
+    The sandbox runs on the member's client, so its output has to come
+    back over the wire to be visible at all. Without this a stuck run
+    is silent: the model waits, the member waits, and nothing says
+    whether the request ever reached the client. The line goes to the
+    live draft (visible at once in the chat), to the shared state (so
+    the turn's thread save keeps it) and to the durable transcript.
+    """
+    text = str(text or "").strip()
+    if not text:
+        return
+    stamp = now()
+    line = "[sandbox %s] %s" % (phase, text)
+    with LLM_STATE_LOCK:
+        state = LLM_STATE.get(viewer)
+        if state is not None:
+            state["draft"] += "\n" + line
+            notes = state.setdefault("notes", [])
+            notes.append({"role": "user", "content": line[:4000],
+                          "ts": stamp})
+    try:
+        _llm_turn_persist(viewer, "tool", line[:20000], stamp)
+    except Exception as e:
+        RNS.log("sandbox note persist failed: %r" % (e,), RNS.LOG_DEBUG)
+    RNS.log("sandbox %s (%s): %s" % (phase, req_id[:8], text[:200]),
+            RNS.LOG_DEBUG)
+
+
+@api_route("/api/v1/llm/sandbox_progress")
+@wrap_json_api
+def api_llm_sandbox_progress(viewer, data, link_id):
+    """The client streams the sandbox's output while it runs."""
+    req_id = str(data.get("req_id") or "")
+    text = str(data.get("text") or "")[:8000]
+    phase = str(data.get("phase") or "log")[:16]
+    with LLM_SANDBOX_LOCK:
+        entry = LLM_SANDBOX_REQS.get(req_id)
+        if not entry or entry.get("viewer") != viewer:
+            return {"ok": 0, "error": "unknown sandbox request", "code": 404}
+    _llm_sandbox_note(viewer, req_id, text, phase)
+    return {"ok": 1}
+
 
 @api_route("/api/v1/llm/sandbox_result")
 @wrap_json_api

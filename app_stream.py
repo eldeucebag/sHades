@@ -280,6 +280,25 @@ class StreamMixin:
             return
 
         def work():
+            api = self.guild_api
+
+            def note(text, phase="log"):
+                """Stream a line back to the hub: it lands in the
+                harness thread, so a stuck run is visible instead of
+                silent."""
+                try:
+                    if api is not None:
+                        api.llm_sandbox_progress(req_id, text, phase)
+                except Exception as e:
+                    print("sandbox progress failed:", repr(e))
+
+            what = cmd or ("%s program" % (lang or "wasm"))
+            if cmd:
+                what = " ".join([cmd] + [str(a) for a in (cmd_args or [])])
+            # first: prove the request reached the client and the run
+            # started -- otherwise "it hangs" and "it never arrived"
+            # look the same from the chat
+            note("running on the client: " + what, "start")
             try:
                 box = self._harness_sandbox()
                 if backend:
@@ -294,6 +313,18 @@ class StreamMixin:
                 result = {"ok": False, "stdout": "", "stderr": "",
                           "exit_code": -1, "trapped": False,
                           "error": str(e)[:400], "files": []}
+                note("failed: " + str(e)[:300], "error")
+            # then: the sandbox's own output, verbatim
+            out = str(result.get("stdout") or "")
+            err = str(result.get("stderr") or "")
+            if out:
+                note(out[:8000], "stdout")
+            if err:
+                note(err[:4000], "stderr")
+            note("exit=%s trapped=%s%s" % (
+                result.get("exit_code"), result.get("trapped"),
+                (" error=" + str(result.get("error"))[:200])
+                if result.get("error") else ""), "end")
             # say which build ran it: a member whose client is old sees
             # the version in the tool result and knows why a command is
             # missing
@@ -303,8 +334,7 @@ class StreamMixin:
             except Exception:
                 pass
             try:
-                api = self.guild_api
-                if api:
+                if api is not None:
                     api.llm_sandbox_result(req_id, result)
             except Exception as e:
                 print("sandbox answer failed:", repr(e))
