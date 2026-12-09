@@ -461,6 +461,11 @@ class GuildAPI:
         return self._request_json("/api/v1/site/applet_manifest",
                                   {"channel": channel, "path": path})
 
+    def llm_sandbox_pull(self, req_id):
+        """Pull a sandbox request that did not fit in the push frame."""
+        return self._request_json("/api/v1/llm/sandbox_pull",
+                                  {"req_id": req_id})
+
     def llm_sandbox_progress(self, req_id, text, phase="log"):
         """Stream one line of the sandbox's output to the hub, so it
         lands in the harness thread while the run is going."""

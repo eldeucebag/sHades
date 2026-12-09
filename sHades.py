@@ -154,7 +154,7 @@ FIELD_ATTACHMENTS = LXMF.FIELD_FILE_ATTACHMENTS  # 0x05 — envelope ours (plan 
 
 # P11 version bridge: the server knows its own version. Lockstep with
 # buildozer.spec and kivy_client.APP_VERSION (tests/test_update_meta.py).
-SERVER_VERSION = "0.36.51"
+SERVER_VERSION = "0.36.52"
 
 # ----------------------------------------------------------------------------------
 # Database
@@ -2328,7 +2328,11 @@ def _llm_sandbox_request(viewer, code, lang="wat", cmd="", args=None,
     done = threading.Event()
     with LLM_SANDBOX_LOCK:
         LLM_SANDBOX_REQS[req_id] = {"viewer": viewer, "event": done,
-                                    "result": None}
+                                    "result": None,
+                                    "req": {"req_id": req_id, "code": code,
+                                            "lang": lang, "cmd": cmd or "",
+                                            "args": list(args or []),
+                                            "backend": backend or ""}}
     cid = None
     with SUB_LOCK:
         for sub in SUBSCRIPTIONS.values():
@@ -3369,11 +3373,35 @@ def _push_stream(cid):
         # now N on this channel"; the client delta-fetches immediately.
         # Bounded by construction: k + cid + seq + reset + a typing
         # snapshot capped at eight identities always packs under MTU.
+        # The ticket carries REFERENCES, never bodies -- a message row
+        # blew the 500-byte link MTU. A sandbox_exec request is a
+        # different animal: the client is PUSH-ONLY (its 45 s tick is a
+        # zero-wait poll that only touches the subscription), so an event
+        # that is not in the frame is never seen at all. The sandbox
+        # request was therefore never delivered and the hub waited out
+        # its full timeout -- the "it hangs" symptom. So the frame
+        # carries the sandbox request itself, while it fits; the client
+        # pulls it over the request path when it does not.
+        sandbox_events = [ev for ev in events
+                          if ev.get("kind") == "sandbox_exec"]
         frame = {"k": "stream", "channel": cid, "seq": head,
                  "reset": reset, "ticket": True,
                  "typing": _typing_snapshot(cid)[:8]}
+        if sandbox_events:
+            frame["events"] = sandbox_events
+            pending = [str(ev.get("data", {}).get("req_id") or "")
+                       for ev in sandbox_events]
+            frame["sandbox"] = pending[0]
         out_cursor = cursor
         packed = msgpack.packb(frame, raw=False)
+        if len(packed) > 480 and "events" in frame:
+            # too big for the link MTU: keep the ticket, drop the bodies
+            # and let the client pull the request over the request path
+            # (which has no MTU ceiling)
+            frame.pop("events", None)
+            frame["sandbox"] = str(sandbox_events[0]
+                                   .get("data", {}).get("req_id") or "")
+            packed = msgpack.packb(frame, raw=False)
         sent = False
         for link in list(RNS.Transport.active_links):
             if link.link_id == lid and link.status == RNS.Link.ACTIVE:
@@ -3583,6 +3611,22 @@ def _llm_sandbox_note(viewer, req_id, text, phase="log"):
         RNS.log("sandbox note persist failed: %r" % (e,), RNS.LOG_DEBUG)
     RNS.log("sandbox %s (%s): %s" % (phase, req_id[:8], text[:200]),
             RNS.LOG_DEBUG)
+
+
+@api_route("/api/v1/llm/sandbox_pull")
+@wrap_json_api
+def api_llm_sandbox_pull(viewer, data, link_id):
+    """The client pulls a sandbox request that did not fit in the push
+    frame. The push lane rides a 500-byte link MTU, so a request with a
+    program in it cannot travel that way; the request path has no such
+    ceiling. Only the member who issued the request may pull it."""
+    req_id = str(data.get("req_id") or "")
+    with LLM_SANDBOX_LOCK:
+        entry = LLM_SANDBOX_REQS.get(req_id)
+        if not entry or entry.get("viewer") != viewer:
+            return {"ok": 0, "error": "unknown sandbox request", "code": 404}
+        req = dict(entry.get("req") or {})
+    return {"ok": 1, "request": req}
 
 
 @api_route("/api/v1/llm/sandbox_progress")

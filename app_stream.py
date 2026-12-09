@@ -213,6 +213,15 @@ class StreamMixin:
         channel = frame.get("channel")
         if channel is not None and channel != self._stream_cid:
             return
+        # a sandbox request the push frame could not carry (the lane has
+        # a 500-byte MTU): pull it over the request path and run it
+        pending = frame.get("sandbox")
+        if pending:
+            carried = [str((ev.get("data") or {}).get("req_id") or "")
+                       for ev in (frame.get("events") or [])]
+            if str(pending) not in carried:
+                self._pull_harness_sandbox(str(pending))
+                return
         if frame.get("reset"):
             # replay window rotated past our cursor: resync
             self._stream_cursor = None
@@ -264,6 +273,22 @@ class StreamMixin:
                                             getattr(self, "my_hash", "") or ""))
             self._client_sandbox_box = sb
         return sb
+
+    def _pull_harness_sandbox(self, req_id):
+        """Fetch a sandbox request the push frame could not carry."""
+        api = self.guild_api
+
+        def work():
+            try:
+                res = api.llm_sandbox_pull(req_id) if api else {}
+            except Exception as e:
+                print("sandbox pull failed:", repr(e))
+                return
+            request = (res or {}).get("request")
+            if isinstance(request, dict) and request.get("req_id"):
+                self._run_harness_sandbox(request)
+
+        threading.Thread(target=work, daemon=True).start()
 
     def _run_harness_sandbox(self, data):
         """Run one model-supplied program (or one toolbox command) in the

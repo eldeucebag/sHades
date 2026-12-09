@@ -447,6 +447,80 @@ def main():
           notes[-2:])
     sHades.ONLINE_LINKS = {}
 
+    # ---- 14. the push frame carries the sandbox request -----------------
+    # The client is PUSH-ONLY: its 45 s tick is a zero-wait poll that
+    # only touches the subscription, so an event that is not in the
+    # pushed frame is never delivered at all. The sandbox request used
+    # to sit in the ring only -- the hub waited out its full timeout and
+    # the member saw a hang. The frame must carry the request.
+    import msgpack
+    from collections import deque
+
+    frames = []
+
+    class _FakeLink:
+        def __init__(self, lid):
+            self.link_id = lid
+            self.status = sHades.RNS.Link.ACTIVE
+
+    class _FakePacket:
+        def __init__(self, link, payload):
+            frames.append(payload)
+
+        def send(self):
+            pass
+
+    old_links = sHades.RNS.Transport.active_links
+    old_packet = sHades.RNS.Packet
+    old_perm = sHades.has_perm
+    sHades.RNS.Transport.active_links = [_FakeLink("L1")]
+    sHades.RNS.Packet = _FakePacket
+    sHades.has_perm = lambda u, c, b: True
+    try:
+        with sHades.EVENT_COND:
+            sHades.EVENT_SEQ += 1
+            seq = sHades.EVENT_SEQ
+            ev = {"seq": seq, "kind": "sandbox_exec", "ts": sHades.now(),
+                  "data": {"req_id": "abc12345", "code": "", "lang": "wat",
+                           "cmd": "ls", "args": [], "backend": ""}}
+            sHades.EVENT_LOG.setdefault(CID, deque(maxlen=50)).append((seq, ev))
+        sHades._push_stream(CID)
+    finally:
+        sHades.RNS.Transport.active_links = old_links
+        sHades.RNS.Packet = old_packet
+        sHades.has_perm = old_perm
+    check("14a a frame went out", frames, frames)
+    if frames:
+        frame = msgpack.unpackb(frames[0], raw=False)
+        check("14b the frame carries the sandbox request",
+              any(e.get("kind") == "sandbox_exec"
+                  for e in (frame.get("events") or [])), frame)
+        check("14c the frame stays inside the link MTU",
+              len(frames[0]) <= 500, len(frames[0]))
+        check("14d the frame names the pending request",
+              frame.get("sandbox") == "abc12345", frame.get("sandbox"))
+
+    # ---- 15. the pull path is for the issuing member only ----------------
+    with sHades.LLM_SANDBOX_LOCK:
+        sHades.LLM_SANDBOX_REQS["pull1"] = {
+            "viewer": VIEWER, "event": threading.Event(), "result": None,
+            "req": {"req_id": "pull1", "code": "", "lang": "wat",
+                    "cmd": "ls", "args": [], "backend": ""}}
+    try:
+        got = sHades.API_ROUTES["/api/v1/llm/sandbox_pull"](
+            "/api/v1/llm/sandbox_pull", {"req_id": "pull1"},
+            "req-1", "L1", VIEWER, None)
+        check("15a the issuing member can pull the request",
+              json.loads(got).get("ok") == 1, got)
+        other = sHades.API_ROUTES["/api/v1/llm/sandbox_pull"](
+            "/api/v1/llm/sandbox_pull", {"req_id": "pull1"},
+            "req-2", "L2", "b" * 32, None)
+        check("15b another member cannot pull the request",
+              json.loads(other).get("ok") == 0, other)
+    finally:
+        with sHades.LLM_SANDBOX_LOCK:
+            sHades.LLM_SANDBOX_REQS.pop("pull1", None)
+
     print("sandbox round trip: %d checks, %d failed" % (len(PASS) + len(FAIL),
                                                         len(FAIL)))
     sys.exit(1 if FAIL else 0)
