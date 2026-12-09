@@ -154,7 +154,7 @@ FIELD_ATTACHMENTS = LXMF.FIELD_FILE_ATTACHMENTS  # 0x05 — envelope ours (plan 
 
 # P11 version bridge: the server knows its own version. Lockstep with
 # buildozer.spec and kivy_client.APP_VERSION (tests/test_update_meta.py).
-SERVER_VERSION = "0.36.50"
+SERVER_VERSION = "0.36.51"
 
 # ----------------------------------------------------------------------------------
 # Database
@@ -2043,7 +2043,7 @@ class _LLMToolsUnsupported(Exception):
 # chat page: the sandbox landed client-side in v0.36.42, but a client
 # that unsubscribed from the guild stream on a micron site channel was
 # unreachable, and that stopped at v0.36.50
-SANDBOX_MIN_CLIENT_VERSION = "0.36.50"
+SANDBOX_MIN_CLIENT_VERSION = "0.36.51"
 
 LLM_CLIENT_VERS = {}   # viewer -> the build of the client that last ran
 """the member's sandbox. A member whose client is old sees the version in
@@ -2301,7 +2301,8 @@ def page_llm(path, data, request_id, link_id, remote_identity, requested_at):
 
 LLM_SANDBOX_REQS = {}     # req_id -> {"viewer", "event", "result"}
 LLM_SANDBOX_LOCK = threading.Lock()
-LLM_SANDBOX_TIMEOUT_S = 60   # how long the hub waits for the client
+LLM_SANDBOX_TIMEOUT_S = 240   # the linux backend may spend 120 s alone
+LLM_SANDBOX_CODE_MAX = 512 * 1024   # model-supplied program cap, hub side
 
 
 def _llm_sandbox_request(viewer, code, lang="wat", cmd="", args=None,
@@ -2312,7 +2313,24 @@ def _llm_sandbox_request(viewer, code, lang="wat", cmd="", args=None,
     executes model-supplied code, it only relays the request to the
     client that is watching (through the guild's event stream) and waits
     for the answer. No client attached -> a clean error, never a silent
-    success."""
+    success.
+
+    The request is TARGETED: the emitted event names the member it is
+    for, and the event rides the channel the watcher subscribed with.
+    Before v0.36.51 the event was unaddressed, so every client watching
+    the same channel ran the code in its own sandbox; the client drops
+    non-targeted events now, and the hub caps the program size before it
+    ever reaches an event ring."""
+    code = code or ""
+    args = [str(a)[:4096] for a in (args or [])][:64]
+    if len(code) > LLM_SANDBOX_CODE_MAX:
+        return {"ok": False,
+                "error": "the program is %d KB; the sandbox takes at most "
+                         "%d KB per request"
+                         % (len(code) // 1024, LLM_SANDBOX_CODE_MAX // 1024)}
+    lang = str(lang or "wat")[:16]
+    cmd = str(cmd or "")[:64]
+    backend = str(backend or "")[:16]
     req_id = secrets.token_hex(8)
     done = threading.Event()
     with LLM_SANDBOX_LOCK:
@@ -2320,10 +2338,17 @@ def _llm_sandbox_request(viewer, code, lang="wat", cmd="", args=None,
                                     "result": None}
     cid = None
     with SUB_LOCK:
-        for sub in SUBSCRIPTIONS.values():
-            if sub.get("user_hash") == viewer:
-                cid = sub.get("channel")
-                break
+        # one subscription per link, keyed by user: the watcher's own
+        # entry first, then the legacy scan
+        row = SUB_BY_USER.get(viewer)
+        if row and any(s.get("user_hash") == viewer
+                       for s in SUBSCRIPTIONS.values()):
+            cid = row.get("channel")
+        if not cid:
+            for sub in SUBSCRIPTIONS.values():
+                if sub.get("user_hash") == viewer:
+                    cid = sub.get("channel")
+                    break
     if not cid:
         with LLM_SANDBOX_LOCK:
             LLM_SANDBOX_REQS.pop(req_id, None)
@@ -2344,8 +2369,8 @@ def _llm_sandbox_request(viewer, code, lang="wat", cmd="", args=None,
                          "sandbox runs on the client, so the model cannot "
                          "execute anything right now"}
     _emit_event(cid, "sandbox_exec",
-                {"req_id": req_id, "code": code, "lang": lang,
-                 "cmd": cmd or "", "args": list(args or []),
+                {"req_id": req_id, "target": viewer, "code": code,
+                 "lang": lang, "cmd": cmd or "", "args": list(args or []),
                  "backend": backend or ""})
     answered = done.wait(LLM_SANDBOX_TIMEOUT_S)
     with LLM_SANDBOX_LOCK:
@@ -3525,13 +3550,16 @@ def api_v1_channels_info(viewer, data, link_id):
 
 @api_route("/api/v1/applets/key")
 def api_applets_key(viewer, data):
-    """The applet-grant VERIFICATION secret (plan_ai.md stage 3). Any
-    member may hold it: it only lets a client verify hub-signed applet
-    manifests. Minting grants requires the hub's own secret, which never
-    leaves the server — a hostile page cannot forge one, no matter what
-    it ships."""
-    return msgpack.packb({"ok": 1,
-                          "secret": _cfg_get("applet_grant_secret")})
+    """Refused since v0.36.51. The applet-grant secret is the hub's HMAC
+    MINT key, and HMAC is symmetric: handing it out for verification gave
+    every member the ability to forge grants. The client now trusts grants
+    as delivered over the authenticated guild API and verifies their
+    STRUCTURE (scope, viewer binding, expiry) instead of a signature."""
+    return msgpack.packb({"ok": 0,
+                          "error": "the applet-grant secret is no longer "
+                                   "distributed; applet manifests arrive "
+                                   "hub-signed over the guild API",
+                          "code": 404})
 
 @api_route("/api/v1/llm/sandbox_result")
 @wrap_json_api

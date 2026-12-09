@@ -6,9 +6,12 @@ Implements micron_applet_bridge_spec.md v1: the reserved sandbox imports
 (env.get_state / env.set_state / env.fetch_page) bind on the CLIENT only
 under a hub-signed grant plus the user's own approval. The hub is the trust
 anchor: a hostile page may reference an applet but cannot mint a grant,
-because manifests are HMAC'd with a secret only the hub holds. Clients
-receive that secret through the authenticated guild API — never through
-page content — so page-supplied bytes can never forge one.
+because manifests are HMAC'd with a secret only the hub holds. Since
+v0.36.51 that secret is NOT distributed for verification (HMAC is
+symmetric: a shared verify key would let any member mint grants) -- the
+client instead trusts grants as delivered over the authenticated guild API
+and checks their structure with ``read_grant``: scope, viewer binding,
+expiry, registered capabilities.
 
 Stdlib only; no RNS import (unit-test safe).
 """
@@ -111,6 +114,48 @@ def verify_grant(secret: str, token: str, page: str, viewer: str,
     return True, caps, "ok"
 
 
+def read_grant(token: str, page: str, viewer: str,
+               capability: str | None = None,
+               now: float | None = None):
+    """Check a hub-DELIVERED grant's structure (no secret).
+
+    Since v0.36.51 the verification secret is NOT distributed: HMAC is
+    symmetric, so a shared verification key would also let any member
+    mint grants. The grant's authority comes from WHERE it arrives -- the
+    hub signs it per (page, viewer) and the client receives it through
+    the authenticated guild API, never through page content. What still
+    binds at the client: the token's scope fields (page match, viewer
+    match), the expiry and the registered-capability subset. A tampered
+    PAYLOAD fails those checks; a re-signed token is impossible to
+    distinguish and irrelevant, because the client never reads grants
+    from page bytes in the first place."""
+    import base64
+
+    def b64d(s: str) -> bytes:
+        return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+
+    parts = token.split(".") if isinstance(token, str) else []
+    if len(parts) != 3 or parts[0] != TOKEN_PREFIX:
+        return False, None, "malformed token"
+    try:
+        payload = json.loads(b64d(parts[1]).decode("utf-8"))
+    except Exception:
+        return False, None, "unreadable payload"
+    if payload.get("p") != page:
+        return False, None, "page mismatch"
+    if payload.get("v") != viewer:
+        return False, None, "viewer mismatch"
+    if (now if now is not None else time.time()) > payload.get("x", 0):
+        return False, None, "grant expired"
+    caps = payload.get("c") or []
+    if capability is not None and capability not in caps:
+        return False, None, "capability not granted"
+    caps = sorted({c for c in caps if c in CAPABILITIES})
+    if not caps:
+        return False, None, "no registered capability"
+    return True, caps, "ok"
+
+
 def sign_manifest(secret: str, page: str, viewer: str, manifest: dict,
                   ttl_s: int = DEFAULT_TTL_S, now: float | None = None) -> dict:
     """Attach a hub-signed grant to an applet manifest dict.
@@ -141,4 +186,5 @@ def manifest_caps(manifest: dict):
 
 
 __all__ = ["CAPABILITIES", "DEFAULT_TTL_S", "TOKEN_PREFIX", "ensure_secret",
-           "issue_grant", "manifest_caps", "sign_manifest", "verify_grant"]
+           "issue_grant", "manifest_caps", "read_grant", "sign_manifest",
+           "verify_grant"]

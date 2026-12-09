@@ -8,9 +8,11 @@ This battery pins that rule and proves the client host works:
      client_applets, nor wasmtime — the server signs grants, the client
      executes applets. (AST scan, not a grep: an import inside a function
      would be caught too.)
-  2. a hub-signed manifest loads and its output renders;
-  3. a tampered grant is refused (page bytes cannot forge authority);
-  4. a grant signed for another page/viewer is refused;
+  2. a hub-delivered manifest loads and its output renders;
+  3. grant STRUCTURE binds: garbage signature bytes do not matter (the
+     grant's authority is its hub-delivered provenance, v0.36.51), but an
+     unreadable payload or an expired grant is refused;
+  4. a grant scoped for another page/viewer is refused;
   5. module bytes that do not match the manifest hash are refused;
   6. a user-denied capability is refused, with the decision in provenance;
   7. the host reports a refusal instead of raising (the page still renders).
@@ -103,14 +105,34 @@ def main():
     check("2b the applet's output renders", r["outputs"] == b"hi", r)
     host.close()
 
-    # ---- 3. a tampered grant --------------------------------------------
+    # ---- 3. grant structure binds (v0.36.51: no distributed secret) ----
     manifest = signed_manifest()
     token = manifest["grant"]
+    # the signature bytes are INERT at the client now: the grant's
+    # authority comes from hub delivery (the authenticated guild API),
+    # not from a shared verify key
     manifest["grant"] = token[:-1] + ("0" if token[-1] != "0" else "1")
     host = AppletHost(PAGE, VIEWER, manifest, ECHO, SECRET)
-    check("3 tampered grant refused", host.refusal is not None
-          and "signature mismatch" in host.refusal, host.refusal)
-    check("3b a refused host still reports a renderable result",
+    check("3a garbage signature bytes do not block a hub-delivered grant",
+          host.refusal is None, host.refusal)
+    host.close()
+    manifest = signed_manifest()
+    bad = manifest["grant"].split(".")
+    manifest["grant"] = "v1." + "".join(reversed(bad[1])) + ".deadbeef"
+    host = AppletHost(PAGE, VIEWER, manifest, ECHO, SECRET)
+    check("3b an unreadable grant payload is refused",
+          host.refusal is not None and "unreadable payload" in host.refusal,
+          host.refusal)
+    host.close()
+    expired = applet_grants.issue_grant(
+        SECRET, PAGE, VIEWER, ("get_state",), ttl_s=900.0, now=-1000.0)
+    manifest = {"sha256": digest, "size": len(ECHO), "capabilities":
+                ["get_state"], "grant": expired}
+    host = AppletHost(PAGE, VIEWER, manifest, ECHO, SECRET)
+    check("3c an expired grant is refused",
+          host.refusal is not None and "expired" in host.refusal,
+          host.refusal)
+    check("3d a refused host still reports a renderable result",
           host.run_tick()["outputs"] == b""
           and host.run_tick()["trapped"] is True, host.run_tick())
     host.close()
