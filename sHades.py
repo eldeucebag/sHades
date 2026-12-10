@@ -154,7 +154,7 @@ FIELD_ATTACHMENTS = LXMF.FIELD_FILE_ATTACHMENTS  # 0x05 — envelope ours (plan 
 
 # P11 version bridge: the server knows its own version. Lockstep with
 # buildozer.spec and kivy_client.APP_VERSION (tests/test_update_meta.py).
-SERVER_VERSION = "0.36.54"
+SERVER_VERSION = "0.36.55"
 
 # ----------------------------------------------------------------------------------
 # Database
@@ -3637,14 +3637,25 @@ def api_v1_channels_info(viewer, data, link_id):
 # ---- stream -----------------------------------------------------------------------
 
 @api_route("/api/v1/applets/key")
-def api_applets_key(viewer, data):
-    """The applet-grant VERIFICATION secret (plan_ai.md stage 3). Any
-    member may hold it: it only lets a client verify hub-signed applet
-    manifests. Minting grants requires the hub's own secret, which never
-    leaves the server — a hostile page cannot forge one, no matter what
-    it ships."""
-    return msgpack.packb({"ok": 1,
-                          "secret": _cfg_get("applet_grant_secret")})
+@wrap_json_api
+def api_applets_key(viewer, data, link_id):
+    """The applet-grant PUBLIC verify key (asymmetric v2 signing).
+
+    The handler MUST carry the wrap_json_api six-argument signature: RNS
+    dispatches response generators on arity (Link.py calls only 5- or
+    6-parameter handlers) and this endpoint once sat unwrapped with two
+    parameters — never called, so no client could ever fetch the key and
+    every applet showed 'unavailable' while every battery (which drives
+    handlers directly) stayed green.
+
+    Signing is Ed25519 now: the hub holds the private seed
+    (server_config applet_signing_key) and never serves it; members hold
+    only the public verify key, so possessing the client-side key cannot
+    mint a grant. Any identified member may hold the public key — the
+    grant scope (page+viewer), the registry filter and the user's own
+    approval floor still bound what an applet may do."""
+    return {"ok": 1, "key": applet_grants.public_key(
+        applet_grants.ensure_secret(_cfg_get, _cfg_set))}
 
 def _llm_sandbox_note(viewer, req_id, text, phase="log"):
     """Land one line of the CLIENT-side sandbox's output in the harness

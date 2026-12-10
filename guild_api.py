@@ -450,8 +450,10 @@ class GuildAPI:
         return self._request_json("/api/v1/site/get", data)
 
     def applets_key(self):
-        """The hub's applet-grant verification secret. Client-side use
-        only: the hub signs grants, the client executes applets."""
+        """The hub's applet-grant PUBLIC verify key (asymmetric v2
+        signing). Client-side use only: the hub signs grants with a
+        private key that never leaves it, the client verifies and
+        executes applets."""
         return self._request_json("/api/v1/applets/key", {})
 
     def applet_manifest(self, channel, path):

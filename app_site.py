@@ -530,15 +530,15 @@ class SiteMixin:
             try:
                 api = self.guild_api
                 key_res = api.applets_key()
-                secret = (key_res.get("secret")
-                          if isinstance(key_res, dict) else None)
+                verify_key = (key_res.get("key")
+                              if isinstance(key_res, dict) else None)
                 man_res = api.applet_manifest(acid, rel)
                 manifest = ((man_res.get("manifest")
                              if isinstance(man_res, dict) else None) or {})
                 blob_res = api.site_get_all(acid, rel)
                 blob = (blob_res.get("data")
                         if isinstance(blob_res, dict) else None)
-                if not secret or not manifest or not blob:
+                if not verify_key or not manifest or not blob:
                     raise RuntimeError("applet fetch incomplete")
                 decide = getattr(self, "_applet_decide", None)
                 if not callable(decide):
@@ -561,7 +561,7 @@ class SiteMixin:
 
                 host = AppletHost("/" + rel,
                                   getattr(self, "my_hash", "") or "",
-                                  manifest, blob, secret,
+                                  manifest, blob, verify_key,
                                   decide=decide, page_fetcher=fetcher)
             except Exception as e:
                 print("applet fetch failed:", repr(e))

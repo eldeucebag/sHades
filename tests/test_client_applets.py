@@ -34,7 +34,8 @@ def check(name, cond, extra=""):
 
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SECRET = "b" * 64
+SECRET = "b" * 64           # the hub's private seed — NEVER on a client
+VERIFY_KEY = applet_grants.public_key(SECRET)   # what a client holds
 PAGE = "/page/guild/panel.mu"
 VIEWER = "a" * 32
 OTHER = "c" * 32
@@ -96,18 +97,25 @@ def main():
             SECRET, page, viewer, ("get_state",))
         return manifest
 
-    # ---- 2. the happy path ----------------------------------------------
-    host = AppletHost(PAGE, VIEWER, signed_manifest(), ECHO, SECRET)
+    # ---- 2. the happy path (client verifies with the PUBLIC key) ---------
+    host = AppletHost(PAGE, VIEWER, signed_manifest(), ECHO, VERIFY_KEY)
     check("2a host loaded the applet", host.refusal is None, host.refusal)
     r = host.run_tick()
     check("2b the applet's output renders", r["outputs"] == b"hi", r)
     host.close()
+    check("2c verify_grant also accepts the hub-side seed (tools only)",
+          applet_grants.verify_grant(
+              SECRET, signed_manifest()["grant"], PAGE, VIEWER)[0] is True)
 
     # ---- 3. a tampered grant --------------------------------------------
     manifest = signed_manifest()
     token = manifest["grant"]
-    manifest["grant"] = token[:-1] + ("0" if token[-1] != "0" else "1")
-    host = AppletHost(PAGE, VIEWER, manifest, ECHO, SECRET)
+    # flip the signature's first char (a b64url tail char can alias — only
+    # its top 2 bits reach the decoded byte, so a tok[-1] flip can no-op)
+    t_body, t_sig = token[3:].rsplit(".", 1)
+    manifest["grant"] = ("v2." + t_body + "."
+                         + ("0" if t_sig[0] != "0" else "1") + t_sig[1:])
+    host = AppletHost(PAGE, VIEWER, manifest, ECHO, VERIFY_KEY)
     check("3 tampered grant refused", host.refusal is not None
           and "signature mismatch" in host.refusal, host.refusal)
     check("3b a refused host still reports a renderable result",
@@ -117,13 +125,13 @@ def main():
 
     # ---- 4. wrong scope --------------------------------------------------
     manifest = signed_manifest(page="/page/other.mu")
-    host = AppletHost(PAGE, VIEWER, manifest, ECHO, SECRET)
+    host = AppletHost(PAGE, VIEWER, manifest, ECHO, VERIFY_KEY)
     check("4 a grant for another page is refused",
           host.refusal is not None and "page mismatch" in host.refusal,
           host.refusal)
     host.close()
     manifest = signed_manifest()
-    host = AppletHost(PAGE, OTHER, manifest, ECHO, SECRET)
+    host = AppletHost(PAGE, OTHER, manifest, ECHO, VERIFY_KEY)
     check("4b a grant for another viewer is refused",
           host.refusal is not None and "viewer mismatch" in host.refusal,
           host.refusal)
@@ -133,11 +141,31 @@ def main():
     manifest = signed_manifest()
     other = bytearray(ECHO)
     other[-1] = (other[-1] + 1) % 256
-    host = AppletHost(PAGE, VIEWER, manifest, bytes(other), SECRET)
+    # v0.36.55: a refused load must not leak the bridge. The host drops it,
+    # run_tick reports the refusal as a renderable result (spec section 7)
+    # instead of raising, and the bridge's epoch thread is stopped.
+    import threading
+    import time as _t
+    n0 = threading.active_count()
+    host = AppletHost(PAGE, VIEWER, manifest, bytes(other), VERIFY_KEY)
     check("5 module bytes that miss the manifest hash are refused",
           host.refusal is not None and "does not match" in host.refusal,
           host.refusal)
+    check("5b a refused host drops its bridge",
+          host.bridge is None, host.bridge)
+    try:
+        r = host.run_tick()
+        check("5c run_tick after refusal returns the refusal dict",
+              r.get("trapped") is True and r.get("outputs") == b""
+              and host.refusal in r.get("error", ""), r)
+    except Exception as e:
+        check("5c run_tick after refusal returns the refusal dict", False,
+              "raised %s: %s" % (type(e).__name__, e))
     host.close()
+    _t.sleep(0.5)   # a leaked epoch thread parks on a 0.1 s wait — let it show
+    check("5d a refused applet leaks no epoch thread",
+          threading.active_count() <= n0,
+          (n0, threading.active_count()))
 
     # ---- 6. the user's floor --------------------------------------------
     WASI = wat2wasm("""
@@ -154,7 +182,7 @@ def main():
         SECRET, PAGE, VIEWER,
         {"sha256": hashlib.sha256(WASI).hexdigest(),
          "size": len(WASI), "capabilities": ["wasi"]})
-    host = AppletHost(PAGE, VIEWER, manifest, WASI, SECRET,
+    host = AppletHost(PAGE, VIEWER, manifest, WASI, VERIFY_KEY,
                       decide=lambda cap: False)
     check("6 a user-denied capability refuses the applet",
           host.refusal is not None and "denied by user" in host.refusal,
@@ -163,7 +191,7 @@ def main():
           any(p["event"] == "deny" and p["cap"] == "wasi"
               for p in host.provenance()), host.provenance())
     host.close()
-    host = AppletHost(PAGE, VIEWER, manifest, WASI, SECRET,
+    host = AppletHost(PAGE, VIEWER, manifest, WASI, VERIFY_KEY,
                       decide=lambda cap: True)
     check("6c the same applet loads once the user allows it",
           host.refusal is None, host.refusal)

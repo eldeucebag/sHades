@@ -26,26 +26,31 @@ class AppletHost:
 
     The signed grant decides the capabilities — the manifest's own
     "capabilities" list is advisory only, so a page cannot widen its
-    own permissions by editing the manifest.
+    own permissions by editing the manifest. `verify_key` is the hub's
+    PUBLIC Ed25519 verify key (asymmetric v2 signing): it verifies
+    grants and can never mint one.
     """
 
-    def __init__(self, page, viewer, manifest, module_bytes, secret,
+    def __init__(self, page, viewer, manifest, module_bytes, verify_key,
                  decide=None, page_fetcher=None, on_refused=None,
                  on_trap=None):
         self.page = page
         self.viewer = viewer
         self.manifest = manifest or {}
         self.module_bytes = module_bytes or b""
-        self.secret = secret
+        self.verify_key = verify_key
         self.bridge = None
         self.refusal = None
         self.capabilities = ()
+        # a refused bridge is dropped for cleanup, but its provenance (the
+        # approval decisions behind the refusal) is kept for the page
+        self._dropped_provenance: list = []
         self._on_refused = on_refused or (lambda reason: None)
         self._on_trap = on_trap or (lambda reason: None)
 
         # 1. the hub's grant: signed for THIS page and THIS viewer
         ok, caps, why = applet_grants.verify_grant(
-            secret, self.manifest.get("grant") or "", page, viewer)
+            verify_key, self.manifest.get("grant") or "", page, viewer)
         if not ok:
             self._refuse("applet refused: %s" % why)
             return
@@ -57,14 +62,34 @@ class AppletHost:
                             capabilities=self.capabilities,
                             page=page)
         try:
-            self.bridge = MicronAppletBridge(
+            bridge = MicronAppletBridge(
                 on_refused=self._on_refused, on_trap=self._on_trap,
                 decide=decide, page_fetcher=page_fetcher)
-            self.bridge.load(self.module_bytes, grant)
+            self.bridge = bridge
+            bridge.load(self.module_bytes, grant)
         except AppletRefused as e:
+            self._drop_bridge()
             self._refuse("applet refused: %s" % e)
         except Exception as e:
+            self._drop_bridge()
             self._refuse("applet refused: %s" % e)
+
+    def _drop_bridge(self):
+        """A refused load must not leak the bridge's epoch thread or its
+        WASI root: close it and forget it, so run_tick() reports the
+        refusal as a renderable result (spec section 7) instead of
+        raising, and close() stays safe to call again. The approval
+        provenance outlives the drop — the page still shows WHY."""
+        if self.bridge is not None:
+            try:
+                self._dropped_provenance = list(self.bridge.provenance)
+            except Exception:
+                pass
+            try:
+                self.bridge.close()
+            except Exception:
+                pass
+            self.bridge = None
 
     def _refuse(self, reason):
         self.refusal = reason
@@ -80,9 +105,11 @@ class AppletHost:
         return self.bridge.call_run(state)
 
     def provenance(self) -> list:
-        """The approval decisions behind this applet (empty when it never
-        loaded)."""
-        return list(self.bridge.provenance) if self.bridge else []
+        """The approval decisions behind this applet — including a refused
+        load's (the bridge is dropped but its decisions are kept)."""
+        if self.bridge is not None:
+            return list(self.bridge.provenance)
+        return list(self._dropped_provenance)
 
     def close(self):
         if self.bridge is not None:

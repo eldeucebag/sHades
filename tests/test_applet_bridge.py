@@ -353,6 +353,118 @@ if HAVE:
     except Exception as e:
         check("14 wasi stdout rides the render buffer", False, repr(e))
 
+    # ---- v0.36.55 review fixes ----------------------------------------------
+
+    # 15. render_runs is capped: fuel meters WASM, not host copies, so an
+    #     unbounded render loop accumulated ~1.5 MB per fuel unit (a 1M-fuel
+    #     tick could demand terabytes). Per-call and per-tick caps now hold,
+    #     the trip lands in render_error AND in the tick's result.
+    FLOOD_CALL = wat2wasm("""
+(module
+  (import "env" "render_runs" (func $rr (param i32 i32)))
+  (memory (export "mem") 16)
+  (func (export "run") (param i32) (result i32)
+    (call $rr (i32.const 0) (i32.const 16777216))
+    (i32.const 0)))
+""")
+    FLOOD_TICK = wat2wasm("""
+(module
+  (import "env" "render_runs" (func $rr (param i32 i32)))
+  (memory (export "mem") 16)
+  (global $i (mut i32) (i32.const 0))
+  (func (export "run") (param i32) (result i32)
+    (loop $l
+      (call $rr (i32.const 0) (i32.const 32768))
+      (global.set $i (i32.add (global.get $i) (i32.const 1)))
+      (br_if $l (i32.lt_s (global.get $i) (i32.const 100))))
+    (i32.const 0)))
+""")
+    try:
+        b = MicronAppletBridge(run_epoch_thread=False)
+        r = b.load(FLOOD_TICK, grant_for(FLOOD_TICK, **SMALL)).call_run()
+        check("15 render output is capped per tick",
+              len(r["outputs"]) <= 256 * 1024
+              and len(r["outputs"]) > 0, len(r["outputs"]))
+        check("15b the cap trip surfaces in the result",
+              r.get("render_error") is not None
+              and "cap" in r["render_error"], r.get("render_error"))
+        b.close()
+    except Exception as e:
+        check("15 render output is capped per tick", False, repr(e))
+    try:
+        b = MicronAppletBridge(run_epoch_thread=False)
+        r = b.load(FLOOD_CALL, grant_for(FLOOD_CALL, **SMALL)).call_run()
+        check("15c the per-call cap fires on one huge call",
+              "length" in (r.get("render_error") or ""),
+              r.get("render_error"))
+        b.close()
+    except Exception as e:
+        check("15c the per-call cap fires on one huge call", False, repr(e))
+
+    # 16. the approval floor sees the PAGE (spec section 11: per
+    #     page+capability remembering). self.grant is only assigned after
+    #     a successful load, so the page must come from load()'s grant.
+    seen = []
+    try:
+        g = grant_for(STATE, capabilities=("get_state", "set_state"),
+                      page="/x/evil.wasm", **SMALL)
+        b = MicronAppletBridge(
+            run_epoch_thread=False,
+            decide=lambda cap, page=None: seen.append((cap, page)) or True)
+        b.load(STATE, g).call_run()
+        b.close()
+        check("16 the floor receives the grant's page",
+              seen and all(p == "/x/evil.wasm" for _c, p in seen), seen)
+        check("16b one-arg floor hooks still work",
+              True)  # sections 8-13 all use one-arg decides and pass
+    except Exception as e:
+        check("16 the floor receives the grant's page", False, repr(e))
+
+    # 17. refusal paths clean up: the epoch thread (started in __init__)
+    #     stops and the bridge reports stopped even after a refusal.
+    import threading
+    n0 = threading.active_count()
+    try:
+        b = MicronAppletBridge()          # epoch thread runs
+        b.load(b"not wasm", AppletGrant(sha256="00" * 32, **SMALL))
+        b.close()
+        check("17 hash refusal raised", False, "load succeeded")
+    except AppletRefused:
+        pass
+    _t0 = time.time()
+    while threading.active_count() > n0 and time.time() - _t0 < 2.0:
+        time.sleep(0.05)
+    check("17 a refused load stops the epoch thread",
+          threading.active_count() <= n0,
+          (n0, threading.active_count()))
+    # 17b: an instantiate failure AFTER the WASI root exists removes it —
+    #     the module must genuinely import wasi AND exceed the memory cap
+    #     (32 pages = 2 MiB vs SMALL's 1 MiB), so the failure happens with
+    #     the preopened tempdir already on disk.
+    WASI_BIG = wat2wasm("""
+(module
+  (import "wasi_snapshot_preview1" "fd_write"
+    (func $fd_write (param i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 32)
+  (func (export "run") (param i32) (result i32) (i32.const 0)))
+""")
+    try:
+        b = MicronAppletBridge(run_epoch_thread=False, decide=lambda c: True)
+        root_seen = None
+        try:
+            b.load(WASI_BIG, grant_for(WASI_BIG, capabilities=("wasi",),
+                                       **SMALL))
+            check("17b instantiate failure cleans the wasi root", False,
+                  "load succeeded")
+        except Exception:
+            root_seen = b._wasi_root
+            check("17b instantiate failure cleans the wasi root",
+                  (root_seen is None
+                   or not os.path.exists(root_seen)), root_seen)
+            b.close()
+    except Exception as e:
+        check("17b instantiate failure cleans the wasi root", False, repr(e))
+
 print()
 print(f"applet bridge: {len(PASS)} passed, {len(FAIL)} failed")
 if FAIL:

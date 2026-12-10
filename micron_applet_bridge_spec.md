@@ -66,6 +66,14 @@ per-page capability grants declared in the channel manifest, never ambient.
 | Wall clock  | epoch deadline per `run` call  | 20 ticks (2 s at 100 ms increments) |
 | Linear memory | `Store.set_limits(memory_size)` | 16 MiB     |
 | Module size | sha256-verified manifest bound | 256 KiB       |
+| Render call | one `render_runs` read         | 64 KiB        |
+| Render tick | total output per `run` call (incl. WASI stdout) | 256 KiB |
+
+The render caps exist because fuel meters WASM INSTRUCTIONS, not host
+work: measured on a 16 MiB guest, a `render_runs` loop accumulated
+~1.5 MB of host memory per fuel unit — a full-fuel tick could demand
+terabytes and OOM the client (v0.36.55). A cap trip sets `render_error`
+(never raises) and rides the tick result.
 
 Fuel exhaustion and epoch deadline are both traps surfaced to the user as
 "page compute exceeded its budget", and the page still renders its static
@@ -82,7 +90,12 @@ micron content (compute failure must never blank the page).
    0 and dies as "all fuel consumed" at instantiate), else TRAP surfaced.
 5. Per call: set fuel to budget, set epoch deadline, call `run` once.
 6. Output: bytes collected through `render_runs` are appended to the page
-   render; the bridge never writes to disk.
+   render; the bridge never writes to disk. Every load-time REFUSAL runs
+   through one cleanup path (v0.36.55): it stops the epoch thread, removes
+   any WASI root/tap and closes the bridge BEFORE raising — a refused
+   applet leaks neither threads nor tempdirs, the client host keeps the
+   refusal's provenance, and `run_tick` afterwards reports the refusal as
+   a renderable result instead of raising.
 
 ## 7. Failure taxonomy (user-visible)
 
@@ -134,18 +147,30 @@ The reserved imports bind under TWO gates, both required:
 
 1. **Hub-signed grant** (`applet_grants.py`). The page's applet manifest
    declares `capabilities`; the hub signs
-   `v1.<b64url(payload)>.<hex hmac-sha256>` over the payload
+   `v2.<b64url(payload)>.<b64url ed25519 signature>` over the payload
    `{p: page, v: viewer, c: sorted caps, x: expiry, n: nonce}` with a
-   secret in `server_config` (`applet_grant_secret`, generated once at
-   boot, persisted across restarts). Clients receive the VERIFICATION
-   secret through the authenticated guild API (`/api/v1/applets/key`) —
-   never from page content — so a hostile page cannot mint a grant:
-   `sign_manifest()` attaches the token and filters declared capabilities
-   to the registry (`get_state`, `set_state`, `fetch_page`); the manifest's
-   hash/size/budget fields are untouched.
+   private key in `server_config` (`applet_signing_key`, an Ed25519 seed
+   generated once at boot, persisted across restarts). Signing is
+   ASYMMETRIC since v0.36.55: clients hold only the PUBLIC verify key,
+   served by `/api/v1/applets/key` — possession of the client-side key
+   cannot mint a grant, so a hostile page (or member) cannot forge one
+   and the per-channel opt-in holds. (`/api/v1/applets/key` MUST keep
+   the `wrap_json_api` six-argument signature: RNS dispatches response
+   generators on arity, and the endpoint once sat unwrapped with two
+   parameters — never called, every applet 'unavailable', every
+   battery green.) `sign_manifest()` attaches the token and filters
+   declared capabilities to the registry (`get_state`, `set_state`,
+   `fetch_page`, `wasi`); the manifest's hash/size/budget fields are
+   untouched. `verify_grant` NEVER raises on hostile tokens (non-ASCII
+   bytes, signed non-dict payloads, unusable keys all refuse with a
+   reason) — the token can be page-supplied through the
+   unsigned-manifest path.
 2. **User approval floor** (the bridge's `decide(capability) -> bool`).
-   A granted capability binds only when the user allows it. Decisions are
-   remembered per bridge instance; a denial refuses at load exactly like
+   A granted capability binds only when the user allows it. The floor is
+   called with the grant's PAGE (v0.36.55: `self.grant` is only assigned
+   after a successful load, so the page must come from `load()`'s grant
+   argument — otherwise "always"/"deny" collapse to session-global).
+   Decisions are remembered per bridge instance; a denial refuses at load exactly like
    an ungranted import (pre-instantiation, section 6 step 3), and
    `reset_denials()` is the breaker. With no `decide` wired, everything
    reserved is refused — fail-closed, the v0 posture preserved.

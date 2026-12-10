@@ -16,6 +16,7 @@ proven:
      tests/test_client_applets.py holds here too).
 """
 import ast
+import inspect
 import json
 import os
 import sys
@@ -65,7 +66,7 @@ def main():
     sHades.has_perm = lambda viewer, cid, bits: True
     sHades._site_file_path = lambda cid, rel: (
         manifests.get(rel) if cid == CID else None)
-    store["applet_grant_secret"] = SECRET
+    store["applet_signing_key"] = SECRET
     # the channel's site manifest carries the opt-in (spec 9.1: default off)
     channel_manifest = {"applets": True}
     sHades.store.channel_row = lambda conn, lock, cid: (
@@ -84,6 +85,32 @@ def main():
     check("5 the hub imports no sandbox module",
           not [m for m in ("applet_bridge", "client_applets", "wasmtime")
                if m in imported], sorted(imported))
+
+    # ---- 5b. the key endpoint answers on the RNS wire --------------------
+    # RNS dispatches response generators on SIGNATURE ARITY (Link.py calls
+    # only 5- or 6-parameter handlers; anything else raises and NEVER
+    # answers). The key endpoint once sat unwrapped with two parameters —
+    # unreachable over the wire, so no client could fetch the verify key
+    # and every applet showed 'unavailable' while this battery (which
+    # drives handlers directly) stayed green. Pin BOTH the arity and the
+    # served shape: the PUBLIC verify key, never the private seed.
+    fn = sHades.API_ROUTES["/api/v1/applets/key"]
+    n_params = len(inspect.signature(fn).parameters)
+    check("5b the key endpoint has an RNS-callable arity",
+          n_params in (5, 6), n_params)
+    raw = fn("/api/v1/applets/key", {}, "req-1", "L1", VIEWER, None)
+    key_res = json.loads(raw.decode("utf-8"))
+    check("5c the key endpoint serves the PUBLIC verify key",
+          key_res.get("ok") == 1 and key_res.get("key")
+          and key_res["key"] != SECRET
+          and key_res["key"] not in ("d" * 64, store["applet_signing_key"]),
+          key_res)
+    check("5d the served key verifies grants but signs nothing",
+          applet_grants.verify_grant(
+              key_res["key"],
+              applet_grants.issue_grant(SECRET, "/x.wasm", VIEWER,
+                                        ("get_state",)),
+              "/x.wasm", VIEWER)[0] is True)
 
     # ---- 1. a signed manifest --------------------------------------------
     manifests["x.applet.json"] = "/tmp/x.applet.json"

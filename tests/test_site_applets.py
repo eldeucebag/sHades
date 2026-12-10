@@ -86,7 +86,9 @@ class FakeApi(object):
         self.fetched = []
 
     def applets_key(self):
-        return {"ok": 1, "secret": self.secret}
+        # the REAL endpoint serves the PUBLIC verify key (asymmetric v2
+        # signing): the client verifies with it and could never mint a grant
+        return {"ok": 1, "key": applet_grants.public_key(self.secret)}
 
     def applet_manifest(self, channel, path):
         self.fetched.append(("manifest", path))

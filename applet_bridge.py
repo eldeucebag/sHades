@@ -68,6 +68,13 @@ WASI_NS = "wasi_snapshot_preview1"
 
 DEFAULT_KEY_CAP = 256      # bytes of one state key
 DEFAULT_VALUE_CAP = 4096   # bytes of one state value / fetched page chunk
+DEFAULT_RENDER_CAP = 64 * 1024    # one render_runs call: max bytes read
+DEFAULT_OUTPUT_CAP = 256 * 1024   # one run tick: max total output bytes.
+# Fuel meters WASM instructions, not host work: without these caps a module
+# loops render_runs with a huge length and the HOST accumulates memory per
+# call for a handful of fuel units (measured: ~1.5 MB accumulated per fuel
+# unit on a 16 MiB guest — a 1M-fuel tick could demand terabytes). A page
+# must never crash the client, only set render_error.
 
 
 @dataclass
@@ -136,6 +143,7 @@ class MicronAppletBridge:
         self.instance = None
         self.outputs: list[bytes] = []
         self.render_error: str | None = None
+        self._tick_output = 0   # bytes accumulated this tick (output cap)
 
     # -- epoch wall clock ------------------------------------------------
     def _start_epoch_thread(self):
@@ -163,12 +171,16 @@ class MicronAppletBridge:
             self._wasi_out_path = None
 
     # -- v1 approval floor ------------------------------------------------
-    def _floor_allow(self, cap: str) -> bool:
+    def _floor_allow(self, cap: str, grant: AppletGrant | None = None) -> bool:
         """A granted capability still needs the user's decision. Decisions
         are remembered for this bridge: allow binds for the applet's
         lifetime, deny refuses at load exactly like an ungranted import
         (spec section 6 step 3). Every decision — including a remembered
-        denial — lands in the provenance log."""
+        denial — lands in the provenance log. The floor receives the
+        PAGE the grant was issued for (the modal shows it and remembers
+        'always'/'deny' per page+capability) — self.grant is only assigned
+        after a successful load, so the page must come from the grant
+        argument load() is still holding."""
         if cap in self._approved:
             return True
         if cap in self._denied:
@@ -176,7 +188,7 @@ class MicronAppletBridge:
             return False
         allowed = False
         if self._decide:
-            page = self.grant.page if self.grant else ""
+            page = grant.page if grant is not None else ""
             # the floor may take (capability) or (capability, page)
             try:
                 params = inspect.signature(self._decide).parameters
@@ -199,21 +211,28 @@ class MicronAppletBridge:
         self._denied.clear()
         self.provenance.append(_prov("denials-reset", None))
 
+    def _refuse(self, reason: str):
+        """Every load-time refusal path runs through here: stop everything
+        this bridge already started (the epoch thread, any WASI root/tap),
+        report, then refuse. Without this a refused applet leaks its epoch
+        thread (started in __init__, stopped only by close()) — and on the
+        instantiate-failure path its preopened tempdir — for the lifetime
+        of the process."""
+        self.close()
+        self.on_refused(reason)
+        raise AppletRefused(reason)
+
     # -- load pipeline (order = spec section 6) --------------------------
     def load(self, module_bytes: bytes, grant: AppletGrant):
         # 1. Hash
         digest = hashlib.sha256(module_bytes).hexdigest()
         if digest != grant.sha256:
-            self.on_refused(
-                f"hash mismatch: manifest {grant.sha256[:12]}.. != "
-                f"bytes {digest[:12]}..")
-            raise AppletRefused(
+            self._refuse(
                 f"module sha256 {digest[:16]}.. does not match "
                 f"manifest {grant.sha256[:16]}..")
         # 2. Size
         if len(module_bytes) > grant.size_cap:
-            self.on_refused(f"module too big: {len(module_bytes)} > {grant.size_cap}")
-            raise AppletRefused(f"module size {len(module_bytes)} exceeds cap {grant.size_cap}")
+            self._refuse(f"module size {len(module_bytes)} exceeds cap {grant.size_cap}")
         # 3. Imports (enumerate BEFORE instantiation; unknown = refuse).
         #    v1: a reserved import passes only when the grant carries its
         #    capability AND the floor allows; the checks happen here, at
@@ -226,35 +245,28 @@ class MicronAppletBridge:
                if pair not in ALLOWED_IMPORTS and pair not in RESERVED_IMPORTS
                and pair[0] != WASI_NS]
         if bad:
-            self.on_refused(f"unknown import(s): {bad}")
-            raise AppletRefused(
+            self._refuse(
                 f"unknown import(s) {bad}; allowlist is "
                 f"{sorted(ALLOWED_IMPORTS | RESERVED_IMPORTS)} "
                 f"(reserved imports need a capability grant)")
         for imod, iname in sorted(set(reserved)):
             if iname not in grant.capabilities:
-                reason = (f"import env.{iname} needs a capability grant "
-                          f"(not in the page manifest)")
-                self.on_refused(reason)
-                raise AppletRefused(reason)
-            if not self._floor_allow(iname):
-                reason = (f"capability {iname} denied by user "
-                          f"(applet refused)")
-                self.on_refused(reason)
-                raise AppletRefused(reason)
+                self._refuse(
+                    f"import env.{iname} needs a capability grant "
+                    f"(not in the page manifest)")
+            if not self._floor_allow(iname, grant):
+                self._refuse(f"capability {iname} denied by user "
+                             f"(applet refused)")
         # v2: WASI rides the SAME two gates as one capability ("wasi") —
         # hub-signed grant, then the user's floor. Denied or ungranted, the
         # module refuses here, before instantiation, like any other import.
         if wasi_used:
             if "wasi" not in grant.capabilities:
-                reason = ("import wasi_snapshot_preview1 needs the 'wasi' "
-                          "capability grant (not in the page manifest)")
-                self.on_refused(reason)
-                raise AppletRefused(reason)
-            if not self._floor_allow("wasi"):
-                reason = "capability wasi denied by user (applet refused)"
-                self.on_refused(reason)
-                raise AppletRefused(reason)
+                self._refuse(
+                    "import wasi_snapshot_preview1 needs the 'wasi' "
+                    "capability grant (not in the page manifest)")
+            if not self._floor_allow("wasi", grant):
+                self._refuse("capability wasi denied by user (applet refused)")
         # 4. Instantiate with store already limited.
         #    wasmtime v50 charges fuel to INSTANTIATION itself (default store
         #    fuel is 0 -> "all fuel consumed" before a single instruction of
@@ -293,6 +305,8 @@ class MicronAppletBridge:
         try:
             self.instance = linker.instantiate(self.store, module)
         except Exception as e:  # WasmtimeError: e.g. memory minimum exceeds limits
+            # the WASI root (if any) exists by now — close() before reporting
+            self.close()
             self.on_trap(f"instantiation failed: {e}")
             raise
         exports = self.instance.exports(self.store)
@@ -303,8 +317,7 @@ class MicronAppletBridge:
             mem = exports.get("memory")
         run = exports.get("run")
         if not isinstance(mem, Memory) or run is None:
-            self.close()
-            raise AppletRefused(
+            self._refuse(
                 "module missing required exports 'mem' (or 'memory' for "
                 "WASI modules) and 'run'")
         self.grant = grant
@@ -314,12 +327,30 @@ class MicronAppletBridge:
 
     # -- imports ---------------------------------------------------------
     def _render_runs(self, caller, ptr: int, ln: int):
+        # a negative length is the module rendering a miss sentinel (the
+        # fixture pattern renders a fetch/get result directly): render
+        # nothing, set no error. First error wins: a state/fetch failure
+        # earlier in the tick is the root cause — a later render_runs
+        # failure (e.g. on the -1 it returned) must not clobber it.
+        if ln < 0:
+            return
         try:
+            if ln > DEFAULT_RENDER_CAP:
+                raise ValueError(f"render_runs length {ln} exceeds cap "
+                                 f"{DEFAULT_RENDER_CAP}")
+            if self._tick_output + ln > DEFAULT_OUTPUT_CAP:
+                raise ValueError("render output exceeded the per-tick cap "
+                                 f"({DEFAULT_OUTPUT_CAP})")
             mem = caller.get("mem")
+            if ptr < 0 or ptr + ln > mem.data_len(caller):
+                raise ValueError(f"render_runs range [{ptr},{ptr + ln}) "
+                                 f"outside memory")
             data = mem.read(caller, ptr, ptr + ln)
             self.outputs.append(bytes(data))
+            self._tick_output += ln
         except Exception as e:  # bounds-checked; a page cannot crash the client
-            self.render_error = f"render_runs read failed: {e}"
+            if self.render_error is None:
+                self.render_error = f"render_runs read failed: {e}"
 
     # -- v1 reserved imports ----------------------------------------------
     def _reserved_func(self, name: str):
@@ -410,6 +441,7 @@ class MicronAppletBridge:
             raise AppletRefused("no applet loaded")
         self.outputs = []
         self.render_error = None
+        self._tick_output = 0
         self.store.set_fuel(self.grant.fuel)
         self.store.set_epoch_deadline(self.grant.epoch_ticks)
         try:
@@ -424,6 +456,9 @@ class MicronAppletBridge:
             self.on_trap(f"run failed: {e}")
             r = {"trapped": True, "error": str(e), "outputs": b"".join(self.outputs)}
         self._drain_wasi_output(r)
+        # the tick's render/state failures ride the result so the page can
+        # show WHY output is missing or truncated (they never raise)
+        r["render_error"] = self.render_error
         return r
 
     def _drain_wasi_output(self, result: dict):
@@ -434,7 +469,14 @@ class MicronAppletBridge:
             return
         try:
             with open(self._wasi_out_path, "rb") as f:
-                data = f.read()
+                data = f.read(DEFAULT_OUTPUT_CAP + 1)
+            if len(data) > DEFAULT_OUTPUT_CAP:
+                # same cap law as render_runs: a chatty tick may not grow
+                # the host buffer without bound; the excess is dropped
+                data = data[:DEFAULT_OUTPUT_CAP]
+                self.render_error = (
+                    self.render_error
+                    or "wasi output truncated at the per-tick cap")
             if data:
                 result["outputs"] = (result.get("outputs") or b"") + data
                 open(self._wasi_out_path, "wb").close()
