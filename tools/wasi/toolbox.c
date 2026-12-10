@@ -775,6 +775,81 @@ static int tool_file_arg_index(const char *name) {
     return -1;
 }
 
+/* ---- tokens ------------------------------------------------------------
+ * A word is a list of segments: literal text, a variable, a command
+ * substitution or an arithmetic expression. Quoted text is literal
+ * (single quotes) or expandable-but-not-split (double quotes). */
+enum { SEG_LIT = 0, SEG_VAR, SEG_CMD, SEG_ARITH };
+
+typedef struct {
+    int kind;
+    char *text;
+    int quoted;      /* came from quotes: never split into words */
+} Seg;
+
+typedef struct {
+    Seg *segs;
+    int nsegs;
+} Word;
+
+enum { TK_WORD = 0, TK_OP };
+
+typedef struct {
+    int kind;
+    char *op;        /* TK_OP: ";" "&&" "||" "|" ">" ">>" */
+    Word word;       /* TK_WORD */
+} Tok;
+
+typedef struct {
+    Tok *v;
+    int n;
+    int cap;
+} Toks;
+
+/* forward declarations for the shell helpers the function table uses */
+static void sh_free_tokens(Toks *t);
+static char *xstrdup(const char *s);
+static int sh_exec_range(Toks *toks, int from, int to, int *status);
+
+static char *g_positional[10];   /* $0 .. $9 */
+
+/* ---- shell functions ---------------------------------------------------
+ * 'name() { ... }' defines a function; a bare 'name' calls it. The body
+ * is kept as its own token vector, so it is tokenized once and run on
+ * every call. */
+#define MAX_FUNCS 16
+typedef struct {
+    char *name;
+    Toks *body;
+} ShellFunc;
+static ShellFunc g_funcs[MAX_FUNCS];
+static int g_nfuncs;
+
+static ShellFunc *func_find(const char *name) {
+    for (int i = 0; i < g_nfuncs; i++)
+        if (!strcmp(g_funcs[i].name, name)) return &g_funcs[i];
+    return NULL;
+}
+
+static void func_define(const char *name, Toks *body) {
+    ShellFunc *f = func_find(name);
+    if (f) {
+        sh_free_tokens(f->body);
+        free(f->body);
+        f->body = body;
+        return;
+    }
+    if (g_nfuncs >= MAX_FUNCS) {
+        sh_free_tokens(body);
+        free(body);
+        return;
+    }
+    g_funcs[g_nfuncs].name = xstrdup(name);
+    g_funcs[g_nfuncs].body = body;
+    g_nfuncs++;
+}
+
+
 /* run one command, optionally capturing its stdout (a pipe stage) */
 static int run_stage(int (*fn)(int, char **), int argc, char **argv,
                      char **out, size_t *outlen) {
@@ -824,20 +899,50 @@ static int run_command_tokens(char **tok, int ntok) {
         for (size_t t = 0; t < sizeof(TOOLS) / sizeof(TOOLS[0]); t++) {
             if (!strcmp(TOOLS[t].name, stage_argv[0])) { idx = (int)t; break; }
         }
-        if (idx < 0) {
+        /* a defined function can be a pipeline stage: its body runs with
+         * the stage's input as its stdin */
+        ShellFunc *stage_func = (idx < 0) ? func_find(stage_argv[0]) : NULL;
+        if (idx < 0 && !stage_func) {
             fail("toolbox: %s: command not found (try 'usage')", stage_argv[0]);
             rc = 125;
             break;
         }
+        if (stage_func) {
+            char *saved[10];
+            for (int q = 0; q < 10; q++) saved[q] = g_positional[q];
+            g_positional[0] = xstrdup(stage_argv[0]);
+            for (int q = 1; q < 9 && q < n; q++)
+                g_positional[q] = xstrdup(stage_argv[q]);
+            int fstatus = 0;
+            sh_exec_range(stage_func->body, 0, stage_func->body->n, &fstatus);
+            for (int q = 0; q < 10; q++) { free(saved[q]); g_positional[q] = saved[q]; }
+            rc = fstatus;
+            if (st < nstages - 1) {
+                /* more stages follow: this one's output is their input */
+                const char *sf = stdin_as_file();
+                set_stdin(sf ? sf : "", sf ? strlen(sf) : 0);
+            }
+            continue;
+        }
         /* a file-taking command with no file reads the pending stdin;
          * the file goes where its file arguments go (grep keeps its
-         * pattern in argv[1]) */
-        if (g_stdin_active && n == tool_file_arg_index(stage_argv[0])) {
-            const char *sf = stdin_as_file();
-            if (sf) {
-                stage_argv[n] = (char *)sf;
-                stage_argv[n + 1] = NULL;
-                n++;
+         * pattern in argv[1]). FLAGS do not count: 'wc -w' has no file
+         * even though it has an argument. */
+        int fileidx = tool_file_arg_index(stage_argv[0]);
+        if (g_stdin_active && fileidx >= 0) {
+            int has_file = 0;
+            for (int q = fileidx; q < n; q++) {
+                if (stage_argv[q][0] == '-') continue;   /* a flag */
+                has_file = 1;
+                break;
+            }
+            if (!has_file) {
+                const char *sf = stdin_as_file();
+                if (sf) {
+                    stage_argv[n] = (char *)sf;
+                    stage_argv[n + 1] = NULL;
+                    n++;
+                }
             }
         }
         int last = (st == nstages - 1);
@@ -890,36 +995,6 @@ static int run_command_tokens(char **tok, int ntok) {
 /* (the shell language is compiled into toolbox.c: one translation unit
  * so it can reach the command table, the capture stack and the sink) */
 
-/* ---- tokens ------------------------------------------------------------
- * A word is a list of segments: literal text, a variable, a command
- * substitution or an arithmetic expression. Quoted text is literal
- * (single quotes) or expandable-but-not-split (double quotes). */
-enum { SEG_LIT = 0, SEG_VAR, SEG_CMD, SEG_ARITH };
-
-typedef struct {
-    int kind;
-    char *text;
-    int quoted;      /* came from quotes: never split into words */
-} Seg;
-
-typedef struct {
-    Seg *segs;
-    int nsegs;
-} Word;
-
-enum { TK_WORD = 0, TK_OP };
-
-typedef struct {
-    int kind;
-    char *op;        /* TK_OP: ";" "&&" "||" "|" ">" ">>" */
-    Word word;       /* TK_WORD */
-} Tok;
-
-typedef struct {
-    Tok *v;
-    int n;
-    int cap;
-} Toks;
 
 /* ---- shell state ------------------------------------------------------- */
 #define MAX_VARS 64
@@ -929,7 +1004,6 @@ static int g_nvars;
 static int g_last_status;
 static int g_exiting;
 static int g_exit_status;
-static char *g_positional[10];   /* $0 .. $9 */
 
 static const char *var_get(const char *name) {
     for (int i = 0; i < g_nvars; i++)
@@ -1170,6 +1244,17 @@ static void sh_tokenize(const char *text, Toks *toks) {
                             p = q;
                             continue;
                         }
+                    } else if (isdigit((unsigned char)*q)) {
+                        /* the positional parameters: $1 .. $9 */
+                        char *inner = malloc(2);
+                        if (inner) {
+                            inner[0] = *q;
+                            inner[1] = 0;
+                            word_push(&w, SEG_VAR, inner, 1);
+                            free(inner);
+                            p = q + 1;
+                            continue;
+                        }
                     }
                 }
                 word_push_lit(&w, p, 1);
@@ -1258,6 +1343,7 @@ static void sh_tokenize(const char *text, Toks *toks) {
  * command table, the capture stack and the sink directly. A script and
  * a one-off command therefore behave the same way. */
 static int sh_exec_range(Toks *toks, int from, int to, int *status);
+static void sh_free_tokens(Toks *t);
 static void sh_free_tokens(Toks *t);
 static int sh_run_script_file(const char *path);
 static int sh_run_command_line(const char *line);
@@ -1511,42 +1597,6 @@ static void sh_expand_word(Word *w, Strs *out) {
     free(cur.v);
 }
 
-
-/* ---- shell functions ---------------------------------------------------
- * 'name() { ... }' defines a function; a bare 'name' calls it. The body
- * is kept as its own token vector, so it is tokenized once and run on
- * every call. */
-#define MAX_FUNCS 16
-typedef struct {
-    char *name;
-    Toks *body;
-} ShellFunc;
-static ShellFunc g_funcs[MAX_FUNCS];
-static int g_nfuncs;
-
-static ShellFunc *func_find(const char *name) {
-    for (int i = 0; i < g_nfuncs; i++)
-        if (!strcmp(g_funcs[i].name, name)) return &g_funcs[i];
-    return NULL;
-}
-
-static void func_define(const char *name, Toks *body) {
-    ShellFunc *f = func_find(name);
-    if (f) {
-        sh_free_tokens(f->body);
-        free(f->body);
-        f->body = body;
-        return;
-    }
-    if (g_nfuncs >= MAX_FUNCS) {
-        sh_free_tokens(body);
-        free(body);
-        return;
-    }
-    g_funcs[g_nfuncs].name = xstrdup(name);
-    g_funcs[g_nfuncs].body = body;
-    g_nfuncs++;
-}
 
 /* ---- running commands --------------------------------------------------
  * The command table lives in toolbox.c; the shell hands it a token

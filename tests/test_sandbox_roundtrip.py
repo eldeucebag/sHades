@@ -346,6 +346,18 @@ greet
                                      for f in (r.get("files") or [])],
           r.get("files"))
 
+    # the function's own arguments, a function inside a substitution,
+    # and a pipeline into a command with a flag
+    r = sb.run_script(
+        'count_words() { echo $1 | wc -w; }\n'
+        'echo "count: $(count_words \"the quick brown fox\")"\n'
+        'echo a b c | wc -w\n')
+    out = r.get("stdout") or ""
+    check("9u a function's own argument reaches its body",
+          "count: 4" in out, out)
+    check("9v a pipeline into a flagged command reads the pipe",
+          out.strip().splitlines()[-1] == "3", out)
+
     # ---- 10. the hub relays a command request ---------------------------
     events[:] = []
     sHades.SUBSCRIPTIONS = {"L1": {"channel": CID, "user_hash": VIEWER,
