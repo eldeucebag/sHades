@@ -301,6 +301,7 @@ class StreamMixin:
         cmd = (data.get("cmd") or "").strip()
         cmd_args = data.get("args") or []
         backend = (data.get("backend") or "").strip().lower()
+        script = data.get("script") or ""
         if not req_id:
             return
 
@@ -320,6 +321,9 @@ class StreamMixin:
             what = cmd or ("%s program" % (lang or "wasm"))
             if cmd:
                 what = " ".join([cmd] + [str(a) for a in (cmd_args or [])])
+            elif script:
+                first = script.strip().splitlines()
+                what = "script: " + (first[0][:60] if first else "(empty)")
             # first: prove the request reached the client and the run
             # started -- otherwise "it hangs" and "it never arrived"
             # look the same from the chat
@@ -332,6 +336,9 @@ class StreamMixin:
                 if cmd:
                     # a named command from the toolbox (ls, cat, grep, ...)
                     result = box.run_command(cmd, cmd_args)
+                elif script:
+                    # a whole script: run it in the toolbox's shell
+                    result = box.run_script(script)
                 else:
                     result = box.run(code, lang=lang)
             except Exception as e:

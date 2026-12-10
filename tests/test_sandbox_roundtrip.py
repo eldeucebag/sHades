@@ -302,6 +302,50 @@ def main():
     else:
         check("9x the Linux backend refuses while it is not ready", True)
 
+    # ---- 9m. the shell runs a real bash script --------------------------
+    # The model asks for "a simple bash script"; the box has to run one:
+    # variables, for, if/else, while, arithmetic, $(...), functions.
+    BASH = b"""#!/bin/bash
+NAME="sHades"
+echo "hello $NAME"
+for i in 1 2 3; do
+  echo "item $i"
+done
+COUNT=0
+while [ $COUNT -lt 2 ]; do
+  echo "count $COUNT"
+  COUNT=$((COUNT+1))
+done
+if [ -f notes.txt ]; then
+  echo "notes present"
+else
+  echo "notes missing"
+fi
+echo "nested $(echo inner)"
+greet() { echo "hi from a function"; }
+greet
+"""
+    r = sb.run_script(BASH.decode("utf-8"))
+    out = r.get("stdout") or ""
+    check("9m a bash script runs in the sandbox",
+          r.get("ok") and r.get("exit_code") == 0, r)
+    check("9n the script's variables expand",
+          "hello sHades" in out, out)
+    check("9o the script's for loop runs",
+          all(("item %d" % i) in out for i in (1, 2, 3)), out)
+    check("9p the script's while loop counts",
+          "count 0" in out and "count 1" in out, out)
+    check("9q the script's if/else takes the branch",
+          "notes present" in out, out)
+    check("9r the script's command substitution works",
+          "nested inner" in out, out)
+    check("9s the script's function runs",
+          "hi from a function" in out, out)
+    check("9t the harness's script file is not in the model's listing",
+          ".model_script.sh" not in [f.get("name")
+                                     for f in (r.get("files") or [])],
+          r.get("files"))
+
     # ---- 10. the hub relays a command request ---------------------------
     events[:] = []
     sHades.SUBSCRIPTIONS = {"L1": {"channel": CID, "user_hash": VIEWER,
@@ -520,6 +564,62 @@ def main():
     finally:
         with sHades.LLM_SANDBOX_LOCK:
             sHades.LLM_SANDBOX_REQS.pop("pull1", None)
+
+    # ---- 16. a script is a script, never a wasm module -----------------
+    # The model used to hand a bash script over as `code`, which went
+    # down the raw wasm path and died with "could not compile the WAT
+    # program".
+    sent = []
+
+    def capture_request(viewer, code, lang="wat", cmd="", args=None,
+                        backend="", script=""):
+        sent.append({"code": code, "lang": lang, "cmd": cmd,
+                     "script": script})
+        return {"ok": True, "stdout": "", "stderr": "", "exit_code": 0,
+                "files": []}
+
+    real_request = sHades._llm_sandbox_request
+    sHades._llm_sandbox_request = capture_request
+    try:
+        BASH = "#!/bin/bash\necho hello from bash\n"
+        json.loads(sHades._llm_exec_tool(
+            VIEWER, "sandbox_exec", json.dumps({"code": BASH}), False))
+        check("16a a script sent as code travels as a script",
+              sent and sent[-1]["script"] == BASH
+              and sent[-1]["lang"] != "wat", sent[-1] if sent else None)
+        json.loads(sHades._llm_exec_tool(
+            VIEWER, "sandbox_exec", json.dumps({"script": BASH}), False))
+        check("16b the explicit script form travels as a script",
+              sent[-1]["script"] == BASH, sent[-1])
+        json.loads(sHades._llm_exec_tool(
+            VIEWER, "sandbox_program",
+            json.dumps({"code": "(module)", "lang": "wat"}), False))
+        check("16c a program still travels as a program",
+              sent[-1]["lang"] == "wat" and sent[-1]["script"] == "", sent[-1])
+        # THE EXACT FAILURE: the model sent a bash script with lang='wat'
+        # (the schema mentions wat, so it guessed). It used to go down
+        # the wasm path and die with "could not compile the WAT program".
+        json.loads(sHades._llm_exec_tool(
+            VIEWER, "sandbox_exec",
+            json.dumps({"code": BASH, "lang": "wat"}), False))
+        check("16d a script claiming to be wat still travels as a script",
+              sent[-1]["script"] == BASH and sent[-1]["lang"] != "wat",
+              sent[-1])
+        # a real WAT module in sandbox_exec still travels as a program
+        json.loads(sHades._llm_exec_tool(
+            VIEWER, "sandbox_exec",
+            json.dumps({"code": "(module (func (export \"_start\")))",
+                        "lang": "wat"}), False))
+        check("16e a real wat module still travels as a program",
+              sent[-1]["lang"] == "wat" and sent[-1]["script"] == "", sent[-1])
+        # and the detector itself
+        check("16f the detector knows a module from a script",
+              sHades._llm_code_is_wasm("(module)", "wat")
+              and not sHades._llm_code_is_wasm("#!/bin/bash\necho hi", "wat")
+              and not sHades._llm_code_is_wasm("echo hi", "wat"),
+              "the detector is wrong")
+    finally:
+        sHades._llm_sandbox_request = real_request
 
     print("sandbox round trip: %d checks, %d failed" % (len(PASS) + len(FAIL),
                                                         len(FAIL)))

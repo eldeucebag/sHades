@@ -198,6 +198,36 @@ class ClientSandbox:
             raise SandboxError("wasmtime is not installed on this client")
         return self._execute(compile_program(code, lang))
 
+    def run_script(self, script, timeout_s=None):
+        """Run a whole shell script in the sandbox.
+
+        The script goes to the toolbox's shell (the same one 'run' and
+        'sh' use), written to a file in the sandbox root so the model
+        can see and re-run it afterwards.
+        """
+        if not HAVE_WASMTIME:
+            raise SandboxError("wasmtime is not installed on this client")
+        text = str(script or "")
+        if not text.strip():
+            raise SandboxError("the script is empty")
+        name = ".model_script.sh"
+        path = os.path.join(self.root, name)
+        with open(path, "wb") as f:
+            f.write(text.encode("utf-8"))
+        try:
+            result = self.run_command("run", [name], timeout_s=timeout_s)
+        finally:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        result["command"] = "script"
+        # the listing is taken while the temporary script still exists:
+        # it is the harness's file, not the model's
+        result["files"] = [f for f in (result.get("files") or [])
+                           if f.get("name") != name]
+        return result
+
     def run_command(self, cmd, args=None, timeout_s=None):
         """Run one command in the sandbox: a toolbox command (ls, cat,
         grep, sed, ...) or python.

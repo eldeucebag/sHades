@@ -154,7 +154,7 @@ FIELD_ATTACHMENTS = LXMF.FIELD_FILE_ATTACHMENTS  # 0x05 — envelope ours (plan 
 
 # P11 version bridge: the server knows its own version. Lockstep with
 # buildozer.spec and kivy_client.APP_VERSION (tests/test_update_meta.py).
-SERVER_VERSION = "0.36.52"
+SERVER_VERSION = "0.36.53"
 
 # ----------------------------------------------------------------------------------
 # Database
@@ -1708,12 +1708,16 @@ LLM_SANDBOX_PROMPT = """## Sandbox
 You have a real Linux-like sandbox and it runs on the member's OWN client
 (the hub only relays your calls -- it never runs code itself).
 
-Drive it with the sandbox_exec tool. Two ways in:
+Drive it with the sandbox_exec tool. Three ways in:
 
+- script: put a WHOLE SCRIPT in 'script' and it runs as a shell script in
+  the box. THIS is how you run code you wrote: write the script, send it,
+  read the output. Never ask the member to run it, and never tell them it
+  has to be compiled.
 - cmd + args: run one of the built-in commands
   ls, cat, head, tail, wc, grep, sed, find, mkdir, rm, cp, mv, touch, du,
   df, echo, pwd, env, date, uname, whoami, which, usage, write, append,
-  run, sh, python
+  run, sh, python, test, [, seq
 - sandbox_program: send a WebAssembly program (WAT text or base64 wasm)
   that exports '_start'. Use this ONLY for something the commands cannot
   do -- ordinary scripts never need compiling.
@@ -1724,14 +1728,17 @@ exactly like a shell's working directory.
 
 Writing and running a script (do this, do not ask the member to):
 
-1. write <name> <content>      create a file (append <name> <content> adds)
-2. run <name>                  execute it as a shell script
-   python <name>               execute it as Python
-   sh <name>                   same as run
+1. sandbox_exec with script='...'   the script runs in the box
+   (or: write <name> <content> to create a file, then run <name>)
+   python <name>               execute a file as Python
+2. read the stdout that comes back
 
-Scripts may use ; && | > >> and quoted arguments. Each pipeline stage is
-one of the built-in commands: there is no separate shell process, so no
-external programs, no globbing and no shell variables.
+The script language is bash-like: ; && || | > >> and quoted arguments,
+variables (NAME=value, $NAME, ${NAME}), arithmetic ($((expr))), command
+substitution ($(cmd)), if/elif/else/fi, for/do/done, while/do/done and
+functions (name() { ... }). A pipeline stage is one of the built-in
+commands: there is no separate shell process, so no external programs
+and no globbing.
 
 python is MicroPython (the latest, compiled to WebAssembly): the usual
 pure-Python standard library works (json, re, os, math, time, ...). There
@@ -1874,6 +1881,35 @@ def _llm_memory_apply(viewer, operations, is_admin):
     return {"ok": ok, "results": results}
 
 
+def _llm_code_is_wasm(code, lang):
+    """Is this text really a WebAssembly module?
+
+    The model used to hand a bash script over with lang='wat' (a
+    sensible guess -- the schema mentions wat), and the client died
+    with "could not compile the WAT program: expected at least one
+    module field". A WAT module always opens with '(' and a module
+    field; anything else is a script.
+    """
+    text = str(code or "").strip()
+    if not text:
+        return False
+    if lang == "wasm_b64":
+        # base64 wasm: the alphabet is base64 and it decodes
+        try:
+            import base64
+            base64.b64decode(text, validate=True)
+            return True
+        except Exception:
+            return False
+    # a WAT module starts with '(' -- '(module', '(; comment', ...
+    if not text.startswith("("):
+        return False
+    # a shebang is a script no matter what
+    if text.startswith("#!"):
+        return False
+    return True
+
+
 def _llm_tool_schemas():
     """OpenAI function schemas for the harness tools (plan_ai.md §3)."""
     return [
@@ -1909,13 +1945,17 @@ def _llm_tool_schemas():
             "description": ("Work in YOUR sandbox -- the member's own "
                             "client-side WASI box (a writable working "
                             "directory, stdout/stderr captured back to you, "
-                            "CPU/memory bounded). Name a COMMAND: "
-                            "cmd='ls' | 'cat' | 'head' | 'tail' | 'wc' | "
+                            "CPU/memory bounded). EITHER name a COMMAND "
+                            "(cmd='ls' | 'cat' | 'head' | 'tail' | 'wc' | "
                             "'grep' | 'sed' | 'find' | 'mkdir' | 'rm' | "
                             "'cp' | 'mv' | 'touch' | 'du' | 'df' | 'echo' | "
                             "'pwd' | 'env' | 'date' | 'uname' | 'whoami' | "
                             "'which' | 'usage' | 'write' | 'append' | 'run' "
-                            "| 'sh' | 'python', with args: a list of strings. "
+                            "| 'sh' | 'python', with args: a list of strings) "
+                            "OR pass a whole SCRIPT in 'script' and it is "
+                            "run as a shell script in that same box. To run "
+                            "code you wrote, send the script -- never "
+                            "compile it, and never ask the member to run it. "
                             "The working directory persists between calls, "
                             "so state you write stays there."),
             "parameters": {"type": "object", "properties": {
@@ -1923,10 +1963,14 @@ def _llm_tool_schemas():
                         "description": "a toolbox command name"},
                 "args": {"type": "array", "items": {"type": "string"},
                          "description": "arguments for the command"},
+                "script": {"type": "string",
+                           "description": "a shell script to run in the "
+                                          "sandbox (bash-like: ; && | > >>, "
+                                          "variables, for/if/while)"},
                 "backend": {"type": "string",
                             "description": "'wasi' (default) or 'linux' -- "
                                            "the emulated minimal Linux"}},
-                "required": ["cmd"]}}},
+                "required": []}}},
         {"type": "function", "function": {
             "name": "sandbox_program",
             "description": ("Run a WebAssembly PROGRAM in YOUR sandbox -- "
@@ -1999,14 +2043,33 @@ def _llm_exec_tool(viewer, name, args_json, is_admin):
             cmd_args = []
         cmd_args = [str(a) for a in cmd_args[:64]]
         backend = str(args.get("backend") or "").strip().lower()
-        if backend and backend not in ("wasi", "linux"):
+        script = str(args.get("script") or "")
+        code = str(args.get("code") or "")
+        lang = str(args.get("lang") or "").strip().lower()
+        # A script is a SCRIPT, not a WebAssembly module. The model used
+        # to hand a bash script over as `code`, which went down the raw
+        # wasm path and died with "could not compile the WAT program".
+        # The language the model claims is not enough -- a bash script
+        # sent with lang='wat' is still a script, so the TEXT decides.
+        if code and not cmd and not _llm_code_is_wasm(code, lang):
+            script = script or code
+            code = ""
+            lang = ""
+        if script and not cmd:
+            out = _llm_sandbox_request(
+                viewer, "", "", cmd="", args=[], backend=backend,
+                script=script)
+        elif backend and backend not in ("wasi", "linux"):
             out = {"ok": False,
                    "error": "unknown sandbox backend %r (use 'wasi' or "
                             "'linux')" % backend}
+        elif not cmd and not code:
+            out = {"ok": False,
+                   "error": "sandbox_exec needs a cmd ('ls', 'cat', 'write', "
+                            "'run', 'sh', 'python', ...) or a script to run"}
         else:
             out = _llm_sandbox_request(
-                viewer, str(args.get("code") or ""),
-                str(args.get("lang") or "wat"),
+                viewer, code, lang or "wat",
                 cmd=cmd, args=cmd_args, backend=backend)
     elif name == "search_history":
         try:
@@ -2316,7 +2379,7 @@ LLM_SANDBOX_TIMEOUT_S = 60   # how long the hub waits for the client
 
 
 def _llm_sandbox_request(viewer, code, lang="wat", cmd="", args=None,
-                        backend=""):
+                        backend="", script=""):
     """Ask the member's CLIENT to run code in ITS sandbox.
 
     The harness's execution environment is client-side: the hub never
@@ -2332,7 +2395,8 @@ def _llm_sandbox_request(viewer, code, lang="wat", cmd="", args=None,
                                     "req": {"req_id": req_id, "code": code,
                                             "lang": lang, "cmd": cmd or "",
                                             "args": list(args or []),
-                                            "backend": backend or ""}}
+                                            "backend": backend or "",
+                                            "script": script or ""}}
     cid = None
     with SUB_LOCK:
         for sub in SUBSCRIPTIONS.values():
@@ -2361,7 +2425,7 @@ def _llm_sandbox_request(viewer, code, lang="wat", cmd="", args=None,
     _emit_event(cid, "sandbox_exec",
                 {"req_id": req_id, "code": code, "lang": lang,
                  "cmd": cmd or "", "args": list(args or []),
-                 "backend": backend or ""})
+                 "backend": backend or "", "script": script or ""})
     RNS.log("sandbox request %s sent to %s (cmd=%s)"
             % (req_id[:8], viewer[:12], cmd or "program"), RNS.LOG_NOTICE)
     # the member sees the request leave for the client, so "sent but
