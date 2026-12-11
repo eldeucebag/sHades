@@ -465,6 +465,62 @@ if HAVE:
     except Exception as e:
         check("17b instantiate failure cleans the wasi root", False, repr(e))
 
+    # 18. WASI modules export their memory as "memory" (the WASI
+    #     contract) and load() accepts that; every host callback must
+    #     resolve it too, or a WASI module's env imports fail silently.
+    #     Fixture: fd_write import (forces the WASI branch) + get_state
+    #     + render_runs, exporting ONLY "memory". The miss renders
+    #     nothing; a resolved host surface renders the value bytes.
+    WASI_MEM = wat2wasm("""
+(module
+  (import "wasi_snapshot_preview1" "fd_write"
+    (func $fd_write (param i32 i32 i32 i32) (result i32)))
+  (import "env" "get_state" (func $get (param i32 i32 i32 i32) (result i32)))
+  (import "env" "set_state" (func $set (param i32 i32 i32 i32) (result i32)))
+  (import "env" "render_runs" (func $rr (param i32 i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 0) "k") (data (i32.const 8) "v")
+  (func (export "run") (param i32) (result i32)
+    (drop (call $set (i32.const 0) (i32.const 1)
+                     (i32.const 8) (i32.const 1)))
+    (call $rr (i32.const 64) (call $get (i32.const 0) (i32.const 1)
+                                        (i32.const 64) (i32.const 4)))
+    (i32.const 0)))
+""")
+    try:
+        b = MicronAppletBridge(run_epoch_thread=False, decide=lambda c: True)
+        b.load(WASI_MEM, grant_for(WASI_MEM, page="/w/wasi.mu",
+                                   capabilities=("wasi", "get_state",
+                                                 "set_state"),
+                                   **SMALL))
+        r = b.call_run()
+        check("18 a WASI module's env imports work through 'memory'",
+              r["outputs"] == b"v" and r["return"] == 0
+              and r.get("render_error") is None, r)
+        b.close()
+    except Exception as e:
+        check("18 a WASI module's env imports work through 'memory'",
+              False, repr(e))
+    # 18b: a caller exporting NEITHER name fails clean (ValueError ->
+    #     render_error via the callbacks), never raising
+    try:
+        class _NoMemCaller(object):
+            def get(self, name):
+                return None
+
+        b = MicronAppletBridge(run_epoch_thread=False)
+        try:
+            b._mem_read(_NoMemCaller(), 0, 1, 256, "state key")
+            check("18b host callbacks fail clean without a memory export",
+                  False, "no error raised")
+        except ValueError as e:
+            check("18b host callbacks fail clean without a memory export",
+                  "exports no memory" in str(e), str(e))
+        b.close()
+    except Exception as e:
+        check("18b host callbacks fail clean without a memory export",
+              False, repr(e))
+
 print()
 print(f"applet bridge: {len(PASS)} passed, {len(FAIL)} failed")
 if FAIL:

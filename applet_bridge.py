@@ -341,7 +341,9 @@ class MicronAppletBridge:
             if self._tick_output + ln > DEFAULT_OUTPUT_CAP:
                 raise ValueError("render output exceeded the per-tick cap "
                                  f"({DEFAULT_OUTPUT_CAP})")
-            mem = caller.get("mem")
+            mem = self._caller_mem(caller)
+            if mem is None:
+                raise ValueError("the calling module exports no memory")
             if ptr < 0 or ptr + ln > mem.data_len(caller):
                 raise ValueError(f"render_runs range [{ptr},{ptr + ln}) "
                                  f"outside memory")
@@ -349,8 +351,7 @@ class MicronAppletBridge:
             self.outputs.append(bytes(data))
             self._tick_output += ln
         except Exception as e:  # bounds-checked; a page cannot crash the client
-            if self.render_error is None:
-                self.render_error = f"render_runs read failed: {e}"
+            self._fail(f"render_runs read failed: {e}")
 
     # -- v1 reserved imports ----------------------------------------------
     def _reserved_func(self, name: str):
@@ -373,16 +374,38 @@ class MicronAppletBridge:
                         self._fetch_page, access_caller=True)
         raise AppletRefused(f"no host function for reserved import {name}")
 
+    def _caller_mem(self, caller):
+        """The calling module's memory. v0 pages export it as "mem"; WASI
+        modules export it as "memory" (the WASI contract) — load() accepts
+        either as the required export, so every host callback must too,
+        or a WASI module's state/render imports fail silently (v0.36.55
+        review, finding 6)."""
+        mem = caller.get("mem")
+        if mem is None:
+            mem = caller.get("memory")
+        return mem
+
+    def _fail(self, msg: str):
+        """First error wins for the tick: a root cause (e.g. 'no page
+        fetcher') must not be clobbered by a downstream consequence
+        (e.g. the render_runs call that got its -1 back)."""
+        if self.render_error is None:
+            self.render_error = msg
+
     def _mem_read(self, caller, ptr: int, ln: int, cap: int, what: str) -> bytes:
         if ln < 0 or ln > cap:
             raise ValueError(f"{what} length {ln} exceeds cap {cap}")
-        mem = caller.get("mem")
+        mem = self._caller_mem(caller)
+        if mem is None:
+            raise ValueError("the calling module exports no memory")
         if ptr < 0 or ptr + ln > mem.data_len(caller):
             raise ValueError(f"{what} range [{ptr},{ptr + ln}) outside memory")
         return bytes(mem.read(caller, ptr, ptr + ln))
 
     def _mem_write(self, caller, data: bytes, ptr: int):
-        mem = caller.get("mem")
+        mem = self._caller_mem(caller)
+        if mem is None:
+            raise ValueError("the calling module exports no memory")
         if ptr < 0 or ptr + len(data) > mem.data_len(caller):
             raise ValueError("write range outside memory")
         mem.write(caller, data, ptr)
@@ -398,7 +421,7 @@ class MicronAppletBridge:
             self._mem_write(caller, val[:n], op)
             return n
         except Exception as e:
-            self.render_error = f"get_state failed: {e}"
+            self._fail(f"get_state failed: {e}")
             return -1
 
     def _set_state(self, caller, kp, kl, vp, vl):
@@ -411,7 +434,7 @@ class MicronAppletBridge:
             self.state_kv[key] = val
             return 0
         except Exception as e:
-            self.render_error = f"set_state failed: {e}"
+            self._fail(f"set_state failed: {e}")
             return -1
 
     def _fetch_page(self, caller, pp, pl, op, oc):
@@ -422,7 +445,7 @@ class MicronAppletBridge:
             path = self._mem_read(caller, pp, pl, DEFAULT_KEY_CAP,
                                   "page path").decode("utf-8", "replace")
             if self._page_fetcher is None:
-                self.render_error = "fetch_page: no page fetcher wired"
+                self._fail("fetch_page: no page fetcher wired")
                 return -1
             data = self._page_fetcher(path)
             if data is None:
@@ -431,7 +454,7 @@ class MicronAppletBridge:
             self._mem_write(caller, data[:n], op)
             return n
         except Exception as e:
-            self.render_error = f"fetch_page failed: {e}"
+            self._fail(f"fetch_page failed: {e}")
             return -1
 
     # -- per-tick call ----------------------------------------------------
@@ -474,9 +497,7 @@ class MicronAppletBridge:
                 # same cap law as render_runs: a chatty tick may not grow
                 # the host buffer without bound; the excess is dropped
                 data = data[:DEFAULT_OUTPUT_CAP]
-                self.render_error = (
-                    self.render_error
-                    or "wasi output truncated at the per-tick cap")
+                self._fail("wasi output truncated at the per-tick cap")
             if data:
                 result["outputs"] = (result.get("outputs") or b"") + data
                 open(self._wasi_out_path, "wb").close()

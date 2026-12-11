@@ -11,7 +11,10 @@ endpoints, faked) and a real wasm module, then checks:
   4. module bytes that miss the manifest hash are refused;
   5. a user-denied capability is refused, with the reason on screen;
   6. no approval hook at all -> fail-closed (refused);
-  7. navigating away closes the sandbox (its preopened root dies with it).
+  7. navigating away closes the sandbox (its preopened root dies with it);
+  8. a tick's state/fetch/render failure (render_error) is shown on
+     screen exactly ONCE — silent failure was the v0.36.55 review's
+     finding 6.
 """
 import hashlib
 import os
@@ -231,6 +234,40 @@ def main():
     text = region_text(container)
     check("6 without a hook the user is asked (the default approver)",
           asked == ["get_state"] and "refused" not in text, (asked, text))
+
+    # ---- 7b. a tick's render_error is shown once, then keep rendering ----
+    # the client always wires its site cache as the page fetcher, so the
+    # reachable client-side failure is a bad host call: this module
+    # renders from OUTSIDE its memory. The callback refuses with a
+    # reason (never raises), the tick result carries it, and the label
+    # shows it ONCE no matter how many ticks fire while the page lives.
+    def wasm_badptr():
+        # wat2wasm is already bound in main()'s scope (the wasmtime check)
+        return wat2wasm("""
+(module
+  (import "env" "render_runs" (func $rr (param i32 i32)))
+  (memory (export "mem") 1)
+  (func (export "run") (param i32) (result i32)
+    (call $rr (i32.const 1048576) (i32.const 4))
+    (i32.const 1)))
+""")
+    badptr = wasm_badptr()
+    bdigest = hashlib.sha256(badptr).hexdigest()
+    bmanifest = {"sha256": bdigest, "size": len(badptr)}
+    bmanifest["grant"] = applet_grants.issue_grant(
+        SECRET, GRANT_PATH, VIEWER, ("get_state",))
+    api = FakeApi(SECRET, bmanifest, badptr)
+    app = StubApp(api, decide=lambda cap: True)
+    container = BoxLayout()
+    app._add_site_applet(container, CID,
+                         {"link": "/file/sites/%s/x.wasm" % CID})
+    pump(1.5)   # ~6 ticks: the error must show exactly once
+    text = region_text(container)
+    check("7b a tick's render_error surfaces on screen",
+          "[applet error: render_runs read failed: render_runs range"
+          in text, text)
+    check("7c the error is shown once, not per tick",
+          text.count("[applet error:") == 1, text)
 
     # ---- 7. navigating away closes the sandbox ----------------------------
     api = FakeApi(SECRET, manifest, blob)

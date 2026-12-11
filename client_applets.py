@@ -45,6 +45,9 @@ class AppletHost:
         # a refused bridge is dropped for cleanup, but its provenance (the
         # approval decisions behind the refusal) is kept for the page
         self._dropped_provenance: list = []
+        # the last render_error the page has already shown (app_site's tick
+        # surfaces each tick's state/fetch/render failure exactly once)
+        self._shown_render_error = None
         self._on_refused = on_refused or (lambda reason: None)
         self._on_trap = on_trap or (lambda reason: None)
 

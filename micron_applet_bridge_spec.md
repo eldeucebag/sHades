@@ -95,7 +95,14 @@ micron content (compute failure must never blank the page).
    any WASI root/tap and closes the bridge BEFORE raising — a refused
    applet leaks neither threads nor tempdirs, the client host keeps the
    refusal's provenance, and `run_tick` afterwards reports the refusal as
-   a renderable result instead of raising.
+   a renderable result instead of raising. Host callbacks resolve the
+   calling module's memory as "mem" OR "memory" (the WASI contract) —
+   load() accepts either, so every callback must too (v0.36.56); a
+   module exporting neither fails clean into render_error. The tick's
+   render_error rides `call_run`'s result and the client surfaces each
+   error on the page exactly ONCE (first error wins: a root cause is
+   never clobbered by a downstream consequence), then keeps rendering —
+   a page must never crash the client, only explain itself.
 
 ## 7. Failure taxonomy (user-visible)
 

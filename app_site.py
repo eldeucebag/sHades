@@ -591,6 +591,16 @@ class SiteMixin:
                     chunk = (r.get("outputs") or b"").decode("utf-8", "replace")
                     if chunk:
                         out.text = (out.text or "") + _escape(chunk)
+                    # the tick's state/fetch/render failures ride the
+                    # result (they never raise): show each one ONCE so a
+                    # page can see why output is missing or truncated,
+                    # then keep rendering (a page never crashes the client)
+                    err = r.get("render_error")
+                    if err and err != host._shown_render_error:
+                        host._shown_render_error = err
+                        out.text = ((out.text or "")
+                                    + "\n[i][applet error: %s][/i]"
+                                    % _escape(err))
                     if r.get("trapped"):
                         out.text = (out.text or "") + "\n[applet stopped]"
 
