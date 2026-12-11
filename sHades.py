@@ -154,7 +154,7 @@ FIELD_ATTACHMENTS = LXMF.FIELD_FILE_ATTACHMENTS  # 0x05 — envelope ours (plan 
 
 # P11 version bridge: the server knows its own version. Lockstep with
 # buildozer.spec and kivy_client.APP_VERSION (tests/test_update_meta.py).
-SERVER_VERSION = "0.36.56"
+SERVER_VERSION = "0.36.57"
 
 # ----------------------------------------------------------------------------------
 # Database
@@ -1730,8 +1730,12 @@ Writing and running a script (do this, do not ask the member to):
 
 1. sandbox_exec with script='...'   the script runs in the box
    (or: write <name> <content> to create a file, then run <name>)
-   python <name>               execute a file as Python
 2. read the stdout that comes back
+
+python <name> executes a file as Python, but ONLY as its own tool call:
+cmd='python', args=['<name>']. The word python does NOT work inside a
+script -- the box cannot start a second module from a script. Write the
+file in one call, then run python on it in the next.
 
 The script language is bash-like: ; && || | > >> and quoted arguments,
 variables (NAME=value, $NAME, ${NAME}), arithmetic ($((expr))), command
@@ -2083,7 +2087,79 @@ def _llm_exec_tool(viewer, name, args_json, is_admin):
             out = {"ok": True, "hits": hits}
     else:
         out = {"ok": False, "error": "unknown tool: %s" % name}
-    return json.dumps(out)[:LLM_TOOL_RESULT_MAX]
+    return _llm_tool_result_json(out)
+
+
+def _llm_tool_result_json(out):
+    """Serialize one tool result for the model. The tool message must stay
+    VALID JSON even when a field is huge (a chatty run's 64 KiB stdout, a
+    long skill body): slicing the SERIALIZED text cuts a string in half
+    and hands the model broken JSON -- the model then sees a malformed
+    result exactly when a script was most productive. Shrink the largest
+    string field instead, with a marker naming what was cut; only complete
+    strings are ever assigned, so the output is always parseable."""
+    text = json.dumps(out)
+    if len(text) <= LLM_TOOL_RESULT_MAX:
+        return text
+    d = json.loads(text)
+
+    # pre-pass: an ABSURD string (a full 64 KiB stdout) cannot fit even
+    # head-first; cap it so the loop below keeps a useful HEAD instead of
+    # degrading the whole result to the last-resort scalars
+    def _cap_all(o):
+        if isinstance(o, dict):
+            for k, v in list(o.items()):
+                if isinstance(v, str) and len(v) > 1600:
+                    o[k] = v[:1200] + "\n[...truncated %d chars]" % (len(v) - 1200)
+                else:
+                    _cap_all(v)
+        elif isinstance(o, list):
+            for i, v in enumerate(o):
+                if isinstance(v, str) and len(v) > 1600:
+                    o[i] = v[:1200] + "\n[...truncated %d chars]" % (len(v) - 1200)
+                else:
+                    _cap_all(v)
+
+    _cap_all(d)
+    for _ in range(12):
+        longest, path = "", None
+        stack = [(d, [])]
+        while stack:
+            obj, p = stack.pop()
+            if isinstance(obj, str):
+                if len(obj) > len(longest):
+                    longest, path = obj, p
+            elif isinstance(obj, dict):
+                for k, v in obj.items():
+                    stack.append((v, p + [k]))
+            elif isinstance(obj, list):
+                for i, v in enumerate(obj):
+                    stack.append((v, p + [i]))
+        if path is None or len(longest) <= 64:
+            break
+        overflow = len(json.dumps(d)) - LLM_TOOL_RESULT_MAX
+        keep = max(0, len(longest) - overflow - 40)
+        parent = d
+        try:
+            for k in path[:-1]:
+                parent = parent[k]
+            cut = (longest[:keep] if keep else "") + \
+                "\n[...truncated %d chars]" % (len(longest) - keep)
+            parent[path[-1]] = cut
+        except Exception:
+            break
+        text = json.dumps(d)
+        if len(text) <= LLM_TOOL_RESULT_MAX:
+            return text
+    # last resort: keep only the small scalar verdict fields
+    safe = {"ok": bool(out.get("ok")) if isinstance(out, dict) else False,
+            "error": "tool result was too large to hand back whole"}
+    if isinstance(out, dict):
+        for k, v in out.items():
+            if isinstance(v, (bool, int, float)) or \
+                    (isinstance(v, str) and len(v) <= 160):
+                safe.setdefault(k, v)
+    return json.dumps(safe)
 
 
 def _llm_turn_persist(viewer, role, content, ts, sid=None):

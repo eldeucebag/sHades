@@ -440,6 +440,9 @@ greet
             ("write <name> <content>", "the prompt shows how to write a file"),
             ("run <name>", "the prompt shows how to run a script"),
             ("python <name>", "the prompt shows python"),
+            ("ONLY as its own tool call",
+             "the prompt keeps python out of scripts (WASI cannot start a"
+             " second module from one)"),
             ("MicroPython", "the prompt names the python"),
             ("Never tell the member that a script has to be compiled",
              "the prompt forbids the 'compile it first' answer"),
@@ -632,6 +635,49 @@ greet
               "the detector is wrong")
     finally:
         sHades._llm_sandbox_request = real_request
+
+    # ---- 17. the tool result is ALWAYS valid JSON -------------------------
+    # a chatty run caps its stdout at 64 KiB client-side; the tool result
+    # must stay within LLM_TOOL_RESULT_MAX WITHOUT breaking the JSON (the
+    # old code sliced the SERIALIZED text and handed the model a string
+    # cut in half -- malformed exactly when a script was most productive)
+    big = {"ok": True, "stdout": "spin\n" * 13000, "stderr": "",
+           "exit_code": 0, "trapped": False, "error": "", "files": []}
+    raw = sHades._llm_tool_result_json(dict(big))
+    check("17 a huge stdout serializes back into VALID json",
+          len(raw) <= sHades.LLM_TOOL_RESULT_MAX
+          and isinstance(json.loads(raw), dict), (len(raw), raw[:80]))
+    parsed = json.loads(raw)
+    check("17b the head of the output survives, with a marker",
+          parsed["stdout"].startswith("spin\n")
+          and "truncated" in parsed["stdout"], parsed["stdout"][-40:])
+    skill_raw = sHades._llm_tool_result_json(
+        {"ok": True, "name": "s", "body": "x" * 8000})
+    parsed = json.loads(skill_raw)
+    check("17c a long skill body keeps its head and stays valid",
+          len(skill_raw) <= sHades.LLM_TOOL_RESULT_MAX
+          and len(parsed["body"]) > 64, (len(skill_raw), len(parsed["body"])))
+    check("17d a small result is byte-identical",
+          sHades._llm_tool_result_json({"ok": True, "stdout": "hi"})
+          == '{"ok": true, "stdout": "hi"}')
+
+    # ---- 18. python inside a script: the shell parts still run, and the
+    # model gets a recipe instead of a bare 'command not found' ---------
+    r = sb.run_script("write seen.txt 'from the shell'\n"
+                      "python task.py\n")
+    check("18 a script's shell lines run even when it tries python",
+          any(f.get("name") == "seen.txt" for f in (r.get("files") or [])
+              ) or "from the shell" in (r.get("stdout") or ""), r)
+    check("18b the failure carries the recipe (own tool call)",
+          "[hint] python does not work INSIDE a script" in
+          (r.get("stderr") or "")
+          and "cmd='python'" in (r.get("stderr") or ""), r.get("stderr"))
+    # and the recipe works end to end: the client dispatches python itself
+    sb.run_command("write", ["task.py", "print('ran as own call')"])
+    r = sb.run_command("python", ["task.py"])
+    check("18c python as its own tool call runs the file",
+          r.get("exit_code") == 0 and "ran as own call" in (r.get("stdout")
+                                                            or ""), r)
 
     print("sandbox round trip: %d checks, %d failed" % (len(PASS) + len(FAIL),
                                                         len(FAIL)))

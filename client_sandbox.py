@@ -210,6 +210,15 @@ class ClientSandbox:
         text = str(script or "")
         if not text.strip():
             raise SandboxError("the script is empty")
+        # a script cannot run python itself: WASI has no fork/exec, so the
+        # toolbox cannot start the (separate) python module -- only the
+        # CLIENT dispatches python, and only as a direct cmd call. When the
+        # script tried, turn the shell's bare "command not found" into a
+        # recipe the model can act on (the shell parts still ran; their
+        # output and any files they wrote are kept).
+        wants_python = any(
+            line.split("#", 1)[0].strip().startswith(("python ", "python3 "))
+            for line in text.split("\n"))
         name = ".model_script.sh"
         path = os.path.join(self.root, name)
         with open(path, "wb") as f:
@@ -221,6 +230,15 @@ class ClientSandbox:
                 os.remove(path)
             except OSError:
                 pass
+        if wants_python and "python" in (result.get("stderr") or "") \
+                and "command not found" in (result.get("stderr") or ""):
+            result["stderr"] = ((result.get("stderr") or "").rstrip("\n")
+                                + "\n[hint] python does not work INSIDE a"
+                                " script (the box cannot start a second"
+                                " module): send it as its OWN tool call --"
+                                " cmd='python', args=['file.py']. Your shell"
+                                " lines above still ran and their files are"
+                                " in the box.\n")
         result["command"] = "script"
         # the listing is taken while the temporary script still exists:
         # it is the harness's file, not the model's
