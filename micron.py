@@ -185,31 +185,40 @@ def _micron_runs(s):
 def micron_parse(text):
     """Parse a micron page into block dicts:
       {"type": "directive", "key", "value"}
-      {"type": "heading", "runs": [...]}
+      {"type": "heading", "runs": [...], "depth": int}
       {"type": "sep"}
       {"type": "para", "runs": [...], "center": bool}
       {"type": "code", "text": "..."}
+    Delimiter and comment rules follow nomadnet's MicronParser (verified
+    against 0.9.8): a literal block opens and closes on an EXACT "`=" line
+    (leading whitespace makes it ordinary text), an escaped "\\`=" line
+    inside a literal renders as "`=", and a bare "#" line is a comment.
+    A heading line that carries a form field ("`<name`") parses as a
+    normal line -- nomadnet strips the heading status so the field stays
+    an input.
     """
     blocks = []
     literal = None
     for raw in (text or "").split("\n"):
-        if not raw and literal is None:
-            continue    # blank line: spacing comes from the layout, not a block
-        if literal is not None:
-            if raw.strip() == "`=":
+        if raw == "`=":                        # EXACT line (no strip): parity
+            if literal is None:
+                literal = []
+            else:
                 blocks.append({"type": "code", "text": "\n".join(literal)})
                 literal = None
-            else:
-                literal.append(raw)
             continue
-        if raw.strip() == "`=":
-            literal = []
+        if literal is not None:
+            literal.append("`=" if raw == "\\`=" else raw)
             continue
+        if not raw:
+            continue    # blank line: spacing comes from the layout, not a block
         if raw.startswith("#!"):
             key, _, value = raw[2:].partition("=")
             blocks.append({"type": "directive", "key": key.strip(),
                            "value": value.strip()})
             continue
+        if raw.startswith("#"):
+            continue                            # comment line (nomadnet parity)
         if raw.strip() == "-":
             blocks.append({"type": "sep"})
             continue
@@ -218,7 +227,14 @@ def micron_parse(text):
                            "center": False})
             continue
         if raw.startswith(">"):
-            blocks.append({"type": "heading", "runs": _micron_runs(raw[1:].strip())})
+            depth = len(raw) - len(raw.lstrip(">"))
+            content = raw[depth:]
+            if "`<" in content:                 # fields kill the heading status
+                blocks.append({"type": "para", "runs": _micron_runs(content),
+                               "center": False})
+                continue
+            blocks.append({"type": "heading", "runs": _micron_runs(content.strip()),
+                           "depth": depth})
             continue
         if raw.startswith("c") and not raw.startswith("c`"):
             blocks.append({"type": "para", "runs": _micron_runs(raw[1:]),
@@ -240,9 +256,55 @@ def micron_page_bg(blocks, theme=None):
     return micron_hex3(bg) if bg else None
 
 
-def runs_to_markup(runs, escape):
+def _hex_lum(hex6):
+    """Relative luminance (0..1) of a #rrggbb string; 0.5 on garbage."""
+    h = (hex6 or "").lstrip("#")
+    if len(h) == 3:
+        h = "".join(c + c for c in h)
+    if len(h) != 6:
+        return 0.5
+    try:
+        r, g, b = (int(h[i:i + 2], 16) / 255.0 for i in (0, 2, 4))
+    except ValueError:
+        return 0.5
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def micron_bg_text(hex6, page_bg=None):
+    """The color to PAINT an inverse (B) run's text in. Kivy markup has no
+    background, so the closest stand-in for NomadNet's inverse video is
+    text in the run's bg color -- which is invisible when that shade sits
+    on a page background of nearly the same luminance (B333 on the dark
+    theme). When the two shades stop separating, push the text toward the
+    page's opposite extreme so the run stays legible and hue-true."""
+    h = (hex6 or "").lstrip("#")
+    if len(h) == 3:
+        h = "".join(c + c for c in h)
+    if len(h) != 6:
+        return micron_hex3(hex6) or hex6
+    page = (page_bg or "").lstrip("#")
+    if len(page) == 3:
+        page = "".join(c + c for c in page)
+    page_lum = _hex_lum(page) if len(page) == 6 else 0.06   # dark theme default
+    lum = _hex_lum(h)
+    if abs(lum - page_lum) >= 0.22:
+        return "#" + h.lower()
+    mix = 0.65 if page_lum < 0.5 else -0.65     # away from the page shade
+    out = []
+    for i in (0, 2, 4):
+        c = int(h[i:i + 2], 16) / 255.0
+        c = min(1.0, max(0.0, c + mix * (1.0 - c) if mix > 0 else c * (1 + mix)))
+        out.append("%02x" % round(c * 255))
+    return "#" + "".join(out)
+
+
+def runs_to_markup(runs, escape, page_bg=None):
     """Runs -> one Kivy markup string; links become [ref=target] spans.
-    `escape` is the host module's markup escaper (adds &/&bl;/&br;)."""
+    `escape` is the host module's markup escaper (adds &/&bl;/&br;).
+    `page_bg` (a hex the caller already resolved from the page directive
+    or theme) lets inverse (B) runs keep their legibility: Kivy markup
+    has no background, so a B run is painted in its bg color, adjusted
+    when that shade would vanish against the page behind it."""
     out = []
     for r in runs:
         piece = escape(r.get("text", ""))
@@ -255,7 +317,8 @@ def runs_to_markup(runs, escape):
         if r.get("fg"):
             piece = "[color=" + r["fg"] + "]" + piece + "[/color]"
         if r.get("bg"):
-            piece = "[color=" + r["bg"] + "]" + piece + "[/color]"
+            piece = "[color=" + micron_bg_text(r["bg"], page_bg) + "]" \
+                + piece + "[/color]"
         if r.get("link"):
             piece = "[ref=" + escape(r["link"]) + "]" + piece + "[/ref]"
         out.append(piece)

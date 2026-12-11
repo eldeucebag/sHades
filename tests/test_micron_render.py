@@ -92,6 +92,51 @@ def main():
     b = blocks("`=\nunterminated")
     check("unterminated literal block still emitted", b[0]["type"] == "code"
           and b[0]["text"] == "unterminated", b)
+    # nomadnet parity (0.9.8 MicronParser.parse_line): the delimiter is an
+    # EXACT "`=" line -- leading whitespace makes it ordinary text; and an
+    # escaped "\`=" INSIDE a literal renders as "`="
+    b = blocks("`=\ncode\n  `=\nafter")
+    check("indented delimiter is literal text (exact-line rule)",
+          b[0] == {"type": "code", "text": "code\n  `=\nafter"}, b)
+    b = blocks("`=\nx\n\\`=\ny\n`=\nz")
+    check("escaped delimiter inside a literal renders as a backtick-equals",
+          b[0] == {"type": "code", "text": "x\n`=\ny"}, b)
+    b = blocks("`=\n    indent kept\n\ttab kept\n`=")
+    check("code block preserves indentation verbatim",
+          b[0]["text"] == "    indent kept\n\ttab kept", b[0])
+
+    # ---- comments (nomadnet parity): a bare '#' line is a comment ----
+    b = blocks("visible\n# a comment\n#!bg=13a\nmore")
+    check("bare '#' line is a comment, directives still parse",
+          [x["type"] for x in b] == ["para", "directive", "para"]
+          and b[1]["key"] == "bg", b)
+    b = blocks("\\# not a comment")
+    check("escaped '#' renders", b[0]["runs"] == [{"text": "# not a comment"}], b[0])
+
+    # ---- headings: depth + fields kill the heading status (nomadnet) ----
+    b = blocks(">> Deep\n> Top")
+    check("heading depth parsed", b[0] == {"type": "heading",
+          "runs": [{"text": "Deep"}], "depth": 2}
+          and b[1]["depth"] == 1, b)
+    b = blocks("> `B333`<msg`>`b")
+    frun = next((r for r in b[0]["runs"] if r.get("field")), None)
+    check("a heading carrying a field parses as a normal line",
+          b[0]["type"] == "para" and frun is not None
+          and frun.get("field") == "msg" and frun.get("bg") == "#333333", b[0])
+
+    # ---- inverse (B) runs: text color stays legible against the page ----
+    check("dark bg run lightens on a dark page",
+          micron.micron_bg_text("#333333", "#0e0f12") != "#333333"
+          and micron._hex_lum(micron.micron_bg_text("#333333", "#0e0f12")) > 0.4,
+          micron.micron_bg_text("#333333", "#0e0f12"))
+    check("light bg run is untouched on a dark page",
+          micron.micron_bg_text("#88ee88", "#0e0f12") == "#88ee88")
+    check("bg run adjusts against a light page too",
+          micron.micron_bg_text("#eeeeee", "#f5f5f0") != "#eeeeee")
+    m = micron.runs_to_markup([{"text": "inv", "bg": "#333333"}],
+                              lambda s: s, page_bg="#0e0f12")
+    check("markup uses the adjusted bg color",
+          "[color=" + micron.micron_bg_text("#333333", "#0e0f12") + "]" in m, m)
 
     # ---- partials ----
     r = blocks("`{:/page/sHades/messages.mu`8`channel=abc}")[0]["runs"]

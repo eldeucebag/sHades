@@ -446,12 +446,21 @@ class SiteMixin:
                 container.add_widget(MicronSep())
                 continue
             if t == "heading":
-                container.add_widget(self._micron_label(
-                    runs_to_markup(b["runs"], _escape), heading=True))
+                lbl = self._micron_label(
+                    runs_to_markup(b["runs"], _escape, page_bg=bg),
+                    heading=True)
+                # nomadnet heading depth: every '>' steps the section size
+                # down (heading1..headingN styles); md_to_micron emits one
+                # level, hand-authored pages may nest deeper
+                depth = max(1, min(4, b.get("depth", 1)))
+                lbl.font_size = sp(18 - 2 * (depth - 1))
+                container.add_widget(lbl)
                 continue
             if t == "code":
+                # monospace face (the parser preserves indentation verbatim;
+                # Kivy does not expand tabs, so widen them first)
                 container.add_widget(self._micron_label(
-                    _escape(b["text"]), code=True))
+                    _escape(b["text"].replace("\t", "    ")), code=True))
                 continue
             runs = b.get("runs") or []
             for r in runs:
@@ -501,7 +510,8 @@ class SiteMixin:
                         "[i][media: %s][/i]" % _escape(runs[0].get("link") or "")))
             else:
                 container.add_widget(self._micron_label(
-                    runs_to_markup(runs, _escape), center=b.get("center")))
+                    runs_to_markup(runs, _escape, page_bg=bg),
+                    center=b.get("center")))
 
     def _add_site_applet(self, container, cid, run):
         """A .wasm applet reference: fetch the module bytes and the hub's
@@ -692,7 +702,10 @@ class SiteMixin:
                 self._site_fields[name] = inp
                 row.add_widget(inp)
             elif r.get("link") or (r.get("text") or "").strip():
-                lbl = self._micron_label(runs_to_markup([r], _escape))
+                lbl = self._micron_label(
+                    runs_to_markup([r], _escape,
+                                   page_bg=micron_page_bg(
+                                       [], self._site_theme)))
                 lbl.size_hint_x = None
                 lbl.bind(texture_size=lambda inst, ts: setattr(
                     inst, "width", max(dp(48), ts[0])))
@@ -796,6 +809,10 @@ class SiteMixin:
         lbl = MicronRefLabel(markup=True, text=markup)
         lbl.size_hint_y = None
         lbl.font_size = sp(18) if heading else (sp(13) if code else sp(15))
+        if code:
+            # a code block must keep its alignment: the body face is
+            # proportional, the mono face is what MeshMono is registered for
+            lbl.font_name = "MeshMono"
         lbl.halign = "center" if center else "left"
         lbl.color = (0.62, 0.65, 0.7, 1) if code else (0.88, 0.9, 0.93, 1)
         lbl.bind(width=lambda inst, w: setattr(inst, "text_size", (w, None)))
