@@ -154,7 +154,7 @@ FIELD_ATTACHMENTS = LXMF.FIELD_FILE_ATTACHMENTS  # 0x05 — envelope ours (plan 
 
 # P11 version bridge: the server knows its own version. Lockstep with
 # buildozer.spec and kivy_client.APP_VERSION (tests/test_update_meta.py).
-SERVER_VERSION = "0.36.58"
+SERVER_VERSION = "0.36.59"
 
 # ----------------------------------------------------------------------------------
 # Database
@@ -3940,12 +3940,50 @@ def _voice_leave_all(viewer):
     return touched
 
 
+TRACK_KINDS = ("cam", "scr")
+
+
+def _validated_tracks(tracks):
+    """Optional video tracks on a voice join (plan_videochat.md): each
+    of {"cam", "scr"} carries a track destination hash, an fps cap and
+    frame bounds. Returns a clean dict, or None when nothing was asked.
+    Unknown kinds or shapes raise ValueError -- a typo must fail
+    loudly, not ride the roster."""
+    if tracks in (None, "", {}):
+        return None
+    if not isinstance(tracks, dict):
+        raise ValueError("tracks must be an object")
+    out = {}
+    for kind, t in tracks.items():
+        if kind not in TRACK_KINDS or not isinstance(t, dict):
+            raise ValueError("bad track kind %r" % (kind,))
+        dest = t.get("dest")
+        if not isinstance(dest, str) or len(dest) < 10 or len(dest) > 64:
+            raise ValueError("bad track dest")
+        try:
+            fps = int(t.get("fps"))
+            w = int(t.get("w"))
+            h = int(t.get("h"))
+        except (TypeError, ValueError):
+            raise ValueError("bad track numbers")
+        if not (1 <= fps <= 15) or not (16 <= w <= 1280) \
+                or not (16 <= h <= 720):
+            raise ValueError("track out of range")
+        out[kind] = {"dest": dest, "fps": fps, "w": w, "h": h}
+    return out or None
+
+
 def _voice_room_roster(cid):
     with VOICE_ROOMS_LOCK:
         members = VOICE_ROOMS.get(cid, {})
-        return [dict({"viewer": v}, **{
-            "dest": m["dest"], "muted": m["muted"], "at": m["at"]})
-            for v, m in members.items()]
+        rows = []
+        for v, m in members.items():
+            row = {"viewer": v, "dest": m["dest"], "muted": m["muted"],
+                   "at": m["at"]}
+            if m.get("tracks"):
+                row["tracks"] = m["tracks"]
+            rows.append(row)
+        return rows
 
 
 def _voice_emit_roster(cid, reason="change"):
@@ -3983,6 +4021,10 @@ def api_v1_voice_join(viewer, data, link_id):
     if not dest or len(dest) < 10:
         # The roster hands out peer link targets; an empty one is useless.
         return {"ok": 0, "error": "dest required", "code": 400}
+    try:
+        tracks = _validated_tracks(data.get("tracks"))
+    except ValueError as e:
+        return {"ok": 0, "error": "bad tracks: %s" % e, "code": 400}
     if not has_perm(viewer, cid, PERMS["VIEW"]):
         return {"ok": 0, "error": "view permission required", "code": 403}
     _sweep_voice_rooms()
@@ -3991,8 +4033,10 @@ def api_v1_voice_join(viewer, data, link_id):
         RNS.log("voice join %s drops old room %s" % (viewer[:8], t[:8]),
                 RNS.LOG_NOTICE)
     with VOICE_ROOMS_LOCK:
-        VOICE_ROOMS.setdefault(cid, {})[viewer] = {
-            "dest": dest, "muted": muted, "at": now()}
+        entry = {"dest": dest, "muted": muted, "at": now()}
+        if tracks:
+            entry["tracks"] = tracks
+        VOICE_ROOMS.setdefault(cid, {})[viewer] = entry
     for t in sorted(set(touched) - {cid}):
         _voice_emit_roster(t, "left")
     _voice_emit_roster(cid, "joined")

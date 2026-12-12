@@ -79,22 +79,28 @@ Caveats stated plainly:
 ## 3. Capacity model for 4 concurrent streams
 
 Per-stream budgets (MJPEG, all-intra — every frame decodes standalone,
-so there is no reference chain and dropped frames cost nothing later):
+so there is no reference chain and dropped frames cost nothing later).
+Sizes and costs are MEASURED (receipt: `tools/bench_video_jpeg.py`,
+Pillow 12.1.1; static = flat frame + one shape, moving = ~2 % noise):
 
-| track | size | fps | packets/s @8 KB chunks | bitrate |
+| track | measured size | fps | packets/s @8094 B chunks | bitrate |
 | --- | --- | --- | --- | --- |
-| camera 320×240 q65 | ~8–12 KB/frame | 10 | ~10–15 | ~0.7–1.0 Mbps |
-| screen 960×600 q50 (motion) | ~25–50 KB/frame | 8 | ~25–50 | ~1.6–3.2 Mbps |
-| screen (static, skip-identical) | keyframe-only | 8 | ~4–8 | ~0.3–0.6 Mbps |
+| camera 320×240 q65 | 2.4 KB static · 10.5 KB moving | 10 | ~3–20 | 0.2–0.85 Mbps |
+| screen 960×600 q50 | 11 KB static · 53 KB moving | 8 | ~11–56 | 0.7–3.4 Mbps |
 
-Frame sizes are estimates until the M1 bench pins them (JPEG encode
-cost + real captured-frame sizes on all three desktop platforms).
+Encode cost is not the bottleneck (1.0–2.5 ms/frame camera,
+5.8–10.3 ms/screen worst measured) — pacing and per-packet hub cost
+are. On the relay lane (400 B chunks → 383 B payload) a moving 960×600
+frame is ~139 chunks and a moving 1280×720 frame (84 KB measured) is
+~221 — under the 255-chunk ceiling but close enough that the ladder
+downshifts before the chunker refuses.
 
 Hub load, worst case — all 4 streams relayed (every pair undialable),
-6 other viewers, default-MTU-safe 400 B relay chunks at ~40 pkt/s per
-screen stream: inbound 160 pkt/s × 0.9 ms ≈ 0.15 core; fan-out
-160 × 6 = 960 pkt/s × 0.54 ms ≈ 0.52 core. **≈ 0.7 core — feasible but
-the binding constraint.** Direct P2P (the normal path) removes the hub
+6 other viewers, default-MTU-safe 400 B relay chunks at the measured
+moving-screen peak (~56 pkt/s per stream): inbound 224 pkt/s × 0.9 ms
+≈ 0.2 core; fan-out 224 × 6 = 1344 pkt/s × 0.54 ms ≈ 0.73 core.
+**≈ 0.9 core worst-worst and transient (motion bursts, then
+skip-identical) — feasible but the binding constraint.** Direct P2P (the normal path) removes the hub
 from the media plane entirely: hub carries zero media packets for 4
 streams; the load moves to each publisher's uplink and each viewer's
 downlink (~4–8 Mbps for 4 streams — fine on broadband, impossible on

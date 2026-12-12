@@ -160,6 +160,59 @@ def main():
     check("room survives with alice", cid in (sHades.VOICE_ROOMS or {}),
           str(dead))
 
+    # ---- video tracks (plan_videochat.md M1) ---------------------------
+    tracks = {"cam": {"dest": "a" * 40, "fps": 10, "w": 320, "h": 240}}
+    r = call("/api/v1/voice/join",
+             {"channel": cid, "dest": "aa11bb22cc33dd44", "tracks": tracks},
+             ident=a_ident)
+    check("re-join with tracks answers ok", r.get("ok") == 1, r)
+    me = [m for m in r.get("members", []) if m["viewer"] == ALICE]
+    check("join response carries the tracks",
+          bool(me) and me[0].get("tracks") == tracks, r)
+    ev = last_event(cid)
+    ev_me = [m for m in (ev or {}).get("data", {}).get("members", [])
+             if m["viewer"] == ALICE]
+    check("roster event carries the tracks",
+          bool(ev_me) and ev_me[0].get("tracks") == tracks, ev)
+    r = call("/api/v1/voice/rooms", ident=a_ident)
+    room = r.get("rooms", {}).get(cid) or {}
+    me = [m for m in room.get("members", []) if m["viewer"] == ALICE]
+    check("rooms listing carries the tracks",
+          bool(me) and me[0].get("tracks") == tracks, r)
+
+    # refusals: every malformed shape fails loudly, none of them join
+    bads = [
+        ("unknown kind", {"vid": {"dest": "a" * 40, "fps": 10,
+                                  "w": 320, "h": 240}}),
+        ("fps over the cap", {"cam": {"dest": "a" * 40, "fps": 20,
+                                      "w": 320, "h": 240}}),
+        ("short dest", {"cam": {"dest": "abc", "fps": 10,
+                                "w": 320, "h": 240}}),
+        ("huge frame", {"cam": {"dest": "a" * 40, "fps": 10,
+                                "w": 4096, "h": 720}}),
+        ("non-object track", {"cam": "yes"}),
+    ]
+    for name, t in bads:
+        r = call("/api/v1/voice/join",
+                 {"channel": cid, "dest": "5566778800aabbcc",
+                  "tracks": t}, ident=b_ident)
+        check("bad tracks refused: %s" % name, r.get("code") == 400, r)
+    check("refused joins left bob out",
+          BOB not in (sHades.VOICE_ROOMS.get(cid) or {}))
+
+    # a plain voice-only join still carries no tracks key
+    call("/api/v1/voice/join",
+         {"channel": cid, "dest": "5566778800aabbcc"}, ident=b_ident)
+    r = call("/api/v1/voice/rooms", ident=a_ident)
+    room = r.get("rooms", {}).get(cid) or {}
+    bob_row = [m for m in room.get("members", []) if m["viewer"] == BOB]
+    alice_row = [m for m in room.get("members", []) if m["viewer"] == ALICE]
+    check("voice-only join carries no tracks key",
+          bool(bob_row) and "tracks" not in bob_row[0], bob_row)
+    check("alice's tracks survive bob's plain join",
+          bool(alice_row) and alice_row[0].get("tracks") == tracks,
+          alice_row)
+
     # staleness sweep: timestamps forced past the cutoff, next join sweeps
     _sweep_check()
     check("staleness sweep emptied the room",

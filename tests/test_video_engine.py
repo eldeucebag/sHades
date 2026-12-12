@@ -1,0 +1,230 @@
+"""Video engine bench (plan_videochat.md M1): the media frame path with
+a fake transport, mirroring the voice unit bench (test_voice_p2p_unit).
+
+  1. two engines, both publishing a cam track, roster-driven dials:
+     frames flow BOTH ways over direct links, byte-identical through
+     chunking, and the hub face never carries a frame;
+  2. loss: a link dropping half its packets loses frames, not the
+     stream -- later complete frames still render (all-intra);
+  3. relay fallback: dial failures at the cap switch the publishers to
+     the hub face; receivers get the same frames via packet_relayed;
+  4. the fps ladder downshifts when ticks run late;
+  5. roster removal tears the per-kind link;
+  6. track_announce() returns only live tracks (the voice-join payload).
+"""
+import os
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import app_video  # noqa: E402
+import video_wire as vw  # noqa: E402
+
+PASS, FAIL = [], []
+
+A, B = "A" * 64, "B" * 64
+A_CAM, B_CAM = "a-cam-dest", "b-cam-dest"
+
+
+def check(name, cond, extra=""):
+    (PASS if cond else FAIL).append(name)
+    print(("PASS  " if cond else "FAIL  ") + name +
+          ("" if cond else "  | " + str(extra)))
+
+
+def body_of(n, seed=0):
+    return bytes((i * 31 + seed) % 256 for i in range(n))
+
+
+class BenchHub(object):
+    """Shared relay counter for the bench's per-engine hub faces."""
+
+    def __init__(self):
+        self.pubs = 0
+
+
+class RelayRoute(object):
+    """One engine's hub face: video_publish tags the frame with the
+    sender's track dest (the roster lookup the real hub does) and fans
+    it to the peer engine's packet_relayed."""
+
+    def __init__(self, hub, peer_engine, sender_dest):
+        self.hub = hub
+        self.peer_engine = peer_engine
+        self.sender_dest = sender_dest
+
+    def video_publish(self, cid, kind, pkt):
+        self.hub.pubs += 1
+        self.peer_engine.packet_relayed(self.sender_dest, pkt)
+
+
+def bench_factory(watcher, publisher, pub_dest, watcher_in_key,
+                  loss=0.0, fail=False, mdu=8111):
+    """watcher dials the publisher's track dest. The returned link
+    delivers the publisher's sends to the watcher keyed by pub_dest;
+    the publisher's inbound side registers the same link under
+    watcher_in_key (its derived view of the watcher's dest)."""
+    kind = vw.KIND_CAM
+
+    def factory(dest):
+        if fail:
+            return None
+        link = app_video.FakeLink(watcher, peer=pub_dest, loss=loss,
+                                  mdu=mdu)
+        publisher.accept_inbound(kind, watcher_in_key, link)
+        return link
+    return factory
+
+
+def roster_entry(viewer, cam_dest):
+    return {"viewer": viewer, "dest": viewer[0] + "-voice",
+            "tracks": {"cam": {"dest": cam_dest, "fps": 10,
+                               "w": 320, "h": 240}}}
+
+
+ROSTER = [roster_entry(A, A_CAM), roster_entry(B, B_CAM)]
+
+
+def main():
+    import random
+    random.seed(11)
+
+    # ---- 1: direct fan-out, both ways ----------------------------------
+    hub = BenchHub()
+    a = app_video.MediaEngine(viewer=A)
+    b = app_video.MediaEngine(viewer=B)
+    a.hub = RelayRoute(hub, b, A_CAM)      # the face reads lazily, at
+    b.hub = RelayRoute(hub, a, B_CAM)      # relay time, so wiring order is free
+    for eng, dest in ((a, A_CAM), (b, B_CAM)):
+        eng.publish_track(vw.KIND_CAM, fps=10, w=320, h=240)
+        eng.set_track_dest(vw.KIND_CAM, dest)
+        eng.set_room("room-1")
+    src_body = body_of(20000, seed=3)       # 3 chunks on the 8111 lane
+    a.attach_source(vw.KIND_CAM, lambda: src_body)
+    b.attach_source(vw.KIND_CAM, lambda: body_of(2000, seed=9))
+    got_b, got_a = [], []
+    b.attach_sink(lambda kind, dest, body, ts: got_b.append(body))
+    a.attach_sink(lambda kind, dest, body, ts: got_a.append(body))
+    a.set_link_factory(bench_factory(a, b, B_CAM, A_CAM))
+    b.set_link_factory(bench_factory(b, a, A_CAM, B_CAM))
+    a.start()
+    b.start()
+    a.on_roster("room-1", ROSTER)
+    b.on_roster("room-1", ROSTER)
+
+    deadline = time.time() + 3.0
+    while (len(got_b) < 3 or len(got_a) < 3) and time.time() < deadline:
+        time.sleep(0.05)
+    check("b received complete frames over the direct link",
+          len(got_b) >= 3, len(got_b))
+    check("frames reassemble byte-identical",
+          all(g == src_body for g in got_b), len(got_b))
+    check("a received b's frames too (both publish)",
+          len(got_a) >= 3, len(got_a))
+    check("the hub face never carried a frame", hub.pubs == 0, hub.pubs)
+    check("no relay pubs on the direct lane",
+          a.relay_pubs == 0 and b.relay_pubs == 0)
+    check("track_announce carries the live track",
+          a.track_announce() == {"cam": {"dest": A_CAM, "fps": 10,
+                                         "w": 320, "h": 240}},
+          a.track_announce())
+
+    # ---- 2: loss drops frames, not the stream ---------------------------
+    a_in = a._in_links[vw.KIND_CAM][B_CAM]
+    sent_before = a.frames_out
+    got_before = len(got_b)
+    a_in.loss = 0.5
+    time.sleep(1.0)
+    a_in.loss = 0.0
+    check("loss lost frames, not the stream",
+          len(got_b) > got_before + 1 and a.frames_out > sent_before,
+          "b=%d a_out=%d" % (len(got_b) - got_before,
+                             a.frames_out - sent_before))
+
+    # ---- 3: relay fallback at the dial cap -------------------------------
+    hub2 = BenchHub()
+    c = app_video.MediaEngine(viewer="C" * 64)
+    d = app_video.MediaEngine(viewer="D" * 64)
+    c.hub = RelayRoute(hub2, d, "c-cam-dest")
+    d.hub = RelayRoute(hub2, c, "d-cam-dest")
+    for eng, dest in ((c, "c-cam-dest"), (d, "d-cam-dest")):
+        eng.publish_track(vw.KIND_CAM, fps=10, w=320, h=240)
+        eng.set_track_dest(vw.KIND_CAM, dest)
+        eng.set_room("room-2")
+        eng._dial_retry_s = 0.001
+    relay_body = body_of(3000, seed=5)
+    c.attach_source(vw.KIND_CAM, lambda: relay_body)
+    d.attach_source(vw.KIND_CAM, lambda: body_of(3000, seed=6))
+    got_d, got_c = [], []
+    d.attach_sink(lambda kind, dest, body, ts: got_d.append(body))
+    c.attach_sink(lambda kind, dest, body, ts: got_c.append(body))
+    c.set_link_factory(bench_factory(c, d, "d-cam-dest", "c-cam-dest",
+                                     fail=True))
+    d.set_link_factory(bench_factory(d, c, "c-cam-dest", "d-cam-dest",
+                                     fail=True))
+    c.start()
+    d.start()
+    roster2 = [roster_entry("C" * 64, "c-cam-dest"),
+               roster_entry("D" * 64, "d-cam-dest")]
+    c.on_roster("room-2", roster2)
+    d.on_roster("room-2", roster2)
+
+    deadline = time.time() + 6.0
+    while (len(got_d) < 2 or len(got_c) < 2) and time.time() < deadline:
+        time.sleep(0.05)
+    check("relay: d received c's frames via the hub face",
+          len(got_d) >= 2, len(got_d))
+    check("relay: c received d's frames via the hub face",
+          len(got_c) >= 2, len(got_c))
+    check("relay bodies reassemble byte-identical",
+          all(g == relay_body for g in got_d), len(got_d))
+    check("relay engaged after the dial cap",
+          c.relay_pubs > 0 and d.relay_pubs > 0,
+          (c.relay_pubs, d.relay_pubs))
+    check("no direct links formed on the failed lane",
+          not c._out_links and not d._out_links)
+    check("every relay frame rode the hub face",
+          hub2.pubs >= c.relay_pubs + d.relay_pubs,
+          (hub2.pubs, c.relay_pubs, d.relay_pubs))
+    c.leave()
+    d.leave()
+
+    # ---- 4: late ticks downshift the fps ladder ---------------------------
+    e = app_video.MediaEngine(viewer="E" * 64)
+    e.publish_track(vw.KIND_CAM, fps=10, w=320, h=240)
+    e.set_track_dest(vw.KIND_CAM, "e-cam-dest")
+    e.set_room("room-3")
+
+    def slow_src():
+        time.sleep(0.25)
+        return body_of(500, seed=1)
+    e.attach_source(vw.KIND_CAM, slow_src)
+    e.start()
+    time.sleep(2.0)
+    check("late ticks downshifted the fps ladder",
+          e.fps(vw.KIND_CAM) < 10 and e.late_ticks.get(vw.KIND_CAM, 0) >= 3,
+          (e.fps(vw.KIND_CAM), e.late_ticks, e.ladder_drops))
+    check("the ladder kept publishing", e.frames_out > 0, e.frames_out)
+    e.leave()
+
+    # ---- 5: roster removal tears the per-kind link ------------------------
+    check("a holds one direct link before removal",
+          list(a._out_links) == [(vw.KIND_CAM, B_CAM)], list(a._out_links))
+    the_link = a._out_links[(vw.KIND_CAM, B_CAM)]
+    a.on_roster("room-1", [roster_entry(A, A_CAM)])
+    check("roster removal tore the link",
+          a._out_links == {} and not the_link.alive)
+    check("pinned peers cleared",
+          a._pinned.get(vw.KIND_CAM, {}) == {}, a._pinned)
+
+    a.leave()
+    b.leave()
+    check("leave stops the loops",
+          a.room_cid is None and b.room_cid is None)
+
+    print("RESULT: %d pass, %d fail" % (len(PASS), len(FAIL)))
+    sys.exit(1 if FAIL else 0)
+
+
+if __name__ == "__main__":
+    main()

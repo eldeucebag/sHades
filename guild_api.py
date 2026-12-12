@@ -260,10 +260,13 @@ class GuildAPI:
 
     # Voice rooms: the hub is the directory; the roster here, audio over
     # direct peer links below (tay, 2026-11-23).
-    def voice_join(self, channel, dest, muted=False):
-        return self._request_json(
-            "/api/v1/voice/join",
-            {"channel": channel, "dest": dest, "muted": bool(muted)})
+    def voice_join(self, channel, dest, muted=False, tracks=None):
+        """Join the room's voice roster; tracks (plan_videochat.md) is
+        the optional video announce: {"cam": {...}, "scr": {...}}."""
+        data = {"channel": channel, "dest": dest, "muted": bool(muted)}
+        if tracks:
+            data["tracks"] = tracks
+        return self._request_json("/api/v1/voice/join", data)
 
     def voice_leave(self):
         return self._request_json("/api/v1/voice/leave", {})
