@@ -30,3 +30,5 @@ bin/
 # OS
 .DS_Store
 sHades-client-local.exe.spec
+*.log.txt
+hermes-bot/

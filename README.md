@@ -123,27 +123,35 @@ Just people, their communities and a network.
 
 ## hermes bot (hermes_bot.py)
 
-A standalone LXMF peer that answers DMs with the [hermes-agent](https://github.com/NousResearch/hermes-agent)
-installed on this node: it announces as a normal guild peer (display name "Hermes"),
-and every DM it receives is run through `hermes chat` with a **per-peer persistent
-session** (`--continue sHades-<hash8>`), so each peer keeps its own conversation
-across messages. `/help` and `/new` are handled locally.
+A guild member that answers chat with the [hermes-agent](https://github.com/NousResearch/hermes-agent)
+installed on this node. Two lanes:
+
+- **Guild chat**: connects to the default sHades community hub
+  (`DEFAULT_HUB_ADDRESS` in kivy_client.py — override `hub_tcp` in the bot's
+  config), discovers the guild's `nomadnetwork.node` from its announce
+  (or set `guild_node_hash`), joins, and polls the configured channels.
+  A message containing the trigger (default `!hermes`) is answered in
+  the channel with a per-channel persistent hermes session.
+- **DMs**: the standing LXMF delivery lane — `/help`, `/new`, anything
+  else goes to hermes (deny-all until allowlisted, below).
 
 ```
-sudo cp hermes-bot.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now hermes-bot
+mkdir -p ~/.config/systemd/user
+cp hermes-bot.service ~/.config/systemd/user/
+systemctl --user daemon-reload && systemctl --user enable --now hermes-bot
+loginctl enable-linger "$USER"        # keep it running headless
 ```
 
-Allowlist: the bot denies everyone by default. It reads the same `admin.txt`
-the guild boots from (`~/.sHades/admin.txt`, one 32-hex lxmf.delivery hash per
-line) — add your hash there and restart the bot. Set `"allow_all": true` in
-`hermes-bot/hermes_bot.json` to answer any peer (not recommended: hermes has
-tool access on this node; without a TTY unapproved tool use fails closed, and
-`--run-budget`/`--max-turns` bound every session).
+Security: hermes has tool access on this node. Channel triggers work for
+anyone in the configured channels (without a TTY unapproved tool use fails
+closed; `--run-budget`/`--max-turns` bound every session). DMs deny everyone
+until allowlisted — the bot reads the same `admin.txt` the guild boots from
+(`~/.sHades/admin.txt`, one 32-hex lxmf.delivery hash per line); restart the
+bot after editing. `"allow_all": true` in `hermes-bot/hermes_bot.json`
+opens DMs to any peer (not recommended).
 
 Config keys (JSON, `hermes-bot/hermes_bot.json`): `display_name`, `allow`,
 `seed_admins_from`, `allow_all`, `cooldown_s`, `run_budget_s`, `max_turns`,
-`reply_cap`, `announce_interval_s`, `listen_port` (optional extra
-TCPServerInterface). Tests: `python3 -m unittest tests.test_hermes_bot` (21,
-no mesh needed).
+`reply_cap`, `announce_interval_s`, `listen_port`, `guild_enable`, `hub_tcp`,
+`guild_node_hash`, `channels`, `trigger`, `poll_s`, `invite_code`. Tests:
+`python3 -m unittest tests.test_hermes_bot` (35, no mesh needed).

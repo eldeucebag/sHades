@@ -1,26 +1,28 @@
 #!/usr/bin/env python3
-"""sHades hermes-agent bot — a standalone LXMF peer that answers DMs with Hermes.
+"""sHades hermes-agent bot — a guild member that answers chat with Hermes.
 
-Architecture (mirrors the sHades guild conventions):
-  * Own RNS instance in its own configdir (share_instance = no) + AutoInterface,
-    so it is a first-class node on the mesh, exactly like sHades.py and the
-    integ-test peers. An optional TCPServerInterface can be added with --listen.
-  * Own LXMRouter + lxmf.delivery destination, announced as a normal peer
-    (display name configurable, default "Hermes"). Anyone on the mesh can DM it.
-  * Every inbound DM is answered by running `hermes chat -Q --query-file -`
-    with a per-peer persistent session (--continue sHades-<hash8>), so each
-    peer keeps its own conversation across messages. /new starts over.
+Two lanes, one identity:
 
-Mesh-unsafe bits (RNS/LXMF imports, router setup, announce loop) live inside
-main(); the policy core (allowlist, rate limit, ANSI strip, argv building,
-command dispatch) is import-light so tests/test_hermes_bot.py can exercise it
-on stdlib alone, matching the repo's "pure stdlib, no mesh" test philosophy.
+* **Guild chat** (primary): dials the hub's node destination over TCP,
+  identifies with its LXMF identity, joins the guild, then polls each
+  enabled channel. A message containing the trigger (default "!hermes")
+  is answered IN the channel via the guild API (post_v1). Uses the
+  repo's own GuildAPI client (guild_api.py) — the same wire the Kivy
+  client speaks. Hub discovery: `hub_tcp` config ("host:port"), or
+  "auto" (read the TCPServerInterface port from the hub's rns config).
+* **DMs**: the standing LXMF delivery lane — any peer that can reach
+  the bot's lxmf.delivery destination DMs it directly.
 
-Security: hermes runs with tool access as the bot's user. The default config
-allows nobody (allow_all false, allow empty) — every DM gets a "not authorized"
-notice until you add peer hashes to "allow" or set "allow_all" true. Without a
-TTY hermes cannot interactively approve tools, so unapproved tool use fails
-closed; --run-budget/--max-turns bound every session at creation.
+Policy core (allowlist, cooldown, trigger parsing, argv building,
+dispatch) is import-light so tests/test_hermes_bot.py runs on stdlib
+alone, matching this repo's "pure stdlib, no mesh" test philosophy.
+
+Security: hermes runs with tool access as the bot's user. Channel and
+DM access are gated: DMs deny everyone until allowlisted (admin.txt
+seed); channels only answer messages that carry the trigger prefix and
+only in configured channels. Without a TTY hermes cannot approve tools
+interactively (unapproved use fails closed); --run-budget/--max-turns
+bound every session at creation.
 """
 import argparse
 import json
@@ -33,35 +35,52 @@ import time
 from collections import deque
 
 REPLY_CAP_DEFAULT = 4000
-COOLDOWN_DEFAULT = 15          # seconds between hermes runs per peer
-RUN_BUDGET_DEFAULT = 300       # hermes --run-budget at session creation
-MAX_TURNS_DEFAULT = 12         # hermes --max-turns at session creation
+COOLDOWN_DEFAULT = 15
+RUN_BUDGET_DEFAULT = 300
+MAX_TURNS_DEFAULT = 12
 ANNOUNCE_INTERVAL_S = 300
-HERMES_TIMEOUT_PAD_S = 60      # wall-clock cap = run_budget + pad
+HERMES_TIMEOUT_PAD_S = 60
+BOT_LISTEN_PORT_DEFAULT = 6667      # this bot's own TCPServerInterface (DM lane)
+POLL_S_DEFAULT = 6
+TRIGGER_DEFAULT = "!hermes"
 
-HELP_TEXT = """Hermes bot — I answer DMs with the hermes-agent on this node.
-Commands:
-  /help   this text
-  /new    start a fresh conversation (forgets prior context)
-Anything else goes to hermes. Long tasks can take a few minutes."""
+HELP_TEXT = """Hermes bot — I answer chat with the hermes-agent on this node.
+In channels: prefix your question with %s
+In DMs: /help (this text), /new (fresh conversation), anything else goes to hermes."""
 
 
 # ── config ────────────────────────────────────────────────────────────────
 
 DEFAULT_CONFIG = {
     "display_name": "Hermes",
+    # DM lane
     "allow": [],                  # 32-hex lxmf.delivery hashes
-    "seed_admins_from": os.path.expanduser("~/.sHades/admin.txt"),
-                                  # same file sHades.py boots from (one hash per
-                                  # line, '#' comments); missing file -> no-op
+    "seed_admins_from": "~/.sHades/admin.txt",
+                                  # same file sHades.py boots from (one hash
+                                  # per line, '#' comments); missing -> no-op
     "allow_all": False,
     "cooldown_s": COOLDOWN_DEFAULT,
     "run_budget_s": RUN_BUDGET_DEFAULT,
     "max_turns": MAX_TURNS_DEFAULT,
     "reply_cap": REPLY_CAP_DEFAULT,
     "announce_interval_s": ANNOUNCE_INTERVAL_S,
-    "listen_port": None,          # optional TCPServerInterface port
+    "listen_port": BOT_LISTEN_PORT_DEFAULT,   # own TCPServerInterface (DM lane)
+    # guild lane
+    "guild_enable": True,
+    "hub_tcp": "199.231.189.136:29221",
+                                  # the official sHades community hub (the same
+                                  # DEFAULT_HUB_ADDRESS kivy_client ships with)
+    "guild_node_hash": "",        # optional; empty = auto-discover from announces
+    "channels": ["general"],
+    "trigger": TRIGGER_DEFAULT,
+    "poll_s": POLL_S_DEFAULT,
+    "invite_code": "",
 }
+
+
+def is_user_hash(h):
+    return isinstance(h, str) and len(h) == 32 and \
+        all(c in "0123456789abcdef" for c in h.lower())
 
 
 def load_config(path):
@@ -94,12 +113,10 @@ def load_config(path):
             seen.add(h)
             allow.append(h)
     cfg["allow"] = allow
+    chans = cfg["channels"] if isinstance(cfg["channels"], list) else []
+    cfg["channels"] = [str(c).lstrip("#").strip() for c in chans if str(c).strip()]
+    cfg["channels"] = cfg["channels"] or list(DEFAULT_CONFIG["channels"])
     return cfg
-
-
-def is_user_hash(h):
-    return isinstance(h, str) and len(h) == 32 and \
-        all(c in "0123456789abcdef" for c in h.lower())
 
 
 def is_allowed(peer_hash, cfg):
@@ -108,22 +125,32 @@ def is_allowed(peer_hash, cfg):
     return peer_hash in cfg["allow"]
 
 
+def parse_hub_tcp(text):
+    """Validate the hub address ('host:port'). Returns it or None."""
+    if not text or ":" not in str(text):
+        return None
+    host, port = str(text).rsplit(":", 1)
+    if not host or not port.isdigit():
+        return None
+    return "%s:%s" % (host, port)
+
+
 # ── rate limiting ─────────────────────────────────────────────────────────
 
 class RateLimiter:
-    """Per-peer cooldown: one hermes run per cooldown_s, everyone else waits."""
+    """Per-key cooldown: one hermes run per cooldown_s, everyone else waits."""
 
     def __init__(self, cooldown_s):
         self.cooldown_s = cooldown_s
         self.last = {}
 
-    def check(self, peer_hash, now=None):
+    def check(self, key, now=None):
         now = time.monotonic() if now is None else now
-        prev = self.last.get(peer_hash, 0 - self.cooldown_s)
+        prev = self.last.get(key, 0 - self.cooldown_s)
         wait = self.cooldown_s - (now - prev)
         if wait > 0:
             return False, wait
-        self.last[peer_hash] = now
+        self.last[key] = now
         return True, 0
 
 
@@ -143,10 +170,24 @@ def cap_reply(text, cap):
     return text
 
 
+def extract_trigger(text, trigger):
+    """'!hermes how do X' -> 'how do X'; None when the message is not for us.
+    The trigger may lead the message or appear anywhere in it."""
+    text = (text or "").strip()
+    if not trigger:
+        return None
+    low = text.lower()
+    idx = low.find(trigger.lower())
+    if idx < 0:
+        return None
+    rest = text[idx + len(trigger):].strip()
+    return rest or None
+
+
 # ── sessions + hermes invocation ─────────────────────────────────────────
 
-def session_name(peer_hash, gen=1):
-    name = "sHades-" + peer_hash[:8]
+def session_name(peer_key, gen=1):
+    name = "sHades-" + re.sub(r"[^A-Za-z0-9]", "", peer_key)[:12]
     return name if gen <= 1 else "%s-%d" % (name, gen)
 
 
@@ -167,7 +208,8 @@ def run_hermes(message, session, created, cfg):
     try:
         proc = subprocess.run(
             argv, input=message, capture_output=True, text=True,
-            timeout=cfg["run_budget_s"] + 60, cwd=os.path.expanduser("~"))
+            timeout=cfg["run_budget_s"] + HERMES_TIMEOUT_PAD_S,
+            cwd=os.path.expanduser("~"))
     except subprocess.TimeoutExpired:
         return None, "hermes run exceeded its wall-clock cap; try a smaller ask."
     except OSError as e:
@@ -186,49 +228,78 @@ class Bot:
         self.cfg = cfg
         self.runner = runner or run_hermes
         self.limiter = RateLimiter(cfg["cooldown_s"])
-        self.sessions = {}            # peer_hash -> {"session": name, "gen": int}
+        self.sessions = {}            # key -> {"session": name, "gen": int}
+        self.cursors = {}             # channel -> last seen msg_id (guild lane)
+        self.own_hash = None          # set by main(); skip own channel posts
 
-    def load_sessions(self, path):
+    def load_state(self, path):
         try:
             with open(path) as f:
                 data = json.load(f)
             if isinstance(data, dict):
-                self.sessions = {k: v for k, v in data.items()
-                                 if is_user_hash(k) and isinstance(v, dict)
-                                 and "session" in v and isinstance(v.get("gen"), int)}
+                ss = data.get("sessions")
+                if isinstance(ss, dict):
+                    self.sessions = {k: v for k, v in ss.items()
+                                     if isinstance(k, str) and isinstance(v, dict)
+                                     and "session" in v and isinstance(v.get("gen"), int)}
+                cs = data.get("cursors")
+                if isinstance(cs, dict):
+                    self.cursors = {str(k): v for k, v in cs.items()
+                                    if isinstance(v, (int, str))}
         except (OSError, ValueError):
-            self.sessions = {}
+            self.sessions, self.cursors = {}, {}
 
-    def save_sessions(self, path):
+    def save_state(self, path):
         tmp = path + ".tmp"
         try:
             with open(tmp, "w") as f:
-                json.dump(self.sessions, f, indent=1)
+                json.dump({"sessions": self.sessions,
+                           "cursors": self.cursors}, f, indent=1)
             os.replace(tmp, path)
         except OSError:
             pass
 
-    def peer_state(self, peer_hash):
-        st = self.sessions.setdefault(peer_hash, {"session": session_name(peer_hash), "gen": 1})
+    def peer_state(self, key):
+        st = self.sessions.setdefault(key, {"session": session_name(key), "gen": 1})
         return st
 
-    def handle_message(self, text, peer_hash):
-        """Returns the reply string, or None to send nothing."""
+    def handle_dm(self, text, peer_hash):
+        """DM lane. Returns the reply string, or None to send nothing."""
         text = (text or "").strip()
         if not is_allowed(peer_hash, self.cfg):
-            return "not authorized — ask the node owner to allowlist your hash:\n" + peer_hash
+            return ("not authorized — ask the node owner to allowlist your "
+                    "hash (admin.txt):\n" + peer_hash)
         if text in ("/help", "/start"):
-            return HELP_TEXT
+            return HELP_TEXT % self.cfg["trigger"]
         if text == "/new":
-            st = self.peer_state(peer_hash)
+            st = self.peer_state("dm:" + peer_hash)   # same key _run_for uses
             st["gen"] += 1
-            st["session"] = session_name(peer_hash, st["gen"])
+            st["session"] = session_name("dm:" + peer_hash, st["gen"])
             return "new conversation started (the old one is forgotten)."
-        ok, wait = self.limiter.check(peer_hash)
+        ok, wait = self.limiter.check("dm:" + peer_hash)
         if not ok:
             return "slow down — one request per %ds (%.0fs left)." % (
                 self.cfg["cooldown_s"], wait)
-        st = self.peer_state(peer_hash)
+        return self._run_for("dm:" + peer_hash, text)
+
+    def handle_channel(self, channel, msg):
+        """Guild lane: one /api/messages row. Returns (reply, None) — post it
+        back into the same channel — or (None, *) to ignore."""
+        content = (msg.get("content") or "").strip()
+        author = msg.get("author_hash") or ""
+        if self.own_hash and author == self.own_hash:
+            return None, None
+        question = extract_trigger(content, self.cfg["trigger"])
+        if question is None:
+            return None, None
+        ok, _ = self.limiter.check("ch:" + channel)
+        if not ok:
+            return None, None                    # busy answering: skip quietly
+        reply = self._run_for("ch:%s:%s" % (channel, author[:8]), question)
+        return reply, None
+
+    def _run_for(self, key, text):
+        st = self.peer_state(key)
         created = st.get("gen_started") != st["gen"]
         reply, err = self.runner(text, st["session"], created, self.cfg)
         st["gen_started"] = st["gen"]
@@ -239,25 +310,47 @@ class Bot:
 
 # ── mesh (only reached from main) ─────────────────────────────────────────
 
-def write_rns_config(rns_configdir, listen_port):
+def write_rns_config(rns_configdir, listen_port, hub_tcp=None):
+    """AutoInterface (LAN DM lane) + own TCPServerInterface (direct dial) +
+    a TCP Client Interface to the hub (guild lane), written BEFORE RNS init —
+    interfaces added after init are invisible to the running instance.
+    Shape matches sHades.py's config (RNS 1.1.3 requires the type= key)."""
     os.makedirs(rns_configdir, exist_ok=True)
     cfgfile = os.path.join(rns_configdir, "config")
     if os.path.exists(cfgfile):
         return
     with open(cfgfile, "w") as f:
         f.write("[reticulum]\n  enable_transport = no\n  share_instance = no\n\n"
-                "[interfaces]\n")
-        if listen_port:
-            # same shape sHades.py writes: `type` is mandatory in RNS 1.1.3
-            f.write("  [[TCPServerInterface]]\n"
-                    "    type = TCPServerInterface\n"
+                "[interfaces]\n"
+                "  [[AutoInterface]]\n"
+                "    type = AutoInterface\n"
+                "    enabled = yes\n"
+                "  [[TCPServerInterface]]\n"
+                "    type = TCPServerInterface\n"
+                "    enabled = yes\n"
+                "    listen_ip = 0.0.0.0\n"
+                "    listen_port = %d\n" % (listen_port or BOT_LISTEN_PORT_DEFAULT))
+        if hub_tcp:
+            host, port = hub_tcp.rsplit(":", 1)
+            f.write("  [[TCP Client Interface]]\n"
+                    "    type = TCPClientInterface\n"
                     "    enabled = yes\n"
-                    "    listen_ip = 0.0.0.0\n"
-                    "    listen_port = %d\n" % listen_port)
-        else:
-            f.write("  [[AutoInterface]]\n"
-                    "    type = AutoInterface\n"
-                    "    enabled = yes\n")
+                    "    target_host = %s\n"
+                    "    target_port = %s\n" % (host, port))
+
+
+def load_identity(path):
+    """Persistent bot identity: a stable guild user hash across restarts."""
+    import RNS                                # noqa: F401  (mesh-only)
+    if os.path.isfile(path):
+        return RNS.Identity.from_file(path)
+    identity = RNS.Identity()
+    identity.to_file(path)
+    return identity
+
+
+def dlog(msg):
+    print(time.strftime("%F %T"), msg, flush=True)
 
 
 def main():
@@ -265,28 +358,29 @@ def main():
     ap.add_argument("--storage", default=os.path.join(os.path.expanduser("~"), "reti", "hermes-bot"))
     ap.add_argument("--config", default=None, help="config JSON (default <storage>/hermes_bot.json)")
     ap.add_argument("--rns-configdir", default=None, help="default <storage>/rns")
-    ap.add_argument("--listen", type=int, default=None, help="extra TCPServerInterface port")
     args = ap.parse_args()
 
     os.makedirs(args.storage, exist_ok=True)
     cfg = load_config(args.config or os.path.join(args.storage, "hermes_bot.json"))
-    if args.listen:
-        cfg["listen_port"] = args.listen
 
     import RNS                                   # noqa: E402  (mesh-only)
     import LXMF                                  # noqa: E402
+    from guild_api import GuildAPI               # noqa: E402  (repo client)
 
+    hub_tcp = parse_hub_tcp(cfg["hub_tcp"])      # BEFORE rns init: the client
     rns_configdir = args.rns_configdir or os.path.join(args.storage, "rns")
-    write_rns_config(rns_configdir, cfg.get("listen_port"))
+    write_rns_config(rns_configdir, cfg["listen_port"], hub_tcp)
     reticulum = RNS.Reticulum(configdir=rns_configdir)   # noqa: F841
     time.sleep(1.0)
 
-    identity = RNS.Identity()
+    identity = load_identity(os.path.join(args.storage, "identity"))
     router = LXMF.LXMRouter(identity=identity, storagepath=os.path.join(args.storage, "lxmf"))
     delivery = router.register_delivery_identity(identity, display_name=cfg["display_name"])
+    own_hash = delivery.hash.hex()
 
     bot = Bot(cfg)
-    bot.load_sessions(os.path.join(args.storage, "sessions.json"))
+    bot.own_hash = own_hash
+    bot.load_state(os.path.join(args.storage, "state.json"))
     inbox = deque()
     lock = threading.Condition()
 
@@ -320,11 +414,11 @@ def main():
             return
         dest = RNS.Destination(nid, RNS.Destination.OUT, RNS.Destination.SINGLE,
                                "lxmf", "delivery")
-        lxm = LXMF.LXMessage(dest, delivery, reply, title="Hermes",
-                             desired_method=LXMF.LXMessage.DIRECT)
-        router.handle_outbound(lxm)
+        router.handle_outbound(LXMF.LXMessage(
+            dest, delivery, reply, title="Hermes",
+            desired_method=LXMF.LXMessage.DIRECT))
 
-    def worker():
+    def dm_worker():
         while True:
             with lock:
                 while not inbox:
@@ -334,29 +428,197 @@ def main():
                 peer = lxm.source.hash.hex()
                 text = lxm.content.decode("utf-8", "replace")
                 dlog("dm from %s: %r" % (peer[:8], text[:80]))
-                reply = bot.handle_message(text, peer)
-                bot.save_sessions(os.path.join(args.storage, "sessions.json"))
+                reply = bot.handle_dm(text, peer)
+                bot.save_state(os.path.join(args.storage, "state.json"))
                 if reply:
                     sender(peer, cap_reply(reply, cfg["reply_cap"]))
             except Exception as e:                # never let one DM kill the worker
-                dlog("worker error: %r" % e)
+                dlog("dm worker error: %r" % e)
 
-    def dlog(msg):
-        print(time.strftime("%F %T"), msg, flush=True)
+    # ── guild lane ────────────────────────────────────────────────────────
+    hub_tcp = parse_hub_tcp(cfg["hub_tcp"])
 
-    dlog("hermes bot up as %s (%s); allow_all=%s, allowlisted=%d" % (
-        cfg["display_name"], delivery.hash.hex(), cfg["allow_all"], len(cfg["allow"])))
-    threading.Thread(target=worker, daemon=True).start()
-    threading.Thread(target=worker, daemon=True).start()
+    def guild_worker():
+        if cfg.get("guild_enable") and not hub_tcp:
+            dlog("guild mode on but no hub address configured; DM lane only")
+        if not hub_tcp:
+            return
+        host, port = hub_tcp.rsplit(":", 1)
+
+        # node destination: explicit hash, else discover from announces on the
+        # community transport (setup_sHades join flow: "auto-discover from the
+        # hub's RNS announce"). An sHades hub answers /api/v1/whoami; foreign
+        # NomadNet nodes on the transport do not.
+        node_hash = cfg.get("guild_node_hash") or None
+        if node_hash and not is_user_hash(node_hash):
+            node_hash = None
+
+        def discover(timeout_s=240):
+            seen = deque(maxlen=24)              # candidate node dests to probe
+            probed = set()
+
+            class Discovery:
+                # RNS registers only handlers carrying `aspect_filter`, and
+                # fires them for announces whose name+identity hash matches it.
+                aspect_filter = "nomadnetwork.node"
+
+                @staticmethod
+                def received_announce(destination_hash, announced_identity,
+                                      app_data):
+                    try:
+                        h = destination_hash.hex()
+                    except Exception:
+                        return
+                    if h in probed or h in seen:
+                        return
+                    name = ""
+                    try:
+                        name = (app_data or b"").decode("utf-8", "replace")
+                    except Exception:
+                        pass
+                    seen.append(h)               # deque: oldest falls off
+                    if "shades" in name.lower():
+                        seen.append(h)           # re-append: probe it first
+
+            handler = Discovery()
+            RNS.Transport.register_announce_handler(handler)
+            dlog("guild discovery: listening for the sHades node on %s (%ds)" % (hub_tcp, timeout_s))
+            deadline = time.monotonic() + timeout_s
+            found = None
+            while time.monotonic() < deadline and not found:
+                while seen and not found:
+                    cand = seen.popleft()
+                    if cand in probed:
+                        continue
+                    probed.add(cand)
+                    nid = RNS.Identity.recall(bytes.fromhex(cand))
+                    if nid is None:
+                        continue
+                    dlog("guild discovery: probing %s" % cand[:8])
+                    try:
+                        nd = RNS.Destination(nid, RNS.Destination.OUT,
+                                             RNS.Destination.SINGLE,
+                                             "nomadnetwork", "node")
+                        lk = RNS.Link(nd)
+                        for _ in range(60):
+                            if lk.status == RNS.Link.ACTIVE:
+                                break
+                            time.sleep(0.1)
+                        if lk.status != RNS.Link.ACTIVE:
+                            lk.teardown()
+                            continue
+                        lk.identify(identity)
+                        res = GuildAPI(reticulum, lk, log=dlog).whoami()
+                        lk.teardown()
+                        if isinstance(res, dict) and res.get("ok"):
+                            found = cand
+                            dlog("guild discovery: found sHades hub node %s" % cand)
+                            break
+                    except Exception as e:
+                        dlog("guild discovery: probe %s failed: %r" % (cand[:8], e))
+                if not found:
+                    time.sleep(2.0)
+            RNS.Transport.deregister_announce_handler(handler)
+            return found
+
+        if not node_hash:
+            node_hash = discover()
+        if not node_hash or not is_user_hash(node_hash):
+            dlog("guild lane: no sHades hub found on %s; DM lane stays up" % hub_tcp)
+            return
+        dlog("guild lane: hub node %s" % node_hash)
+        for _ in range(120):                     # path to the node destination
+            if RNS.Transport.has_path(bytes.fromhex(node_hash)):
+                break
+            RNS.Transport.request_path(bytes.fromhex(node_hash))
+            time.sleep(1.0)
+        nid = RNS.Identity.recall(bytes.fromhex(node_hash))
+        if nid is None:
+            dlog("guild lane: hub identity not recalled")
+            return
+        node_dest = RNS.Destination(nid, RNS.Destination.OUT,
+                                    RNS.Destination.SINGLE,
+                                    "nomadnetwork", "node")
+        link = RNS.Link(node_dest)
+        for _ in range(100):
+            if link.status == RNS.Link.ACTIVE:
+                break
+            time.sleep(0.1)
+        if link.status != RNS.Link.ACTIVE:
+            dlog("guild lane: link never active")
+            return
+        link.identify(identity)                  # /api/post needs an identity
+        api = GuildAPI(reticulum, link, log=dlog)
+
+        j = api.join(cfg.get("invite_code") or None)
+        if j.get("ok"):
+            dlog("guild join ok: %r" % (j.get("username") or j.get("status"),))
+        else:
+            dlog("guild join: %s (invite needed? set invite_code)" % j.get("error"))
+
+        # learn the hub's channels (id + name) so a wrong "channels" config
+        # surfaces instead of polling into "unknown channel" forever
+        poll_channels = list(cfg["channels"])
+        cl = api.channels_list()
+        if isinstance(cl, dict) and cl.get("ok"):
+            chans = cl.get("channels") or []
+            entries = chans if isinstance(chans, list) else []
+            dlog("hub channels: %s" % json.dumps(entries)[:400])
+            id_by_name = {}
+            for c in entries:
+                if not isinstance(c, dict):
+                    continue
+                cid = c.get("id") or c.get("name")
+                if isinstance(cid, str):
+                    id_by_name[cid] = cid
+                    if isinstance(c.get("name"), str):
+                        id_by_name[c["name"].lstrip("#")] = cid
+            known = [id_by_name[c] for c in poll_channels if c in id_by_name]
+            if known:
+                poll_channels = known
+            else:
+                dlog("configured channels %r not on this hub; polling none "
+                     "until the config names a real channel" % (poll_channels,))
+                poll_channels = []
+
+        while True:
+            for cid in poll_channels:
+                cursor = bot.cursors.get(cid)
+                r = api.messages(cid, since_id=cursor, limit=50)
+                if not r.get("ok"):
+                    if r.get("error") != "timeout":
+                        dlog("poll %s failed: %s" % (cid, r.get("error")))
+                    continue
+                for row in r.get("messages") or []:
+                    mid = row.get("msg_id")
+                    if isinstance(mid, str):
+                        bot.cursors[cid] = mid
+                    try:
+                        reply, _ = bot.handle_channel(cid, row)
+                        if reply:
+                            p = api.post_v1(cid, cap_reply(reply, cfg["reply_cap"]))
+                            if not p.get("ok"):
+                                dlog("post %s failed: %s" % (cid, p.get("error")))
+                    except Exception as e:
+                        dlog("channel handler error: %r" % e)
+                bot.save_state(os.path.join(args.storage, "state.json"))
+            time.sleep(cfg["poll_s"])
+
+    dlog("hermes bot up as %s (%s); allow_all=%s, allowlisted=%d; guild=%s %s" % (
+        cfg["display_name"], own_hash, cfg["allow_all"], len(cfg["allow"]),
+        "on" if cfg.get("guild_enable") else "off", hub_tcp or "(no hub)"))
+    threading.Thread(target=dm_worker, daemon=True).start()
+    threading.Thread(target=dm_worker, daemon=True).start()
+    threading.Thread(target=guild_worker, daemon=True).start()
 
     try:
         while True:
             time.sleep(60)
-            router.announce(delivery.hash)        # keep paths fresh like the guild reaper expects
+            router.announce(delivery.hash)        # keep DM paths fresh
     except KeyboardInterrupt:
         pass
     finally:
-        bot.save_sessions(os.path.join(args.storage, "sessions.json"))
+        bot.save_state(os.path.join(args.storage, "state.json"))
         router.exit_handler()
 
 

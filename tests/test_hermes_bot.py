@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """hermes_bot policy-core tests — pure stdlib, no mesh, no hermes binary.
 
-Covers the allowlist, cooldown, ANSI stripping/reply cap, per-peer session
-naming, argv construction, and command dispatch with a fake hermes runner.
-The real LXMF delivery lives in integ-style runs, like the other peers here.
+Covers the allowlist (admin.txt seed), cooldown, trigger extraction,
+ANSI stripping/reply cap, per-peer session naming, argv construction,
+DM + channel dispatch with a fake hermes runner, and hub-address
+parsing. The real LXMF/link delivery lives in integ-style runs, like
+the other peers here.
 """
+import json
 import os
 import sys
 import tempfile
@@ -19,6 +22,7 @@ H2 = "c" * 32
 
 def cfg(**over):
     c = dict(hb.DEFAULT_CONFIG)
+    c["seed_admins_from"] = ""                 # keep tests off the real admin.txt
     c.update(over)
     return c
 
@@ -34,36 +38,62 @@ class TestAllowlist(unittest.TestCase):
     def test_allow_all(self):
         self.assertTrue(hb.is_allowed(H, cfg(allow_all=True)))
 
-    def test_junk_hashes_dropped_on_load(self):
-        self.assertEqual(hb.load_config.__module__, "hermes_bot")
-        raw = {"allow": [H, "zz", "a" * 31, H.upper(), 5, None]}
-        import json
-        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
-            json.dump(raw, f)
-            path = f.name
-        c = hb.load_config(path)
-        self.assertEqual(c["allow"], [H])          # upper-cased normalised, junk gone
-        os.unlink(path)
+    def test_junk_hashes_dropped_and_deduped(self):
+        base = tempfile.mkdtemp()
+        admin_txt = os.path.join(base, "admin.txt")
+        with open(admin_txt, "w") as f:
+            f.write("# guild admins\n%s\n\njunk-line\n%s\n" % (H.upper(), H2))
+        cfg_path = os.path.join(base, "hermes_bot.json")
+        with open(cfg_path, "w") as f:
+            json.dump({"seed_admins_from": admin_txt}, f)
+        c = hb.load_config(cfg_path)
+        self.assertEqual(c["allow"], [H, H2])      # comments/junk gone, deduped
+        self.assertTrue(hb.is_allowed(H, c))
+
+    def test_missing_admin_file_is_noop(self):
+        cfg_path = os.path.join(tempfile.mkdtemp(), "hermes_bot.json")
+        with open(cfg_path, "w") as f:
+            json.dump({"seed_admins_from": "/nonexistent/admin.txt",
+                       "allow": [H]}, f)
+        self.assertEqual(hb.load_config(cfg_path)["allow"], [H])
 
     def test_is_user_hash(self):
         self.assertTrue(hb.is_user_hash("a" * 32))
         self.assertFalse(hb.is_user_hash("a" * 31))
         self.assertFalse(hb.is_user_hash("g" * 32))
 
-    def test_seed_admins_from_hub_file(self):
-        base = tempfile.mkdtemp()
-        admin_txt = os.path.join(base, "admin.txt")
-        with open(admin_txt, "w") as f:
-            f.write("# guild admins\n%s\n\njunk-line\n%s\n" % (H.upper(), H2))
-        # default seed path points at ~/.sHades/admin.txt; exercise the merge
-        # by writing a config that names our temp file
-        import json
-        cfg_path = os.path.join(base, "hermes_bot.json")
+
+class TestChannelsConfig(unittest.TestCase):
+    def _load(self, raw):
+        cfg_path = os.path.join(tempfile.mkdtemp(), "hermes_bot.json")
         with open(cfg_path, "w") as f:
-            json.dump({"seed_admins_from": admin_txt}, f)
-        c = hb.load_config(cfg_path)
-        self.assertEqual(c["allow"], [H, H2])       # comments/junk gone, deduped
-        self.assertTrue(hb.is_allowed(H, c))
+            json.dump(raw, f)
+        return hb.load_config(cfg_path)
+
+    def test_hash_strip_and_defaults(self):
+        self.assertEqual(hb.load_config.__module__, "hermes_bot")
+        c = self._load({"channels": ["#general", " ops ", ""]})
+        self.assertEqual(c["channels"], ["general", "ops"])
+
+    def test_bad_channels_fall_back(self):
+        self.assertEqual(self._load({"channels": []})["channels"], ["general"])
+        self.assertEqual(self._load({"channels": 5})["channels"], ["general"])
+
+
+
+class TestHubTcp(unittest.TestCase):
+    def test_explicit_passthrough(self):
+        self.assertEqual(hb.parse_hub_tcp("10.0.0.9:4242"), "10.0.0.9:4242")
+        self.assertEqual(hb.parse_hub_tcp("199.231.189.136:29221"),
+                         "199.231.189.136:29221")
+        self.assertEqual(hb.DEFAULT_CONFIG["hub_tcp"], "199.231.189.136:29221")
+
+    def test_invalid_addresses_rejected(self):
+        self.assertIsNone(hb.parse_hub_tcp(""))
+        self.assertIsNone(hb.parse_hub_tcp(None))
+        self.assertIsNone(hb.parse_hub_tcp("no-port-here"))
+        self.assertIsNone(hb.parse_hub_tcp("host:notaport"))
+        self.assertIsNone(hb.parse_hub_tcp(":6666"))
 
 
 class TestRateLimiter(unittest.TestCase):
@@ -78,7 +108,7 @@ class TestRateLimiter(unittest.TestCase):
         ok, _ = rl.check(H, now=t + 15)
         self.assertTrue(ok)
 
-    def test_peers_independent(self):
+    def test_keys_independent(self):
         rl = hb.RateLimiter(15)
         self.assertTrue(rl.check(H, now=0))
         self.assertTrue(rl.check(H2, now=0))
@@ -96,14 +126,34 @@ class TestTextShaping(unittest.TestCase):
         self.assertTrue(hb.cap_reply("x" * 5000, 4000).endswith("…"))
 
 
+class TestTrigger(unittest.TestCase):
+    def test_leading_trigger(self):
+        self.assertEqual(hb.extract_trigger("!hermes what is 2+2", "!hermes"),
+                         "what is 2+2")
+
+    def test_trigger_anywhere(self):
+        self.assertEqual(hb.extract_trigger("hey !HERMES sum this", "!hermes"),
+                         "sum this")
+
+    def test_no_trigger(self):
+        self.assertIsNone(hb.extract_trigger("just chatting", "!hermes"))
+
+    def test_bare_trigger_is_ignored(self):
+        self.assertIsNone(hb.extract_trigger("!hermes", "!hermes"))
+
+    def test_empty_trigger_disables(self):
+        self.assertIsNone(hb.extract_trigger("!hermes hi", ""))
+
+
 class TestSessionsAndArgv(unittest.TestCase):
-    def test_session_name(self):
-        self.assertEqual(hb.session_name(H), "sHades-" + H[:8])
-        self.assertEqual(hb.session_name(H, 2), "sHades-" + H[:8] + "-2")
+    def test_session_name_sanitizes(self):
+        self.assertEqual(hb.session_name(H), "sHades-bbbbbbbbbbbb")
+        self.assertEqual(hb.session_name(H, 2), "sHades-bbbbbbbbbbbb-2")
+        self.assertEqual(hb.session_name("ch:general:abcd1234"),
+                         "sHades-chgeneralabc")
 
     def test_create_argv_carries_limits(self):
         argv = hb.build_argv("sHades-aaaaaaaa", True, cfg(run_budget_s=90, max_turns=6))
-        self.assertIn("--query-file", argv)
         self.assertEqual(argv[argv.index("--query-file") + 1], "-")
         self.assertIn("--create-if-missing", argv)
         self.assertEqual(argv[argv.index("--run-budget") + 1], "90")
@@ -113,11 +163,10 @@ class TestSessionsAndArgv(unittest.TestCase):
         argv = hb.build_argv("sHades-aaaaaaaa", False, cfg(run_budget_s=90, max_turns=6))
         self.assertNotIn("--run-budget", argv)
         self.assertNotIn("--max-turns", argv)
-        self.assertIn("--continue", argv)
         self.assertEqual(argv[argv.index("--continue") + 1], "sHades-aaaaaaaa")
 
 
-class TestBotDispatch(unittest.TestCase):
+class TestDMDispatch(unittest.TestCase):
     def setUp(self):
         self.calls = []
         self.bot = hb.Bot(cfg(allow=[H], cooldown_s=15), runner=self._runner)
@@ -127,59 +176,113 @@ class TestBotDispatch(unittest.TestCase):
         return "reply-%d" % len(self.calls), None
 
     def test_disallowed_gets_notice_and_no_hermes(self):
-        out = self.bot.handle_message("hello", H2)
+        out = self.bot.handle_dm("hello", H2)
         self.assertIn("not authorized", out)
         self.assertEqual(self.calls, [])
 
     def test_help_is_local(self):
-        out = self.bot.handle_message("/help", H)
+        out = self.bot.handle_dm("/help", H)
         self.assertIn("/new", out)
         self.assertEqual(self.calls, [])
 
     def test_first_message_creates_then_resumes(self):
-        self.bot.limiter = hb.RateLimiter(0)        # lift the cooldown for this test
-        self.bot.handle_message("hi", H)
-        self.bot.handle_message("again", H)
+        self.bot.limiter = hb.RateLimiter(0)       # lift the cooldown for this test
+        self.bot.handle_dm("hi", H)
+        self.bot.handle_dm("again", H)
         self.assertEqual([c[2] for c in self.calls], [True, False])
-        self.assertEqual(self.calls[0][1], "sHades-" + H[:8])
+        self.assertEqual(self.calls[0][1], "sHades-dmbbbbbbbbbb")
 
     def test_new_bumps_generation(self):
         self.bot.limiter = hb.RateLimiter(0)
-        self.bot.handle_message("hi", H)
-        out = self.bot.handle_message("/new", H)
+        self.bot.handle_dm("hi", H)
+        out = self.bot.handle_dm("/new", H)
         self.assertIn("new conversation", out)
-        self.bot.handle_message("fresh", H)
-        self.assertEqual(self.calls[-1][1], "sHades-" + H[:8] + "-2")
+        self.bot.handle_dm("fresh", H)
+        self.assertEqual(self.calls[-1][1], "sHades-dmbbbbbbbbbb" + "-2")
         self.assertTrue(self.calls[-1][2])          # fresh session -> create flags
 
     def test_cooldown_reply_without_hermes(self):
-        self.bot.handle_message("one", H)
+        self.bot.handle_dm("one", H)
         n = len(self.calls)
-        out = self.bot.handle_message("two", H)
+        out = self.bot.handle_dm("two", H)
         self.assertIn("slow down", out)
         self.assertEqual(len(self.calls), n)
 
     def test_hermes_error_surfaced(self):
         self.bot.runner = lambda *a: (None, "boom")
-        out = self.bot.handle_message("hi", H)
+        out = self.bot.handle_dm("hi", H)
         self.assertIn("hermes error: boom", out)
 
-    def test_sessions_roundtrip(self):
-        base = tempfile.mkdtemp()
-        path = os.path.join(base, "sessions.json")
-        self.bot.handle_message("hi", H)
-        self.bot.save_sessions(path)
-        other = hb.Bot(cfg(allow=[H]), runner=self._runner)
-        other.load_sessions(path)
-        self.assertEqual(other.peer_state(H)["session"], "sHades-" + H[:8])
 
-    def test_corrupt_sessions_recovered(self):
+class TestChannelDispatch(unittest.TestCase):
+    def setUp(self):
+        self.calls = []
+        self.bot = hb.Bot(cfg(trigger="!hermes", cooldown_s=15),
+                          runner=self._runner)
+        self.bot.own_hash = "f" * 32
+
+    def _runner(self, text, session, created, cfg):
+        self.calls.append((text, session, created))
+        return "answer", None
+
+    def _msg(self, content, author=H2):
+        return {"msg_id": "m1", "author_hash": author, "content": content}
+
+    def test_own_posts_skipped(self):
+        self.assertEqual(self.bot.handle_channel(
+            "general", self._msg("!hermes echo", author="f" * 32)), (None, None))
+        self.assertEqual(self.calls, [])
+
+    def test_trigger_runs_hermes(self):
+        reply, _ = self.bot.handle_channel("general", self._msg("!hermes 2+2?"))
+        self.assertEqual(reply, "answer")
+        self.assertEqual(self.calls[0][0], "2+2?")
+        self.assertEqual(self.calls[0][1], "sHades-chgeneralccc")
+
+    def test_no_trigger_ignored(self):
+        self.assertEqual(self.bot.handle_channel("general", self._msg("hi all")),
+                         (None, None))
+        self.assertEqual(self.calls, [])
+
+    def test_cooldown_skips_quietly(self):
+        self.bot.handle_channel("general", self._msg("!hermes one"))
+        self.assertEqual(self.bot.handle_channel("general", self._msg("!hermes two")),
+                         (None, None))
+        self.assertEqual(len(self.calls), 1)
+
+    def test_other_channel_independent_cooldown(self):
+        self.bot.handle_channel("general", self._msg("!hermes one"))
+        reply, _ = self.bot.handle_channel("ops", self._msg("!hermes two"))
+        self.assertEqual(reply, "answer")
+
+
+class TestStatePersistence(unittest.TestCase):
+    def test_roundtrip(self):
         base = tempfile.mkdtemp()
-        path = os.path.join(base, "sessions.json")
+        path = os.path.join(base, "state.json")
+        bot = hb.Bot(cfg(allow=[H]), runner=lambda *a: ("r", None))
+        bot.own_hash = "f" * 32
+        bot.handle_dm("hi", H)
+        bot.handle_channel("general", {"msg_id": "m9",
+                                       "author_hash": H2,
+                                       "content": "!hermes q"})
+        bot.cursors["general"] = "m9"               # the poller owns cursors
+        bot.save_state(path)
+        other = hb.Bot(cfg(allow=[H]))
+        other.load_state(path)
+        self.assertEqual(other.peer_state("dm:" + H)["session"],
+                         "sHades-dmbbbbbbbbbb")
+        self.assertEqual(other.cursors.get("general"), "m9")
+
+    def test_corrupt_state_recovered(self):
+        base = tempfile.mkdtemp()
+        path = os.path.join(base, "state.json")
         with open(path, "w") as f:
             f.write("{broken")
-        self.bot.load_sessions(path)                # must not raise
-        self.assertEqual(self.bot.peer_state(H)["session"], "sHades-" + H[:8])
+        bot = hb.Bot(cfg(allow=[H]))
+        bot.load_state(path)                        # must not raise
+        self.assertEqual(bot.peer_state("dm:" + H)["session"],
+                         "sHades-dmbbbbbbbbbb")
 
 
 if __name__ == "__main__":
