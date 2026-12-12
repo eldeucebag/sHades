@@ -9,6 +9,7 @@ the other peers here.
 """
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -79,6 +80,32 @@ class TestChannelsConfig(unittest.TestCase):
         self.assertEqual(self._load({"channels": []})["channels"], ["general"])
         self.assertEqual(self._load({"channels": 5})["channels"], ["general"])
 
+
+
+class TestHermesBin(unittest.TestCase):
+    def test_cfg_bin_override(self):
+        base = tempfile.mkdtemp()
+        exe = os.path.join(base, "myhermes")
+        with open(exe, "w") as f:
+            f.write("#!/bin/sh\nexit 0\n")
+        os.chmod(exe, 0o755)
+        self.assertEqual(hb.resolve_hermes_bin(exe), exe)
+
+    def test_fallback_when_missing(self):
+        old_home = os.environ.get("HOME")
+        try:
+            os.environ["HOME"] = tempfile.mkdtemp()
+            which = shutil.which
+            shutil.which = lambda name, **k: None
+            self.assertEqual(hb.resolve_hermes_bin(""), "hermes")
+            # a set-but-unusable cfg_bin passes through (the error surfaces
+            # at spawn time, which is more diagnosable than silent guessing)
+            self.assertEqual(hb.resolve_hermes_bin("/nonexistent/h"),
+                             "/nonexistent/h")
+        finally:
+            shutil.which = which
+            if old_home is not None:
+                os.environ["HOME"] = old_home
 
 
 class TestHubTcp(unittest.TestCase):
@@ -152,18 +179,15 @@ class TestSessionsAndArgv(unittest.TestCase):
         self.assertEqual(hb.session_name("ch:general:abcd1234"),
                          "sHades-chgeneralabc")
 
-    def test_create_argv_carries_limits(self):
-        argv = hb.build_argv("sHades-aaaaaaaa", True, cfg(run_budget_s=90, max_turns=6))
+    def test_argv_flag_free_and_bounded(self):
+        argv = hb.build_argv("sHades-aaaaaaaa", cfg(run_budget_s=90))
         self.assertEqual(argv[argv.index("--query-file") + 1], "-")
         self.assertIn("--create-if-missing", argv)
-        self.assertEqual(argv[argv.index("--run-budget") + 1], "90")
-        self.assertEqual(argv[argv.index("--max-turns") + 1], "6")
-
-    def test_resume_argv_has_no_overrides(self):
-        argv = hb.build_argv("sHades-aaaaaaaa", False, cfg(run_budget_s=90, max_turns=6))
+        self.assertIn("--continue", argv)
+        # hermes rejects creation overrides on --continue: runtime is bounded
+        # by the bot's wall-clock cap instead (run_budget_s + pad)
         self.assertNotIn("--run-budget", argv)
         self.assertNotIn("--max-turns", argv)
-        self.assertEqual(argv[argv.index("--continue") + 1], "sHades-aaaaaaaa")
 
 
 class TestDMDispatch(unittest.TestCase):
@@ -171,8 +195,8 @@ class TestDMDispatch(unittest.TestCase):
         self.calls = []
         self.bot = hb.Bot(cfg(allow=[H], cooldown_s=15), runner=self._runner)
 
-    def _runner(self, text, session, created, cfg):
-        self.calls.append((text, session, created))
+    def _runner(self, text, session, cfg):
+        self.calls.append((text, session))
         return "reply-%d" % len(self.calls), None
 
     def test_disallowed_gets_notice_and_no_hermes(self):
@@ -189,7 +213,6 @@ class TestDMDispatch(unittest.TestCase):
         self.bot.limiter = hb.RateLimiter(0)       # lift the cooldown for this test
         self.bot.handle_dm("hi", H)
         self.bot.handle_dm("again", H)
-        self.assertEqual([c[2] for c in self.calls], [True, False])
         self.assertEqual(self.calls[0][1], "sHades-dmbbbbbbbbbb")
 
     def test_new_bumps_generation(self):
@@ -198,8 +221,7 @@ class TestDMDispatch(unittest.TestCase):
         out = self.bot.handle_dm("/new", H)
         self.assertIn("new conversation", out)
         self.bot.handle_dm("fresh", H)
-        self.assertEqual(self.calls[-1][1], "sHades-dmbbbbbbbbbb" + "-2")
-        self.assertTrue(self.calls[-1][2])          # fresh session -> create flags
+        self.assertEqual(self.calls[-1][1], "sHades-dmbbbbbbbbbb-2")
 
     def test_cooldown_reply_without_hermes(self):
         self.bot.handle_dm("one", H)
@@ -221,8 +243,8 @@ class TestChannelDispatch(unittest.TestCase):
                           runner=self._runner)
         self.bot.own_hash = "f" * 32
 
-    def _runner(self, text, session, created, cfg):
-        self.calls.append((text, session, created))
+    def _runner(self, text, session, cfg):
+        self.calls.append((text, session))
         return "answer", None
 
     def _msg(self, content, author=H2):

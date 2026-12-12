@@ -28,6 +28,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -63,6 +64,7 @@ DEFAULT_CONFIG = {
     "run_budget_s": RUN_BUDGET_DEFAULT,
     "max_turns": MAX_TURNS_DEFAULT,
     "reply_cap": REPLY_CAP_DEFAULT,
+    "hermes_bin": "",             # empty = auto-resolve (which + install paths)
     "announce_interval_s": ANNOUNCE_INTERVAL_S,
     "listen_port": BOT_LISTEN_PORT_DEFAULT,   # own TCPServerInterface (DM lane)
     # guild lane
@@ -191,20 +193,36 @@ def session_name(peer_key, gen=1):
     return name if gen <= 1 else "%s-%d" % (name, gen)
 
 
-def build_argv(session, created, cfg, query_path="-"):
-    """hermes chat invocation. Overrides (--run-budget/--max-turns) are legal
-    only at session creation; a resume inherits the launch settings."""
-    argv = ["hermes", "chat", "-Q", "--query-file", query_path,
+def build_argv(session, cfg, query_path="-"):
+    """hermes chat invocation. Named sessions are resumed flag-free: hermes
+    rejects creation overrides on --continue, so runtime is bounded by the
+    bot's own wall-clock cap in run_hermes instead."""
+    return ["hermes", "chat", "-Q", "--query-file", query_path,
             "--continue", session, "--create-if-missing"]
-    if created:
-        argv += ["--run-budget", str(cfg["run_budget_s"]),
-                 "--max-turns", str(cfg["max_turns"])]
-    return argv
 
 
-def run_hermes(message, session, created, cfg):
+def resolve_hermes_bin(cfg_bin):
+    """Absolute path to the hermes launcher. `hermes_bin` config wins; else
+    shutil.which; else the standard install locations (a systemd service
+    PATH does not include ~/.local/bin)."""
+    if cfg_bin:
+        if os.path.isfile(cfg_bin) and os.access(cfg_bin, os.X_OK):
+            return cfg_bin
+    found = shutil.which("hermes")
+    if found:
+        return found
+    for cand in (os.path.expanduser("~/.local/bin/hermes"),
+                 "/usr/local/bin/hermes",
+                 "/usr/bin/hermes"):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return cfg_bin or "hermes"
+
+
+def run_hermes(message, session, cfg):
     """Run hermes with the message on stdin. Returns (reply, None) or (None, err)."""
-    argv = build_argv(session, created, cfg)
+    argv = build_argv(session, cfg)
+    argv[0] = cfg.get("_hermes_bin") or "hermes"
     try:
         proc = subprocess.run(
             argv, input=message, capture_output=True, text=True,
@@ -300,9 +318,7 @@ class Bot:
 
     def _run_for(self, key, text):
         st = self.peer_state(key)
-        created = st.get("gen_started") != st["gen"]
-        reply, err = self.runner(text, st["session"], created, self.cfg)
-        st["gen_started"] = st["gen"]
+        reply, err = self.runner(text, st["session"], self.cfg)
         if err:
             return "hermes error: %s" % err
         return reply
@@ -362,6 +378,7 @@ def main():
 
     os.makedirs(args.storage, exist_ok=True)
     cfg = load_config(args.config or os.path.join(args.storage, "hermes_bot.json"))
+    cfg["_hermes_bin"] = resolve_hermes_bin(cfg.get("hermes_bin"))
 
     import RNS                                   # noqa: E402  (mesh-only)
     import LXMF                                  # noqa: E402

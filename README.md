@@ -144,7 +144,7 @@ loginctl enable-linger "$USER"        # keep it running headless
 
 Security: hermes has tool access on this node. Channel triggers work for
 anyone in the configured channels (without a TTY unapproved tool use fails
-closed; `--run-budget`/`--max-turns` bound every session). DMs deny everyone
+closed; every run is wall-clock bounded by `run_budget_s`). DMs deny everyone
 until allowlisted — the bot reads the same `admin.txt` the guild boots from
 (`~/.sHades/admin.txt`, one 32-hex lxmf.delivery hash per line); restart the
 bot after editing. `"allow_all": true` in `hermes-bot/hermes_bot.json`
@@ -152,6 +152,7 @@ opens DMs to any peer (not recommended).
 
 Config keys (JSON, `hermes-bot/hermes_bot.json`): `display_name`, `allow`,
 `seed_admins_from`, `allow_all`, `cooldown_s`, `run_budget_s`, `max_turns`,
-`reply_cap`, `announce_interval_s`, `listen_port`, `guild_enable`, `hub_tcp`,
-`guild_node_hash`, `channels`, `trigger`, `poll_s`, `invite_code`. Tests:
-`python3 -m unittest tests.test_hermes_bot` (35, no mesh needed).
+`reply_cap`, `hermes_bin`, `announce_interval_s`, `listen_port`, `guild_enable`,
+`hub_tcp`, `guild_node_hash`, `channels`, `trigger`, `poll_s`, `invite_code`.
+Tests: `python3 -m unittest tests.test_hermes_bot` (36, no mesh needed).
+Real-hub check: `python3 tests/e2e_guild_test.py --node-hash <hub node hash>`.
