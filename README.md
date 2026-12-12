@@ -120,3 +120,30 @@ sHades is an exploration of what community software can look like when networkin
 No centralized platform required. No permission from a service provider needed.
 
 Just people, their communities and a network.
+
+## hermes bot (hermes_bot.py)
+
+A standalone LXMF peer that answers DMs with the [hermes-agent](https://github.com/NousResearch/hermes-agent)
+installed on this node: it announces as a normal guild peer (display name "Hermes"),
+and every DM it receives is run through `hermes chat` with a **per-peer persistent
+session** (`--continue sHades-<hash8>`), so each peer keeps its own conversation
+across messages. `/help` and `/new` are handled locally.
+
+```
+sudo cp hermes-bot.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now hermes-bot
+```
+
+Allowlist: the bot denies everyone by default. It reads the same `admin.txt`
+the guild boots from (`~/.sHades/admin.txt`, one 32-hex lxmf.delivery hash per
+line) — add your hash there and restart the bot. Set `"allow_all": true` in
+`hermes-bot/hermes_bot.json` to answer any peer (not recommended: hermes has
+tool access on this node; without a TTY unapproved tool use fails closed, and
+`--run-budget`/`--max-turns` bound every session).
+
+Config keys (JSON, `hermes-bot/hermes_bot.json`): `display_name`, `allow`,
+`seed_admins_from`, `allow_all`, `cooldown_s`, `run_budget_s`, `max_turns`,
+`reply_cap`, `announce_interval_s`, `listen_port` (optional extra
+TCPServerInterface). Tests: `python3 -m unittest tests.test_hermes_bot` (21,
+no mesh needed).

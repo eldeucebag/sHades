@@ -1,0 +1,15 @@
+[Unit]
+Description=sHades hermes-agent bot (LXMF peer -> hermes chat)
+After=network-online.target sHades.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=jeff
+WorkingDirectory=%h/reti
+ExecStart=/usr/bin/python3 %h/reti/hermes_bot.py --storage %h/reti/hermes-bot
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
