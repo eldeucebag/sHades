@@ -154,7 +154,7 @@ FIELD_ATTACHMENTS = LXMF.FIELD_FILE_ATTACHMENTS  # 0x05 — envelope ours (plan 
 
 # P11 version bridge: the server knows its own version. Lockstep with
 # buildozer.spec and kivy_client.APP_VERSION (tests/test_update_meta.py).
-SERVER_VERSION = "0.36.59"
+SERVER_VERSION = "0.36.60"
 
 # ----------------------------------------------------------------------------------
 # Database
@@ -4072,15 +4072,37 @@ def _push_voice(cid, sender_viewer, body):
     events carry references, never bodies; voice is audio bytes by
     design and must not enter the event ring."""
     with VOICE_ROOMS_LOCK:
+        sender_dest = ((VOICE_ROOMS.get(cid) or {})
+                       .get(sender_viewer) or {}).get("dest")
+    return _push_room_frame(cid, sender_viewer, sender_dest, "voice", body)
+
+
+def _push_video(cid, sender_viewer, track, body):
+    """One video chunk of a member's track to the room's other
+    subscriber links — the _push_voice twin. The sender's track
+    destination (not the voice dest) tags the frame, so the receiving
+    engine keys its reassembler per (sender track dest, kind)."""
+    with VOICE_ROOMS_LOCK:
+        member = (VOICE_ROOMS.get(cid) or {}).get(sender_viewer)
+        tdest = ((member or {}).get("tracks") or {}).get(track) or {}
+        sender_dest = tdest.get("dest")
+    return _push_room_frame(cid, sender_viewer, sender_dest, "video", body)
+
+
+def _push_room_frame(cid, sender_viewer, sender_dest, ktag, body):
+    """Shared fan-out for the voice and video relay lanes: resolve the
+    room's other subscribers, gate each on VIEW, find their active link
+    (or a freshly-identified one under the traffic grace), and transmit
+    one raw msgpack frame tagged with the SENDER's destination hash."""
+    with VOICE_ROOMS_LOCK:
         room = VOICE_ROOMS.get(cid) or {}
-        sender_dest = (room.get(sender_viewer) or {}).get("dest")
         targets = [v for v in room if v != sender_viewer]
     if not sender_dest or not targets:
-        RNS.log("voice relay %s: empty (sender=%s room=%s targets=%s)"
-                % (cid[:8], sender_viewer, sorted(room), targets),
+        RNS.log("%s relay %s: empty (sender=%s room=%s targets=%s)"
+                % (ktag, cid[:8], sender_viewer, sorted(room), targets),
                 RNS.LOG_NOTICE)
         return 0
-    frame = msgpack.packb({"k": "voice", "dest": sender_dest, "body": body})
+    frame = msgpack.packb({"k": ktag, "dest": sender_dest, "body": body})
     with SUB_LOCK:
         subs = [(lid, s["user_hash"])
                 for lid, s in SUBSCRIPTIONS.items()
@@ -4109,8 +4131,8 @@ def _push_voice(cid, sender_viewer, body):
         if match is None:
             if lid not in seen_lids:
                 seen_lids.add(lid)
-                RNS.log("voice relay %s: sub %s/%s has NO active link"
-                        % (cid[:8], uhash[:8], lid[:8]), RNS.LOG_NOTICE)
+                RNS.log("%s relay %s: sub %s/%s has NO active link"
+                        % (ktag, cid[:8], uhash[:8], lid[:8]), RNS.LOG_NOTICE)
             continue
         if lid not in seen_lids:
             seen_lids.add(lid)
@@ -4128,26 +4150,27 @@ def _push_voice(cid, sender_viewer, body):
                 for s in (getattr(i, "spawned_interfaces", None) or []))
             attin = any(att is i for i in RNS.Transport.interfaces)
             inpt = match.link_id in RNS.Transport.path_table
-            RNS.log("voice relay %s: sub %s lid %s active -> send attin=%s"
+            RNS.log("%s relay %s: sub %s lid %s active -> send attin=%s"
                     " att_is_spawned=%s att_online=%s inpath=%s"
                     " active_links=%d itab=%s"
-                    % (cid[:8], uhash[:8], lid[:8], attin, att_is_spawned,
+                    % (ktag, cid[:8], uhash[:8], lid[:8], attin,
+                       att_is_spawned,
                        getattr(att, "online", "n/a"), inpt,
                        len(RNS.Transport.active_links), itab), RNS.LOG_NOTICE)
         try:
             iface = match.attached_interface
             if iface is None:
-                RNS.log("voice relay %s: link %s has no attached iface"
-                        % (cid[:8], lid[:8]), RNS.LOG_ERROR)
+                RNS.log("%s relay %s: link %s has no attached iface"
+                        % (ktag, cid[:8], lid[:8]), RNS.LOG_ERROR)
                 continue
             pkt = RNS.Packet(match, frame)
             pkt.pack()
             RNS.Transport.transmit(iface, pkt.raw)
             sent += 1
         except Exception as e:
-            RNS.log("voice relay to link failed: %s" % e, RNS.LOG_ERROR)
-    RNS.log("voice relay %s: room=%s subs=%d active=%d sent=%d"
-            % (cid[:8], sorted(room), len(subs),
+            RNS.log("%s relay to link failed: %s" % (ktag, e), RNS.LOG_ERROR)
+    RNS.log("%s relay %s: room=%s subs=%d active=%d sent=%d"
+            % (ktag, cid[:8], sorted(room), len(subs),
                len(RNS.Transport.active_links), sent), RNS.LOG_NOTICE)
     return sent
 
@@ -4176,8 +4199,55 @@ def api_v1_voice_publish(viewer, data, link_id):
     return {"ok": 1, "sent": n}
 
 
+VIDEO_CHUNK_MAX = 512          # a relay-lane wire packet (400 B payload + header)
+VIDEO_FRAME_CHUNKS_MAX = 255   # the wire's chunk_cnt ceiling
+
+
+@api_route("/api/v1/video/publish")
+@wrap_json_api
+def api_v1_video_publish(viewer, data, link_id):
+    """One publisher tick of relayed video (plan_videochat.md): body is
+    b64 msgpack of a LIST of wire packets — one frame's chunks, chunked
+    for the 400-byte relay lane. The room and the sender's track
+    destination resolve from the roster, never the payload; the hub
+    fans each chunk out as a k:"video" raw push frame tagged with the
+    sender's track dest. Rate gate is per FRAME (10 fps x small rooms
+    sits far under it), not per chunk."""
+    if not rate_ok(viewer, "_video_pub", 3600, 60):
+        return {"ok": 0, "error": "rate limited", "code": 429}
+    cid = data.get("channel")
+    track = data.get("track")
+    if track not in TRACK_KINDS:
+        return {"ok": 0, "error": "bad track", "code": 400}
+    try:
+        blob = base64.b64decode(data.get("body") or "")
+        chunks = msgpack.unpackb(blob, raw=False)
+    except Exception:
+        return {"ok": 0, "error": "bad body", "code": 400}
+    if not isinstance(chunks, list) or not (1 <= len(chunks)
+                                            <= VIDEO_FRAME_CHUNKS_MAX):
+        return {"ok": 0, "error": "bad chunk list", "code": 400}
+    for c in chunks:
+        if not isinstance(c, (bytes, bytearray)) or \
+                not (18 <= len(c) <= VIDEO_CHUNK_MAX):
+            return {"ok": 0, "error": "bad chunk size", "code": 400}
+    with VOICE_ROOMS_LOCK:
+        member = (VOICE_ROOMS.get(cid) or {}).get(viewer)
+    if member is None:
+        return {"ok": 0, "error": "not in room", "code": 404}
+    if not (member.get("tracks") or {}).get(track):
+        return {"ok": 0, "error": "track not announced", "code": 400}
+    sent = 0
+    for c in chunks:
+        sent += _push_video(cid, viewer, track, bytes(c))
+    RNS.log("video relay %s: %s track %s -> %d links (%d chunks)"
+            % (cid[:8], viewer[:8], track, sent, len(chunks)), RNS.LOG_DEBUG)
+    return {"ok": 1, "sent": sent}
+
+
 def _on_node_link_established(link):
-    """Raw lane: a node link's packets are demuxed for voice-pub."""
+    """Raw lane: a node link's packets are demuxed for voice-pub and
+    video-pub (the relay fallbacks' low-overhead request-free lane)."""
     try:
         link.set_packet_callback(_on_link_voice_pub)
     except Exception as e:
@@ -4192,15 +4262,19 @@ def _pretty_lid(lid):
 
 
 def _on_link_voice_pub(plaintext, packet=None):
-    """One speaker tick of relayed voice as a raw link packet. A viewer
-    is in at most one voice room (join leaves the others), so the room
-    is resolved from the viewer, not carried in the frame: no channel
-    field keeps the packet under the link MTU."""
+    """One media tick of relayed voice (k:"voice-pub") or video
+    (k:"video-pub", carrying the track name) as a raw link packet. A
+    viewer is in at most one voice room (join leaves the others), so
+    the room is resolved from the viewer, not carried in the frame: no
+    channel field keeps the packet under the link MTU."""
     try:
         frame = msgpack.unpackb(plaintext, raw=False)
     except Exception:
         return
-    if not isinstance(frame, dict) or frame.get("k") != "voice-pub":
+    if not isinstance(frame, dict):
+        return
+    ktag = frame.get("k")
+    if ktag not in ("voice-pub", "video-pub"):
         return
     body = frame.get("body")
     if not isinstance(body, (bytes, bytearray)) or len(body) < 2:
@@ -4219,11 +4293,21 @@ def _on_link_voice_pub(plaintext, packet=None):
                     None)
     if not room:
         return
-    if not rate_ok(viewer, "_voice_pub", 900, 60):
+    if ktag == "voice-pub":
+        if not rate_ok(viewer, "_voice_pub", 900, 60):
+            return
+        n = _push_voice(room, viewer, body)
+        RNS.log("voice pub %s from %s -> %d links (%d bytes)"
+                % (room[:8], viewer[:8], n, len(body)), RNS.LOG_DEBUG)
         return
-    n = _push_voice(room, viewer, body)
-    RNS.log("voice pub %s from %s -> %d links (%d bytes)"
-            % (room[:8], viewer[:8], n, len(body)), RNS.LOG_DEBUG)
+    track = frame.get("track")
+    if track not in TRACK_KINDS:
+        return
+    if not rate_ok(viewer, "_video_pub", 3600, 60):
+        return
+    n = _push_video(room, viewer, track, body)
+    RNS.log("video pub %s from %s track %s -> %d links (%d bytes)"
+            % (room[:8], viewer[:8], track, n, len(body)), RNS.LOG_DEBUG)
 
 
 # ---- typing -----------------------------------------------------------------------

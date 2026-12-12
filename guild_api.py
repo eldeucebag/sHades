@@ -287,6 +287,20 @@ class GuildAPI:
             {"channel": channel,
              "body": base64.b64encode(bytes(raw)).decode("ascii")})
 
+    def video_publish(self, channel, track, chunks):
+        """One publisher tick destined for the video relay fallback
+        (plan_videochat.md): chunks is the frame's list of wire packets
+        (bytes, <=400-byte-lane sized). They ride b64 msgpack, one
+        request per frame; the hub fans each out as a k:"video" raw
+        push frame tagged with the sender's track destination."""
+        import base64
+        from RNS.vendor import umsgpack as msgpack
+        frame = msgpack.packb([bytes(c) for c in (chunks or [])])
+        return self._request_json(
+            "/api/v1/video/publish",
+            {"channel": channel, "track": track,
+             "body": base64.b64encode(frame).decode("ascii")})
+
     def typing(self, channel, active=True):
         return self._request_json("/api/v1/typing",
                                   {"channel": channel, "active": bool(active)})
