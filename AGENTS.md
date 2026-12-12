@@ -180,6 +180,8 @@ The existing architecture distinguishes:
 | `chat` | Persistent community conversations |
 | `site` | Shared publishing and Micron content |
 | `term` | Restricted interactive community console |
+| `announce` | Announcements only: posting requires explicit grants — the open default never confers POST on an announce channel |
+| `voice` | Live voice rooms: the guild holds a roster directory, audio (and video tracks) run peer-to-peer over member links |
 
 Preserve these distinctions in server logic, API responses, permissions, and client navigation.
 
