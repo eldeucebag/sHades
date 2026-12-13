@@ -37,7 +37,7 @@ from collections import deque
 
 REPLY_CAP_DEFAULT = 4000
 COOLDOWN_DEFAULT = 15
-RUN_BUDGET_DEFAULT = 300
+RUN_BUDGET_DEFAULT = 900          # wall-clock cap per hermes run (seconds)
 MAX_TURNS_DEFAULT = 12
 ANNOUNCE_INTERVAL_S = 300
 HERMES_TIMEOUT_PAD_S = 60
@@ -371,7 +371,9 @@ def dlog(msg):
 
 def main():
     ap = argparse.ArgumentParser(description="sHades hermes-agent bot")
-    ap.add_argument("--storage", default=os.path.join(os.path.expanduser("~"), "reti", "hermes-bot"))
+    # runtime state lives OUTSIDE the repo (identity key, sessions, cursors):
+    # default ~/.sHades-bot — never commit it
+    ap.add_argument("--storage", default=os.path.expanduser("~/.sHades-bot"))
     ap.add_argument("--config", default=None, help="config JSON (default <storage>/hermes_bot.json)")
     ap.add_argument("--rns-configdir", default=None, help="default <storage>/rns")
     args = ap.parse_args()

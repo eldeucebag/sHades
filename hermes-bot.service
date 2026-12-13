@@ -6,7 +6,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=%h/reti
-ExecStart=/usr/bin/python3 %h/reti/hermes_bot.py --storage %h/reti/hermes-bot
+ExecStart=/usr/bin/python3 %h/reti/hermes_bot.py --storage %h/.sHades-bot
 Restart=on-failure
 RestartSec=5
 

@@ -35,6 +35,9 @@ ap.add_argument("--node-hash", required=True)
 ap.add_argument("--channel", default="general")
 ap.add_argument("--bot-hash", default=os.environ.get(BOT_HASH_ENV, BOT_HASH_DEFAULT))
 ap.add_argument("--wait-s", type=int, default=180)
+ap.add_argument("--identity-file",
+                default=os.path.expanduser("~/.sHades-bot/e2e-identity"),
+                help="persisted so repeat runs reuse ONE hub user")
 args = ap.parse_args()
 
 d = tempfile.mkdtemp(prefix="shades-e2e-")
@@ -48,8 +51,11 @@ with open(os.path.join(d, "config"), "w") as f:
 reticulum = RNS.Reticulum(configdir=d)
 time.sleep(1.0)
 
-identity = RNS.Identity()
-identity.to_file(os.path.join(d, "identity"))
+if os.path.isfile(args.identity_file):
+    identity = RNS.Identity.from_file(args.identity_file)   # same hub user
+else:
+    identity = RNS.Identity()
+    identity.to_file(args.identity_file)
 node = bytes.fromhex(args.node_hash)
 for _ in range(60):
     if RNS.Transport.has_path(node):

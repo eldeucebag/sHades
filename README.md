@@ -150,9 +150,14 @@ until allowlisted — the bot reads the same `admin.txt` the guild boots from
 bot after editing. `"allow_all": true` in `hermes-bot/hermes_bot.json`
 opens DMs to any peer (not recommended).
 
-Config keys (JSON, `hermes-bot/hermes_bot.json`): `display_name`, `allow`,
+Runtime state (identity key, sessions, cursors) lives in `~/.sHades-bot/` —
+outside this repo, never committed. Config keys (JSON,
+`~/.sHades-bot/hermes_bot.json`): `display_name`, `allow`,
 `seed_admins_from`, `allow_all`, `cooldown_s`, `run_budget_s`, `max_turns`,
-`reply_cap`, `hermes_bin`, `announce_interval_s`, `listen_port`, `guild_enable`,
+`reply_cap`, `hermes_bin`, `run_budget_s` (wall-clock cap, default 900),
+`max_turns` (reserved), `announce_interval_s`, `listen_port`, `guild_enable`,
 `hub_tcp`, `guild_node_hash`, `channels`, `trigger`, `poll_s`, `invite_code`.
 Tests: `python3 -m unittest tests.test_hermes_bot` (36, no mesh needed).
-Real-hub check: `python3 tests/e2e_guild_test.py --node-hash <hub node hash>`.
+Real-hub check: `python3 tests/e2e_guild_test.py --node-hash <hub node hash>`
+(reuses the persisted identity in `~/.sHades-bot/e2e-identity`, so repeat
+runs don't spawn new hub users).
