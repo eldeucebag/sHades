@@ -44,18 +44,19 @@ class BenchHub(object):
 
 
 class RelayRoute(object):
-    """One engine's hub face: video_publish tags the frame with the
-    sender's track dest (the roster lookup the real hub does) and fans
-    it to the peer engine's packet_relayed."""
+    """One engine's hub face: video_publish receives one frame's CHUNK
+    LIST, tags it with the sender's track dest (the roster lookup the
+    real hub does) and fans each chunk to the peer engine."""
 
     def __init__(self, hub, peer_engine, sender_dest):
         self.hub = hub
         self.peer_engine = peer_engine
         self.sender_dest = sender_dest
 
-    def video_publish(self, cid, kind, pkt):
-        self.hub.pubs += 1
-        self.peer_engine.packet_relayed(self.sender_dest, pkt)
+    def video_publish(self, cid, kind, chunks):
+        self.hub.pubs += len(chunks)
+        for pkt in chunks:
+            self.peer_engine.packet_relayed(self.sender_dest, pkt)
 
 
 def bench_factory(watcher, publisher, pub_dest, watcher_in_key,
@@ -64,14 +65,13 @@ def bench_factory(watcher, publisher, pub_dest, watcher_in_key,
     delivers the publisher's sends to the watcher keyed by pub_dest;
     the publisher's inbound side registers the same link under
     watcher_in_key (its derived view of the watcher's dest)."""
-    kind = vw.KIND_CAM
 
-    def factory(dest):
+    def factory(dial_kind, dest):
         if fail:
             return None
         link = app_video.FakeLink(watcher, peer=pub_dest, loss=loss,
                                   mdu=mdu)
-        publisher.accept_inbound(kind, watcher_in_key, link)
+        publisher.accept_inbound(dial_kind, watcher_in_key, link)
         return link
     return factory
 

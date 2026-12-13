@@ -39,7 +39,7 @@ import client_util
 # ---------------------------------------------------------------------------
 # P11 version bridge: the running build knows its own version.
 # ---------------------------------------------------------------------------
-APP_VERSION = "0.36.60"
+APP_VERSION = "0.36.61"
 
 # buildozer.spec, kivy_client.APP_VERSION and sHades.SERVER_VERSION must all
 # match (tests/test_update_meta.py keeps them in lockstep). On-device the
@@ -264,6 +264,7 @@ from app_channels import ChannelsMixin  # noqa: E402
 from app_settings import SettingsMixin  # noqa: E402
 from app_site import SiteMixin  # noqa: E402
 from app_stream import StreamMixin  # noqa: E402
+from app_video_panel import VideoPanelMixin  # noqa: E402
 from app_voice_panel import VoicePanelMixin  # noqa: E402
 from app_menus import MenusMixin  # noqa: E402
 from app_attachments import AttachmentsMixin  # noqa: E402
@@ -1640,7 +1641,8 @@ def _fail_validation(app, text):
 
 
 class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
-                      VoicePanelMixin, StreamMixin, MenusMixin,
+                      VideoPanelMixin, VoicePanelMixin, StreamMixin,
+                      MenusMixin,
                       AttachmentsMixin, MDApp):
     title = "sHades"
 
@@ -1774,6 +1776,7 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
         # currently shown, and the active theme from the manifest
         self._channel_kinds = {}     # cid -> chat|site|term|voice|announce
         self._voice_state_init()     # item 6: voice rows + join panel
+        self._video_state_init()     # plan_videochat.md: video strip
         self._channel_can_post = {}  # cid -> can_post (P8)
         self._channel_pos = {}       # name -> position (task 7 ordering)
         self._channel_order = {}     # cid -> position (server-side index)
@@ -7183,6 +7186,7 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
         # desktop teardown carries voice state off with it
         try:
             VoicePanelMixin.on_stop(self)
+            VideoPanelMixin.on_stop(self)
         except Exception:
             pass
 

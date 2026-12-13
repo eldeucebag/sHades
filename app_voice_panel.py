@@ -101,6 +101,9 @@ class VoicePanelMixin:
             # the engine's dialer consumes roster rows post-join; the
             # push lands on an RNS thread, engine calls are threadsafe
             engine.on_roster(cid, members)
+        vfn = getattr(self, "_video_on_roster", None)
+        if vfn is not None:
+            vfn(cid, members)      # the video engine's dialer too
         try:
             Clock.schedule_once(
                 lambda dt: self._voice_rail_refresh(cid), 0)
@@ -228,7 +231,18 @@ class VoicePanelMixin:
                     self.api = api
 
                 def join(self, cid, dest, muted):
-                    return self.api.voice_join(cid, dest, muted)
+                    # the video mixin's track announce rides THIS join
+                    # (one request; the video engine reads back its own
+                    # announce at call time — plan_videochat.md)
+                    tracks = None
+                    vfn = getattr(self, "_video_tracks_fn", None)
+                    if vfn is not None:
+                        try:
+                            tracks = vfn() or None
+                        except Exception:
+                            tracks = None
+                    return self.api.voice_join(cid, dest, muted,
+                                               tracks=tracks)
 
                 def leave(self):
                     return self.api.voice_leave()
@@ -236,7 +250,12 @@ class VoicePanelMixin:
                 def voice_publish(self, cid, body):
                     return self.api.voice_publish(cid, body)
 
-            engine = VoiceEngine(viewer=user_hash, hub=HubGate(self.guild_api))
+            gate = HubGate(self.guild_api)
+            # the video mixin supplies its track announce lazily (set
+            # after the video engine exists; absent = voice-only join)
+            gate._video_tracks_fn = getattr(
+                self, "_video_tracks_announce", None)
+            engine = VoiceEngine(viewer=user_hash, hub=gate)
             # persisted tx prefs (user settings page) apply to the fresh
             # engine so a saved mode/threshold survives restarts
             prefs = getattr(self, "_voice_prefs", None) or {}
@@ -292,6 +311,9 @@ class VoicePanelMixin:
         # the join response is the room's live roster; push covers later
         self._voice_rooms[cid] = members
         self._voice_engine.on_roster(cid, members)
+        vfn = getattr(self, "_video_on_voice_joined", None)
+        if vfn is not None:
+            vfn(cid)
         self._set_status("voice: joined")
         Clock.schedule_once(lambda dt: self._voice_rail_refresh(cid), 0)
 
@@ -304,6 +326,9 @@ class VoicePanelMixin:
             dlog("voice leave: %r" % r)
         except Exception as e:
             print("voice leave failed: %r" % e)
+        vfn = getattr(self, "_video_on_voice_left", None)
+        if vfn is not None:
+            vfn()
         self._voice_room_cid = None
 
     def on_stop(self):

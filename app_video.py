@@ -166,8 +166,10 @@ class MediaEngine(object):
         self._send = send_cb
 
     def set_link_factory(self, cb):
-        """cb(track_dest_hex) -> link-like (alive/send/teardown/mdu) or
-        None. Blocking calls live on the dialer thread."""
+        """cb(kind, track_dest_hex) -> link-like (alive/send/teardown/
+        mdu) or None. Blocking calls live on the dialer thread; the kind
+        tells the transport which aspect to build the OUT destination
+        for (vcam vs vscr share one dial queue)."""
         if cb is not None:
             self._link_factory = cb
 
@@ -285,9 +287,13 @@ class MediaEngine(object):
             pub = getattr(self.hub, "video_publish", None)
             if pub is not None:
                 try:
-                    for pkt in chunks_by_link(vw.CHUNK_SAFE):
-                        pub(self.room_cid, kind, pkt)
-                        self.relay_pubs += 1
+                    # one relay publish per FRAME: the whole CHUNK_SAFE
+                    # chunk list rides one request (the endpoint's rate
+                    # gate is per frame, not per chunk)
+                    chunks = chunks_by_link(vw.CHUNK_SAFE)
+                    if chunks:
+                        pub(self.room_cid, kind, chunks)
+                        self.relay_pubs += len(chunks)
                 except Exception:
                     pass
 
@@ -359,7 +365,7 @@ class MediaEngine(object):
             if self.room_cid is None or self._link_factory is None:
                 continue
             try:
-                link = self._link_factory(dest)
+                link = self._link_factory(kind, dest)
             except Exception as e:
                 link = None
                 print("video dial %s failed: %r" % (dest[:8], e))

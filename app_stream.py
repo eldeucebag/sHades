@@ -193,6 +193,19 @@ class StreamMixin:
                         e.packet_relayed(dest, body)
                     Clock.schedule_once(_relay, 0)
                 return
+            if frame.get("k") == "video":
+                # video relay fallback (plan_videochat.md): a publisher's
+                # wire chunk, hub-fanned with the sender's TRACK dest
+                engine = getattr(self, "_video_engine", None)
+                if engine is not None:
+                    eng = engine
+                    d = frame.get("dest") or ""
+                    b = frame.get("body") or b""
+
+                    def _vrelay(dt, e=eng, dest=d, body=b):
+                        e.packet_relayed(dest, body)
+                    Clock.schedule_once(_vrelay, 0)
+                return
             if frame.get("k") != "stream":
                 return
             api = self.guild_api
