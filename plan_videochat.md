@@ -220,6 +220,20 @@ received ratio ≥ 99 % on loopback, per-frame end-to-end p95 < 100 ms
 — on the relay lane — delivery with the 400 B chunk path. The probe
 that produced §2 graduates into this battery's fixtures.
 
+**Met (v0.36.63, `tests/test_video_integ.py` + `video_integ_peer.py`):**
+76/0 — 4 publisher processes + 2 co-hosted viewers, both viewers at 4
+direct links, all eight streams at ratio 1.0, integrity clean, e2e p95
+3-7 ms, zero relay use on the direct phase; the relay pair delivers at
+1.0 on the 400 B lane (417 B max chunk). The acceptance surfaced a real
+engine bug first: one-directional media starves the SENDER's side of
+each link (the receiver never transmits), RNS's link watchdog marks it
+STALE at ~10 s of inbound silence and tears it down ~5 s later, and
+`RNSLinkVideoProxy.alive` treated STALE as dead — the engine silently
+skipped ~8 % of frames in periodic ~1 s windows. Fixed: `alive` accepts
+STALE (RNS revives it on the next packet), and the engine keepalives its
+out links every 4 s with a benign byte (the hub's own keepalive-loop
+law, applied to peer lanes).
+
 ## 6. Phases
 
 - **M1 — wire + engine + bench.** `video_wire.py`, `app_video.py`

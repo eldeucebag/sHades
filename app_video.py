@@ -42,6 +42,7 @@ MIN_FPS = 2
 MAX_FPS = 15
 LATE_TICKS_DOWN = 3         # consecutive late ticks -> one fps notch down
 LATE_RATIO = 1.5            # a tick over 1.5x its interval is late
+LINK_KEEPALIVE_S = 4.0      # under RNS's link-stale window (~10s idle)
 
 
 class FakeLink(object):
@@ -104,8 +105,12 @@ class MediaEngine(object):
         self.frames_out = 0
         self.frames_in = 0
         self.relay_pubs = 0
+        self.pkt_out = {}        # remote dest -> wire packets pushed
+        self.pkt_errors = {}     # remote dest -> failed pushes
+        self.pkt_skipped = {}    # remote dest -> frames skipped (dead link)
         self.late_ticks = {}     # kind -> lifetime late tick count
         self.ladder_drops = {}   # kind -> ticks skipped for lateness
+        self._last_link_ka = 0.0
 
     # ---- wiring -------------------------------------------------------
 
@@ -297,14 +302,19 @@ class MediaEngine(object):
         for remote_dest, link in list(targets.items()):
             try:
                 if not link.alive:
+                    self.pkt_skipped[remote_dest] = \
+                        self.pkt_skipped.get(remote_dest, 0) + 1
                     continue
                 for pkt in chunks_by_link(self._budget_for(link)):
                     if self._send is not None:
                         self._send(remote_dest, pkt)
                     else:
                         link.send(pkt)
+                    self.pkt_out[remote_dest] = \
+                        self.pkt_out.get(remote_dest, 0) + 1
             except Exception:
-                pass
+                self.pkt_errors[remote_dest] = \
+                    self.pkt_errors.get(remote_dest, 0) + 1
         if relay_needed and self.hub is not None:
             pub = getattr(self.hub, "video_publish", None)
             if pub is not None:
@@ -333,6 +343,20 @@ class MediaEngine(object):
             if self.room_cid is None:
                 continue
             now = time.time()
+            if now - self._last_link_ka > LINK_KEEPALIVE_S:
+                # one-directional media starves the SENDER's side of each
+                # out link: the peer receives our frames but we transmit
+                # nothing back, so RNS's link watchdog marks it STALE and
+                # tears it down. A benign 1-byte packet (demuxed to None
+                # by peek_kind) keeps both directions fed, exactly like
+                # the hub's keepalive loop does for its lanes.
+                self._last_link_ka = now
+                for proxy in list(self._out_links.values()):
+                    try:
+                        if proxy.alive:
+                            proxy.send(b"\x00")
+                    except Exception:
+                        pass
             for kind, t in list(self._tracks.items()):
                 fps = t.get("fps") or 0
                 src = self._source.get(kind)

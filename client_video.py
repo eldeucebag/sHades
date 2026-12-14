@@ -42,7 +42,12 @@ class RNSLinkVideoProxy(object):
 
     @property
     def alive(self):
-        return self.link.status == RNS.Link.ACTIVE
+        # STALE counts as alive: it is RNS's "no inbound lately" mark and
+        # the link revives on the next packet (Link.receive). One-
+        # directional media starves the sender's side by design; treating
+        # STALE as dead made the engine silently drop frames every
+        # stale window instead of feeding the peer.
+        return self.link.status in (RNS.Link.ACTIVE, RNS.Link.STALE)
 
     def send(self, body):
         return RNS.Packet(self.link, body).send()
