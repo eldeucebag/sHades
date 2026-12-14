@@ -1,27 +1,37 @@
-"""Desktop screen capture for the screen-share track (plan_videochat.md
-M2). Kivy-free; the Kivy mixin (later M2) polls poll() on a worker and
-hands frames to the MediaEngine's source contract.
+"""Desktop capture sources for the video tracks (plan_videochat.md):
+the screen-share grabber (M2) and the camera grabber (M3). Kivy-free;
+the Kivy mixin polls poll() on the engine's pacer thread and hands
+frames to the MediaEngine's source contract.
 
-mss is an OPTIONAL runtime import, resolved inside the method that uses
-it -- the client CI lane installs only the listed dependencies, and the
-import-cleanliness law says a missing wheel HIDES Share Screen instead
-of crashing the app import. The grabber is injectable, so the battery
-drives the downscale/skip/encode logic with synthetic PIL frames and no
-display at all.
+mss and OpenCV are OPTIONAL runtime imports, resolved inside the method
+that uses them -- the client CI lane installs only the listed
+dependencies, and the import-cleanliness law says a missing wheel HIDES
+its control instead of crashing the app import. The grabber is
+injectable, so the battery drives the downscale/skip/encode logic with
+synthetic PIL frames and no display at all (the camera grabber is
+exercised through a fake cv2 module).
 
-The plan's presets live here: capture is downscaled to <= 960x600 and
-encoded at q50; a frame identical to the previous one (hash) returns
-None so a static screen costs nothing but the grab.
+The plan's presets live here: screen capture downscales to <= 960x600
+at q50; camera to <= 320x240 at q65 (the measured rows of section 3).
+A frame identical to the previous one (hash) returns None so a static
+screen costs nothing but the grab. A dead capture is a skipped tick,
+never a crash: the stream degrades, the app does not.
 """
 
 import hashlib
 import io
+import time
 
 from PIL import Image
 
 MAX_W = 960
 MAX_H = 600
 QUALITY = 50
+
+CAM_MAX_W = 320
+CAM_MAX_H = 240
+CAM_QUALITY = 65
+CAM_RETRY_S = 1.0     # reopen backoff after a dead capture (no hot loop)
 
 
 class ScreenCaptureUnavailable(Exception):
@@ -76,11 +86,15 @@ class ScreenSource(object):
 
     grab     injected callable -> PIL Image (real lane: mss_grab)
     quality  JPEG quality preset (the ladder's quality knob)
+    max_w/h  the downscale ceiling (CameraSource overrides both)
     """
 
-    def __init__(self, grab=None, quality=QUALITY):
+    def __init__(self, grab=None, quality=QUALITY, max_w=MAX_W,
+                 max_h=MAX_H):
         self.grab = grab if grab is not None else mss_grab
         self.quality = quality
+        self.max_w = max_w
+        self.max_h = max_h
         self._last_hash = None
         self.skipped = 0       # identical-frame skips (the receipt)
         self.captured = 0
@@ -96,7 +110,7 @@ class ScreenSource(object):
         if img is None:
             return None
         try:
-            img = downscale(img)
+            img = downscale(img, self.max_w, self.max_h)
             digest = hashlib.sha256(img.tobytes()).digest()
             if digest == self._last_hash:
                 self.skipped += 1
@@ -112,3 +126,104 @@ class ScreenSource(object):
         """Force the next poll to emit even if identical (start of a new
         share session)."""
         self._last_hash = None
+
+
+def cam_available():
+    """Whether the OpenCV wheel is importable (the camera control's
+    gate; answers without importing it into the caller's namespace)."""
+    try:
+        import cv2  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+class _Cv2Grabber(object):
+    """The real camera grabber: one OpenCV capture, opened lazily on
+    the engine's pacer thread, reused across polls, released with a
+    reopen backoff when the device dies -- a dead camera retries at
+    most once per CAM_RETRY_S, never a hot open loop."""
+
+    def __init__(self, index=0, retry_s=CAM_RETRY_S):
+        self.index = index
+        self.retry_s = retry_s
+        self.cap = None
+        self._retry_at = 0.0
+        self.opens = 0         # receipt: how many device opens happened
+
+    def grab(self):
+        """One frame as a PIL Image (RGB), or None (not open yet, the
+        device failed, or the reopen backoff is holding)."""
+        now = time.time()
+        if self.cap is None:
+            if now < self._retry_at:
+                return None
+            if not self._open():
+                self._retry_at = now + self.retry_s
+                return None
+        img = self._read()
+        if img is None:
+            self.close()
+            self._retry_at = now + self.retry_s
+        return img
+
+    def _open(self):
+        try:
+            import cv2
+            self.cap = cv2.VideoCapture(self.index)
+        except Exception:
+            self.cap = None
+            return False
+        self.opens += 1
+        try:
+            ok = bool(self.cap.isOpened())
+        except Exception:
+            ok = False
+        if not ok:
+            self.close()
+        return ok
+
+    def _read(self):
+        if self.cap is None:
+            return None
+        try:
+            import cv2
+            ok, frame = self.cap.read()
+            if not ok or frame is None:
+                return None
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            return Image.fromarray(rgb)
+        except Exception:
+            return None
+
+    def close(self):
+        cap, self.cap = self.cap, None
+        if cap is not None:
+            try:
+                cap.release()
+            except Exception:
+                pass
+
+
+class CameraSource(ScreenSource):
+    """One camera track's capture loop body (plan_videochat.md M3).
+
+    OpenCV is an OPTIONAL runtime import: cam_available() gates the
+    control, a missing wheel is a named refusal in the panel, and a
+    failing device is skipped ticks with a reopen backoff. Presets
+    follow the plan's measured camera row: <= 320x240, q65.
+    """
+
+    def __init__(self, index=0, grab=None, quality=CAM_QUALITY,
+                 max_w=CAM_MAX_W, max_h=CAM_MAX_H):
+        self._grabber = None
+        if grab is None:
+            self._grabber = _Cv2Grabber(index)
+            grab = self._grabber.grab
+        ScreenSource.__init__(self, grab=grab, quality=quality,
+                              max_w=max_w, max_h=max_h)
+
+    def close(self):
+        """Release the device (track stop, voice leave, app stop)."""
+        if self._grabber is not None:
+            self._grabber.close()

@@ -16,6 +16,7 @@ widgets (LIBGL_ALWAYS_SOFTWARE + xvfb; no RNS mesh, no mss).
 import io
 import os
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ.setdefault("KIVY_NO_ARGS", "1")
@@ -222,6 +223,8 @@ def main():
     check("the second toggle stops the share",
           not app._video_sharing and engine.fps(vw.KIND_SCR) == 0,
           app.statuses[-1:])
+    for _ in range(2):
+        Clock.tick()      # the stop's scheduled sync retires the self tile
 
     # ---- strip reconciliation shrinks with the roster --------------------
     check("the strip holds bob's tile",
@@ -235,6 +238,123 @@ def main():
     check("the roster drop removed the tile",
           not app._video_tiles and not app._video_strip.children,
           (len(app._video_tiles), len(app._video_strip.children)))
+
+    # ---- M3: camera track, self-view, mute, controls ----------------------
+    # rebuild for real: a root + the pane overlay (controls row included)
+    from kivy.uix.floatlayout import FloatLayout
+    app.root = FloatLayout()
+    app._video_strip = None
+    app._voice_rooms[CID] = []
+
+    vs.cam_available = lambda: False
+    app._video_toggle_track(vw.KIND_CAM)
+    check("camera missing refuses cleanly",
+          "camera unavailable" in app.statuses[-1]
+          and vw.KIND_CAM not in app._video_active, app.statuses[-1:])
+
+    class FakeCam(object):
+        quality = 65       # the source contract the status line reads
+
+        def __init__(self):
+            self.closed = False
+            self.polls = 0
+
+        def poll(self):
+            self.polls += 1
+            return jpeg_bytes(seed=5)
+
+        def close(self):
+            self.closed = True
+
+    vs.cam_available = lambda: True
+    vs.CameraSource = lambda index=0: FakeCam()
+    app._video_toggle_track(vw.KIND_CAM)
+    cam_obj = app._video_active.get(vw.KIND_CAM)
+    check("camera on publishes the cam track",
+          isinstance(cam_obj, FakeCam)
+          and engine.fps(vw.KIND_CAM) == 10,
+          (type(cam_obj).__name__, engine.fps(vw.KIND_CAM)))
+    check("the announce carries cam",
+          (app._video_tracks_announce() or {}).get("cam", {}).get("fps")
+          == 10, app._video_tracks_announce())
+    for _ in range(6):
+        time.sleep(0.06)
+        Clock.tick()
+    check("the strip came back with the real pane",
+          app._video_strip is not None
+          and app._video_controls is not None,
+          (app._video_strip, app._video_controls))
+    check("publishing built a self-view tile",
+          "self-cam-dest" in app._video_tiles, list(app._video_tiles))
+    self_tile = app._video_tiles.get("self-cam-dest")
+    check("the self tile labels itself",
+          self_tile is not None
+          and self_tile.label.text.startswith("you"),
+          self_tile.label.text if self_tile is not None else None)
+    check("self-view frames render",
+          self_tile is not None and self_tile.image.texture is not None,
+          self_tile._frames if self_tile is not None else None)
+
+    # simultaneous cam + scr
+    vs.mss_available = lambda: True
+    vs.mss_grab = lambda monitor_index=1: jpeg_bytes(960, 600, seed=3)
+    app._video_toggle_track(vw.KIND_SCR)
+    ann = app._video_tracks_announce() or {}
+    check("cam and scr run simultaneously",
+          ann.get("cam", {}).get("fps") == 10
+          and ann.get("scr", {}).get("fps") == 8, ann)
+    for _ in range(4):
+        time.sleep(0.06)
+        Clock.tick()
+    check("two self tiles (cam + scr)",
+          "self-cam-dest" in app._video_tiles
+          and "self-scr-dest" in app._video_tiles, list(app._video_tiles))
+    texts = [getattr(w, "text", "")
+             for w in app._video_controls.children]
+    check("the controls carry both publish toggles",
+          "camera" in texts and "screen share" in texts, texts)
+    check("the live tracks show state taps",
+          "cam: live" in texts and "scr: live" in texts, texts)
+
+    # per-track mute: frames stop, the announce stays
+    app._video_toggle_mute(vw.KIND_CAM)
+    check("the mute engaged", engine.track_paused(vw.KIND_CAM))
+    time.sleep(0.15)               # let an in-flight poll land
+    polls_at = cam_obj.polls
+    time.sleep(0.35)
+    check("a muted camera's source stops being polled",
+          cam_obj.polls == polls_at, cam_obj.polls - polls_at)
+    for _ in range(4):
+        Clock.tick()
+    texts = [getattr(w, "text", "")
+             for w in app._video_controls.children]
+    check("the state tap shows muted", "cam: muted" in texts, texts)
+    check("the self tile marks the muted track",
+          app._video_tiles["self-cam-dest"].label.text.endswith("(muted)"),
+          app._video_tiles["self-cam-dest"].label.text)
+    app._video_toggle_mute(vw.KIND_CAM)
+    time.sleep(0.3)
+    check("the unmute resumed the source",
+          cam_obj.polls > polls_at, (cam_obj.polls, polls_at))
+
+    # voice leave stops every track and releases the devices
+    app._video_on_voice_left()
+    for _ in range(4):
+        Clock.tick()
+    check("voice leave stopped every track",
+          not app._video_active and engine.fps(vw.KIND_CAM) == 0
+          and engine.fps(vw.KIND_SCR) == 0,
+          (list(app._video_active), engine.fps(vw.KIND_CAM),
+           engine.fps(vw.KIND_SCR)))
+    check("voice leave released the camera", cam_obj.closed)
+    check("voice leave tore the strip down",
+          app._video_strip is None and app._video_controls is None
+          and not app._video_tiles,
+          (app._video_strip, list(app._video_tiles)))
+    check("the overlay left the root",
+          app._video_strip_overlay is None
+          and len(app.root.children) == 0,
+          (app._video_strip_overlay, len(app.root.children)))
 
     # ---- teardown ---------------------------------------------------------
     app.on_stop()

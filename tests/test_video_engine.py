@@ -222,6 +222,71 @@ def main():
     check("leave stops the loops",
           a.room_cid is None and b.room_cid is None)
 
+    # ---- 7 (M3): a muted track stops sending but stays announced ---------
+    f = app_video.MediaEngine(viewer="F" * 64)
+    g = app_video.MediaEngine(viewer="G" * 64)
+    for eng, dest in ((f, "f-cam-dest"), (g, "g-cam-dest")):
+        eng.publish_track(vw.KIND_CAM, fps=15, w=320, h=240)
+        eng.set_track_dest(vw.KIND_CAM, dest)
+        eng.set_room("room-4")
+    f_calls = []
+    f.attach_source(vw.KIND_CAM,
+                    lambda: (f_calls.append(1), body_of(500, seed=8))[1])
+    g.attach_source(vw.KIND_CAM, lambda: body_of(500, seed=9))
+    got_f = []
+    f.attach_sink(lambda kind, dest, body, ts: got_f.append(body))
+    f.set_link_factory(bench_factory(f, g, "g-cam-dest", "f-cam-dest"))
+    g.set_link_factory(bench_factory(g, f, "f-cam-dest", "g-cam-dest"))
+    f.start()
+    g.start()
+    roster4 = [roster_entry("F" * 64, "f-cam-dest"),
+               roster_entry("G" * 64, "g-cam-dest")]
+    f.on_roster("room-4", roster4)
+    g.on_roster("room-4", roster4)
+    deadline = time.time() + 3.0
+    while len(got_f) < 3 and time.time() < deadline:
+        time.sleep(0.05)
+    check("frames flowed before the mute", len(got_f) >= 3, len(got_f))
+    check("set_track_paused refuses an unknown kind",
+          f.set_track_paused(vw.KIND_SCR, True) is False
+          and vw.KIND_SCR not in f._tracks)
+    check("the mute engages",
+          f.set_track_paused(vw.KIND_CAM, True) is True
+          and f.track_paused(vw.KIND_CAM))
+    time.sleep(0.2)     # let an in-flight tick land before measuring
+    paused_at = (len(f_calls), f.frames_out)
+    time.sleep(0.6)
+    check("a muted track polls and sends nothing",
+          (len(f_calls), f.frames_out) == paused_at,
+          (len(f_calls) - paused_at[0], f.frames_out - paused_at[1]))
+    check("the muted track stays announced",
+          (f.track_announce() or {}).get("cam", {}).get("dest")
+          == "f-cam-dest", f.track_announce())
+    f.set_track_paused(vw.KIND_CAM, False)
+    check("the unmute clears the flag", not f.track_paused(vw.KIND_CAM))
+    deadline = time.time() + 2.0
+    while f.frames_out <= paused_at[1] and time.time() < deadline:
+        time.sleep(0.05)
+    check("frames flowed again after the unmute",
+          f.frames_out > paused_at[1],
+          (f.frames_out, paused_at[1]))
+    f.leave()
+    g.leave()
+
+    # ---- 8 (M3): stop then republish keeps the track destination ---------
+    check("the stop kept the track destination",
+          f.track_dest(vw.KIND_CAM) == "f-cam-dest",
+          f.track_dest(vw.KIND_CAM))
+    f.stop_track(vw.KIND_CAM)
+    check("a stopped track keeps its dest, drops its announce",
+          f.track_dest(vw.KIND_CAM) == "f-cam-dest"
+          and f.track_announce() is None,
+          (f.track_dest(vw.KIND_CAM), f.track_announce()))
+    f.publish_track(vw.KIND_CAM, fps=10, w=320, h=240)
+    check("the republished track is dialable again",
+          (f.track_announce() or {}).get("cam", {}).get("dest")
+          == "f-cam-dest", f.track_announce())
+
     print("RESULT: %d pass, %d fail" % (len(PASS), len(FAIL)))
     sys.exit(1 if FAIL else 0)
 

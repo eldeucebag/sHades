@@ -126,9 +126,14 @@ class MediaEngine(object):
         return dict(t)
 
     def stop_track(self, kind):
-        self._tracks.pop(kind, None)
+        t = self._tracks.pop(kind, None)
         self._next_due.pop(kind, None)
         self._late.pop(kind, None)
+        if t is not None and t.get("dest"):
+            # the destination aspect belongs to the session identity,
+            # not to one publishing stint: keep it so a republish is
+            # dialable again (track_announce needs it)
+            self.set_track_dest(kind, t["dest"])
 
     def set_track_dest(self, kind, dest_hex):
         t = self._tracks.setdefault(kind, {"dest": None, "fps": 0,
@@ -140,6 +145,23 @@ class MediaEngine(object):
 
     def fps(self, kind):
         return (self._tracks.get(kind) or {}).get("fps", 0)
+
+    def set_track_paused(self, kind, paused):
+        """Mute one published track (M3): the pacer stops calling the
+        source, so frames stop flowing, but the roster announce keeps
+        the track -- peers keep their tile and a resume is immediate.
+        Unknown kinds refuse (no phantom track appears)."""
+        t = self._tracks.get(kind)
+        if t is None:
+            return False
+        paused = bool(paused)
+        t["paused"] = paused
+        if not paused:
+            self._next_due.pop(kind, None)
+        return paused
+
+    def track_paused(self, kind):
+        return bool((self._tracks.get(kind) or {}).get("paused"))
 
     def track_announce(self):
         """The tracks dict a voice join carries (live tracks only)."""
@@ -316,6 +338,8 @@ class MediaEngine(object):
                 src = self._source.get(kind)
                 if not fps or src is None or not t.get("dest"):
                     continue
+                if t.get("paused"):
+                    continue    # muted: frames stop, announce stays
                 due = self._next_due.get(kind, 0)
                 if now < due:
                     continue
