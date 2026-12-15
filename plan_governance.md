@@ -26,7 +26,7 @@ bump and green CI. A property is only claimed when a receipt exists.
 | M1 | Signed portable records + review records | MODERATION.md §5.1-5.5, Stage 1-2 | **landed** (v0.36.65) |
 | M2 | Portable casebooks (export/import, conflict resolution) | MODERATION.md §6 | **landed** (v0.36.66) |
 | M3 | Community charter (structure, publication, revision history) | MODERATION.md §3, Stage 3 | **landed** (v0.36.67) |
-| M4 | Stewardship declarations + delegation certificates | MODERATION.md §4.1-4.4, Stage 3 | planned |
+| M4 | Stewardship declarations + delegation certificates | MODERATION.md §4.1-4.4, Stage 3 | **landed** (v0.36.68) |
 | M5 | Key lifecycle: rotation, revocation, community-key separation | SECURITY.md §13, Stage 5 | planned |
 | M6 | Resource-cost budgets (Sybil resistance by cost, not by gate) | SECURITY.md §7.3, §8 | planned |
 | M7 | Trust constellations (independent sources, trust policies) | MODERATION.md §7, Stage 4 | planned |
@@ -137,15 +137,47 @@ and acceptance are audited.
 stewardship (M4); any enforcement path that reads charter text — none
 is planned without an explicit code path.
 
-### M4 — Stewardship declarations + delegation certificates (planned)
+### M4 — Stewardship declarations + delegation certificates (landed, v0.36.68)
 
-Stewardship is declared, not assumed; delegation is an explicit,
-revocable certificate naming the delegator, the delegate, the scope and
-the expiry (MODERATION.md §4.1, §4.3). Depends on M1 and M5.
-Acceptance: a delegation can be issued, is visible to the delegate, can
-be revoked, and stops conferring the capability immediately; a
-certificate cannot exceed the delegator's own authority (MODERATION.md
-§15); bots hold the same capability model as their owner (§4.4).
+**What.** A delegation certificate is explicit: the delegator, the
+delegate, the scope (a channel, or "*"), the permission bits and an
+expiry. Three rules are enforced in the CODE, not by convention
+(MODERATION.md §4.3, §15):
+  - a certificate can never grant a bit the delegator does not hold;
+  - it stops conferring the moment it is revoked, lapses, **or the
+    delegator loses the underlying authority** — all three checked at
+    USE time, not only at issue time;
+  - a delegate cannot re-delegate what they were given (the delegator's
+    authority is read from roles only, so delegation chains cannot
+    form).
+Stewardship is declared, not assumed (§4.1): a declaration is visible
+and can be withdrawn by the steward or an admin — and it grants nothing.
+
+**Code surface.** `store.py`: `delegations`, `delegation_events`,
+`stewardships` + issue/revoke/active/find/list/verify and the
+stewardship functions. `sHades.py`: `has_delegated_perm` — consulted by
+`has_perm` and by `is_moderator`, so every existing capability check
+honours a live certificate automatically; `/api/v1/delegation/issue|
+revoke|list` and `/api/v1/stewardship/declare|revoke|list`.
+
+**Acceptance (receipt: `tests/test_delegation.py`, 36/0).** A member
+cannot delegate what they do not hold; the certificate grants the
+delegate the real capability (a moderator endpoint succeeds with it,
+and fails without it); the delegate sees the certificate; revocation
+stops the capability IMMEDIATELY (the same action is refused the next
+call); a lapsed certificate confers nothing (expiry checked at use
+time); a delegator who loses the authority stops conferring it; a
+delegate cannot re-delegate; only the delegator, an admin, or the
+delegate (renouncing) may revoke; the certificate's chain verifies and a
+rewritten event breaks it; the expiry and anonymity bounds hold; every
+act is audited; a stewardship declaration is visible, grants nothing,
+and can be withdrawn by its steward.
+
+**Not yet.** Signatures on a certificate (M5); channel-scoped
+delegations are issued and checked, but the moderator verbs remain
+community-wide, so a channel-scoped certificate is currently only
+meaningful for channel-scoped capabilities (message management, site
+edit).
 
 ### M5 — Key lifecycle: rotation, revocation, community-key separation (planned)
 

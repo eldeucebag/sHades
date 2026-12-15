@@ -154,7 +154,7 @@ FIELD_ATTACHMENTS = LXMF.FIELD_FILE_ATTACHMENTS  # 0x05 — envelope ours (plan 
 
 # P11 version bridge: the server knows its own version. Lockstep with
 # buildozer.spec and kivy_client.APP_VERSION (tests/test_update_meta.py).
-SERVER_VERSION = "0.36.67"
+SERVER_VERSION = "0.36.68"
 
 # ----------------------------------------------------------------------------------
 # Database
@@ -387,7 +387,11 @@ def is_moderator(user):
         return False
     if user in MODERATORS:
         return True
-    return has_role_perm(user, PERMS["MANAGE_MESSAGES"] | PERMS["ADMIN"])
+    if has_role_perm(user, PERMS["MANAGE_MESSAGES"] | PERMS["ADMIN"]):
+        return True
+    # a community-wide delegation of the moderator capability counts
+    return has_delegated_perm(user, store.DELEGATION_SCOPE_ALL,
+                              PERMS["MANAGE_MESSAGES"])
 
 def has_role_perm(user, bits):
     """Guild-wide: does any of the user's roles carry any of `bits`?
@@ -419,6 +423,34 @@ def _announce_post_ok(user_hash, channel_id):
                              base if base is not None else 0)
     return (perms & PERMS["POST"]) != 0
 
+def has_delegated_perm(user, channel_id, bit):
+    """Does a live delegation certificate give `user` this bit here?
+
+    Three conditions, all checked at USE time, not only at issue time:
+      - the certificate is unrevoked and unexpired;
+      - its scope covers this channel (that channel, or "*");
+      - the delegator STILL holds the bit — a certificate can never
+        confer more than the delegating identity controls right now
+        (MODERATION.md §15). The delegator's authority is read from
+        their ROLES only: a delegate cannot re-delegate what they were
+        given, so delegation chains cannot form.
+    """
+    if user is None or not bit:
+        return False
+    scopes = []
+    if channel_id:
+        scopes.append(channel_id)
+    scopes.append(store.DELEGATION_SCOPE_ALL)
+    for scope in scopes:
+        for row in store.delegation_find(db, db_lock, user, scope):
+            if not (row["bits"] & bit):
+                continue
+            if not has_role_perm(row["delegator"], bit):
+                continue        # the delegator no longer holds it
+            return True
+    return False
+
+
 def has_perm(user, channel_id, bit):
     """Effective permission for one channel. VIEW/POST = the @everyone
     overwrite (or the open default) UNION each of the user's roles' own
@@ -426,6 +458,8 @@ def has_perm(user, channel_id, bit):
     (MANAGE_*/ADMIN) delegate to the user's roles; ADMIN short-circuits."""
     if user is None:
         return False
+    if has_delegated_perm(user, channel_id, bit):
+        return True
     if bit & _GUILD_MANAGE_BITS:
         return has_role_perm(user, bit)
     base = store.channel_base_perms(db, db_lock, channel_id)
@@ -4340,6 +4374,184 @@ def _charter_payload_text(payload):
     except Exception:
         return ""
     return data.get("text") if isinstance(data, dict) else ""
+
+
+# ---- delegations and stewardship (plan_governance.md M4) -------------------
+# A delegation certificate is explicit: the delegator, the delegate, the
+# scope, the permission bits and an expiry. It confers nothing beyond
+# what the delegator holds, it is visible to both parties, and it stops
+# conferring the moment it is revoked, lapses, or the delegator loses
+# the underlying authority (MODERATION.md §4.3, §15).
+
+DELEGATION_MAX_EXPIRY_S = 90 * 24 * 3600
+DELEGATION_PERM_NAMES = ("VIEW", "POST", "MANAGE_MESSAGES",
+                         "MANAGE_CHANNEL", "MANAGE_ROLES", "ADMIN",
+                         "SITE_EDIT")
+
+
+def _delegation_bits(names):
+    """(bits, error): the permission names a certificate may carry."""
+    if not isinstance(names, list) or not names:
+        return (0, "permissions required")
+    bits = 0
+    for name in names:
+        key = str(name).strip().upper()
+        if key not in PERMS:
+            return (0, "unknown permission: %s" % key[:24])
+        bits |= PERMS[key]
+    return (bits, None)
+
+
+@api_route("/api/v1/delegation/issue")
+@wrap_json_api
+def api_v1_delegation_issue(viewer, data, link_id):
+    """Issue a delegation certificate.
+
+    The delegator must hold every bit they delegate — a certificate can
+    never grant more than the delegating identity controls
+    (MODERATION.md §15). The certificate is visible to the delegate."""
+    if not viewer:
+        return {"ok": 0, "error": "authentication required", "code": 401}
+    if not rate_ok(viewer, "_delegation_issue", 30, 60):
+        return {"ok": 0, "error": "rate limited", "code": 429}
+    delegate = (data.get("delegate") or "").strip().lower()
+    if not re.match(r"^[0-9a-f]{32}$", delegate):
+        return {"ok": 0, "error": "delegate must be a 32-hex hash",
+                "code": 400}
+    if delegate == viewer:
+        return {"ok": 0, "error": "cannot delegate to yourself", "code": 400}
+    scope = (data.get("scope") or store.DELEGATION_SCOPE_ALL).strip()
+    if scope != store.DELEGATION_SCOPE_ALL:
+        if not re.match(r"^[0-9a-f]{32}$", scope):
+            return {"ok": 0, "error": "scope must be '*' or a channel id",
+                    "code": 400}
+    bits, err = _delegation_bits(data.get("permissions"))
+    if err:
+        return {"ok": 0, "error": err, "code": 400}
+    for name, bit in PERMS.items():
+        if (bits & bit) and not has_role_perm(viewer, bit):
+            return {"ok": 0, "error": "you do not hold %s" % name,
+                    "code": 403}
+    try:
+        expires_in = int(data.get("expires_in") or 0)
+    except (TypeError, ValueError):
+        return {"ok": 0, "error": "bad expiry", "code": 400}
+    if expires_in < 0 or expires_in > DELEGATION_MAX_EXPIRY_S:
+        return {"ok": 0, "error": "bad expiry", "code": 400}
+    expires_at = (now() + expires_in) if expires_in else 0
+    note = (data.get("note") or "").strip()[:200]
+    cert_id = secrets.token_hex(16)
+    issued = store.delegation_issue(db, db_lock, cert_id, viewer, delegate,
+                                    scope, bits, expires_at, note)
+    if issued is None:
+        return {"ok": 0, "error": "could not issue", "code": 409}
+    _audit(viewer, "delegation.issue", cert_id,
+           "delegate=%s scope=%s bits=%d" % (delegate[:12], scope, bits))
+    return {"ok": 1, "cert_id": cert_id, "delegate": delegate, "scope": scope,
+            "bits": bits, "expires_at": expires_at,
+            "permissions": [n for n in PERMS if bits & PERMS[n]]}
+
+
+@api_route("/api/v1/delegation/revoke")
+@wrap_json_api
+def api_v1_delegation_revoke(viewer, data, link_id):
+    """Revoke a certificate. The delegator, an admin, or the delegate
+    themselves (renouncing) may do it. The capability stops at once."""
+    if not viewer:
+        return {"ok": 0, "error": "authentication required", "code": 401}
+    cert_id = (data.get("cert_id") or "").strip().lower()
+    row = store.delegation_row(db, db_lock, cert_id)
+    if row is None:
+        return {"ok": 0, "error": "no such certificate", "code": 404}
+    is_party = viewer == row["delegator"] or viewer == row["delegate"]
+    if not is_party and not has_role_perm(viewer, PERMS["ADMIN"]):
+        return {"ok": 0, "error": "not your certificate", "code": 403}
+    if row["state"] != "active":
+        return {"ok": 0, "error": "certificate is not active", "code": 409}
+    reason = (data.get("reason") or "").strip()[:200]
+    revoked = store.delegation_revoke(db, db_lock, cert_id, viewer, reason)
+    if revoked is None:
+        return {"ok": 0, "error": "could not revoke", "code": 409}
+    _audit(viewer, "delegation.revoke", cert_id,
+           "delegate=%s reason=%s" % (row["delegate"][:12], reason[:40]))
+    return {"ok": 1, "cert_id": cert_id}
+
+
+@api_route("/api/v1/delegation/list")
+@wrap_json_api
+def api_v1_delegation_list(viewer, data, link_id):
+    """The certificates the viewer is party to — the ones they issued and
+    the ones issued to them — with each certificate's live state."""
+    if not viewer:
+        return {"ok": 0, "error": "authentication required", "code": 401}
+    rows = store.delegation_list(db, db_lock, viewer, 64)
+    out = []
+    for r in rows:
+        active, row = store.delegation_active(db, db_lock, r["cert_id"])
+        ok, broken = store.delegation_verify(db, db_lock, r["cert_id"])
+        out.append({"cert_id": r["cert_id"], "delegator": r["delegator"],
+                    "delegate": r["delegate"], "scope": r["scope"],
+                    "bits": r["bits"],
+                    "permissions": [n for n in PERMS if r["bits"] & PERMS[n]],
+                    "issued_at": r["issued_at"], "expires_at": r["expires_at"],
+                    "state": r["state"], "active": 1 if active else 0,
+                    "revoked_at": r["revoked_at"], "revoked_by": r["revoked_by"],
+                    "note": r["note"], "chain_ok": 1 if ok else 0,
+                    "chain_broken_at": broken})
+    return {"ok": 1, "delegations": out}
+
+
+@api_route("/api/v1/stewardship/declare")
+@wrap_json_api
+def api_v1_stewardship_declare(viewer, data, link_id):
+    """Declare stewardship of a scope. Stewardship is declared, not
+    assumed (MODERATION.md §4.1) — and declaring it grants nothing."""
+    if not viewer:
+        return {"ok": 0, "error": "authentication required", "code": 401}
+    if not rate_ok(viewer, "_stewardship", 30, 60):
+        return {"ok": 0, "error": "rate limited", "code": 429}
+    scope = (data.get("scope") or "").strip()[:64]
+    if not scope:
+        return {"ok": 0, "error": "scope required", "code": 400}
+    note = (data.get("note") or "").strip()[:200]
+    store.steward_declare(db, db_lock, viewer, scope, viewer, note)
+    _audit(viewer, "stewardship.declare", viewer, "scope=%s" % scope[:40])
+    return {"ok": 1, "steward_id": viewer, "scope": scope}
+
+
+@api_route("/api/v1/stewardship/revoke")
+@wrap_json_api
+def api_v1_stewardship_revoke(viewer, data, link_id):
+    """Withdraw a stewardship declaration — by the steward, or by an
+    admin."""
+    if not viewer:
+        return {"ok": 0, "error": "authentication required", "code": 401}
+    steward_id = (data.get("steward_id") or "").strip().lower()
+    if not re.match(r"^[0-9a-f]{32}$", steward_id):
+        return {"ok": 0, "error": "steward_id must be a 32-hex hash",
+                "code": 400}
+    row = store.steward_row(db, db_lock, steward_id)
+    if row is None:
+        return {"ok": 0, "error": "no such declaration", "code": 404}
+    if viewer != steward_id and not has_role_perm(viewer, PERMS["ADMIN"]):
+        return {"ok": 0, "error": "not your declaration", "code": 403}
+    store.steward_revoke(db, db_lock, steward_id, viewer)
+    _audit(viewer, "stewardship.revoke", steward_id, "")
+    return {"ok": 1, "steward_id": steward_id}
+
+
+@api_route("/api/v1/stewardship/list")
+@wrap_json_api
+def api_v1_stewardship_list(viewer, data, link_id):
+    """The community's stewardship declarations."""
+    if not viewer:
+        return {"ok": 0, "error": "authentication required", "code": 401}
+    rows = store.steward_list(db, db_lock, 64)
+    return {"ok": 1, "stewardships": [
+        {"steward_id": r["steward_id"], "scope": r["scope"],
+         "declared_by": r["declared_by"], "declared_at": r["declared_at"],
+         "state": r["state"], "revoked_at": r["revoked_at"],
+         "revoked_by": r["revoked_by"], "note": r["note"]} for r in rows]}
 
 
 @api_route("/api/v1/charter/publish")

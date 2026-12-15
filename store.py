@@ -101,6 +101,18 @@ CREATE TABLE IF NOT EXISTS review_assessments (
 CREATE TABLE IF NOT EXISTS review_statements (
     case_id TEXT, participant TEXT, body TEXT, ts REAL, event_hash TEXT,
     PRIMARY KEY (case_id, participant));
+CREATE TABLE IF NOT EXISTS delegations (
+    cert_id TEXT PRIMARY KEY, delegator TEXT, delegate TEXT, scope TEXT,
+    bits INTEGER NOT NULL DEFAULT 0, issued_at REAL, expires_at REAL NOT NULL DEFAULT 0,
+    state TEXT NOT NULL DEFAULT 'active', revoked_at REAL, revoked_by TEXT,
+    note TEXT, head_hash TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS delegation_events (
+    cert_id TEXT, seq INTEGER, ts REAL, type TEXT, actor TEXT, payload TEXT,
+    prev_hash TEXT, event_hash TEXT, PRIMARY KEY (cert_id, seq));
+CREATE TABLE IF NOT EXISTS stewardships (
+    steward_id TEXT PRIMARY KEY, scope TEXT, declared_by TEXT, declared_at REAL,
+    state TEXT NOT NULL DEFAULT 'active', revoked_at REAL, revoked_by TEXT,
+    note TEXT);
 CREATE TABLE IF NOT EXISTS charters (
     charter_id TEXT PRIMARY KEY, title TEXT, community TEXT,
     created_by TEXT, created_at REAL, head_hash TEXT NOT NULL DEFAULT '',
@@ -1209,6 +1221,186 @@ def review_case_import(conn, lock, case_id, case_fields, events, head,
                      (head or "", case_id))
         conn.commit()
         return ("extended", detail)
+
+
+# ---- delegations and stewardship (plan_governance.md M4) -------------------
+# A delegation is an explicit, revocable certificate: the delegator, the
+# delegate, the scope (a channel, or "*" for the whole community), the
+# permission bits, and an expiry (0 = never). Its lifecycle is a chain,
+# like every other portable record.
+#
+# Two rules are enforced in the CODE, not by convention:
+#   - a certificate can never grant a bit the delegator does not hold;
+#   - a certificate stops conferring anything the moment it is revoked,
+#     expires, or the delegator loses the underlying authority.
+# (MODERATION.md §4.3, §15: no authority over resources the delegating
+# identity does not own or control.)
+
+DELEGATION_MAX_CERTS = 256
+DELEGATION_SCOPE_ALL = "*"
+
+
+def delegation_issue(conn, lock, cert_id, delegator, delegate, scope, bits,
+                     expires_at=0, note=""):
+    """Issue one delegation certificate. Returns (seq, event_hash), or
+    None when the certificate id is taken."""
+    with lock:
+        row = conn.execute("SELECT cert_id FROM delegations WHERE cert_id=?",
+                           (cert_id,)).fetchone()
+        if row is not None:
+            return None
+        ts = time.time()
+        conn.execute(
+            "INSERT INTO delegations (cert_id, delegator, delegate, scope,"
+            " bits, issued_at, expires_at, state, note, head_hash)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, '')",
+            (cert_id, delegator, delegate, scope, bits, ts, expires_at,
+             note or ""))
+        payload = json.dumps({"delegate": delegate, "scope": scope,
+                              "bits": bits, "expires_at": expires_at,
+                              "note": note or ""}, sort_keys=True)
+        ph = record_event_hash(cert_id, 0, ts, "delegation.issued", delegator,
+                               payload, "")
+        conn.execute(
+            "INSERT INTO delegation_events (cert_id, seq, ts, type, actor,"
+            " payload, prev_hash, event_hash) VALUES (?, 0, ?, ?, ?, ?, '', ?)",
+            (cert_id, ts, "delegation.issued", delegator, payload, ph))
+        conn.execute("UPDATE delegations SET head_hash=? WHERE cert_id=?",
+                     (ph, cert_id))
+        conn.commit()
+    return (0, ph)
+
+
+def delegation_revoke(conn, lock, cert_id, actor, reason=""):
+    """Revoke a certificate: the capability stops at once, and the
+    revocation is an event in the certificate's chain."""
+    with lock:
+        row = conn.execute("SELECT state FROM delegations WHERE cert_id=?",
+                           (cert_id,)).fetchone()
+        if row is None or row["state"] != "active":
+            return None
+        ts = time.time()
+        payload = json.dumps({"reason": reason or ""}, sort_keys=True)
+        seq = conn.execute("SELECT COUNT(*) c FROM delegation_events"
+                           " WHERE cert_id=?", (cert_id,)).fetchone()["c"]
+        prev = conn.execute("SELECT head_hash FROM delegations WHERE cert_id=?",
+                            (cert_id,)).fetchone()["head_hash"]
+        ph = record_event_hash(cert_id, seq, ts, "delegation.revoked", actor,
+                               payload, prev or "")
+        conn.execute(
+            "INSERT INTO delegation_events (cert_id, seq, ts, type, actor,"
+            " payload, prev_hash, event_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (cert_id, seq, ts, "delegation.revoked", actor, payload,
+             prev or "", ph))
+        conn.execute(
+            "UPDATE delegations SET state='revoked', revoked_at=?,"
+            " revoked_by=?, head_hash=? WHERE cert_id=?",
+            (ts, actor, ph, cert_id))
+        conn.commit()
+    return (seq, ph)
+
+
+def delegation_row(conn, lock, cert_id):
+    with lock:
+        return conn.execute("SELECT * FROM delegations WHERE cert_id=?",
+                            (cert_id,)).fetchone()
+
+
+def delegation_events(conn, lock, cert_id):
+    with lock:
+        return conn.execute(
+            "SELECT seq, ts, type, actor, payload, prev_hash, event_hash FROM"
+            " delegation_events WHERE cert_id=? ORDER BY seq",
+            (cert_id,)).fetchall()
+
+
+def delegation_verify(conn, lock, cert_id):
+    """(ok, broken_seq) for a certificate's chain."""
+    with lock:
+        rows = delegation_events(conn, lock, cert_id)
+        if not rows:
+            return (True, -1)
+        ok, broken = chain_verify(cert_id, rows)
+        if not ok:
+            return (False, broken)
+        head = conn.execute("SELECT head_hash FROM delegations WHERE cert_id=?",
+                            (cert_id,)).fetchone()
+        if head is not None and (head["head_hash"] or "") != rows[-1]["event_hash"]:
+            return (False, len(rows))
+    return (True, -1)
+
+
+def delegation_active(conn, lock, cert_id, now_ts=None):
+    """(active, row): a certificate is active while it is unrevoked and
+    unexpired. The expiry is checked at USE time, not only at issue
+    time — a certificate that lapses stops conferring without anyone
+    having to revoke it."""
+    row = delegation_row(conn, lock, cert_id)
+    if row is None:
+        return (False, None)
+    if row["state"] != "active":
+        return (False, row)
+    if row["expires_at"]:
+        if (now_ts if now_ts is not None else time.time()) >= row["expires_at"]:
+            return (False, row)
+    return (True, row)
+
+
+def delegation_find(conn, lock, delegate, scope, now_ts=None):
+    """The active certificates held by one delegate for one scope
+    (bounded — a delegate's certificate list is small)."""
+    with lock:
+        rows = conn.execute(
+            "SELECT * FROM delegations WHERE delegate=? AND scope=?"
+            " AND state='active' LIMIT ?",
+            (delegate, scope, DELEGATION_MAX_CERTS)).fetchall()
+    ts = now_ts if now_ts is not None else time.time()
+    return [r for r in rows
+            if not r["expires_at"] or ts < r["expires_at"]]
+
+
+def delegation_list(conn, lock, user_hash, limit):
+    """The certificates a user is party to — the ones they issued and
+    the ones issued to them."""
+    with lock:
+        return conn.execute(
+            "SELECT * FROM delegations WHERE delegator=? OR delegate=?"
+            " ORDER BY issued_at DESC LIMIT ?",
+            (user_hash, user_hash, limit)).fetchall()
+
+
+def steward_declare(conn, lock, steward_id, scope, declared_by, note=""):
+    """Declare stewardship of a scope. Stewardship is declared, not
+    assumed (MODERATION.md §4.1)."""
+    with lock:
+        conn.execute(
+            "INSERT OR REPLACE INTO stewardships (steward_id, scope,"
+            " declared_by, declared_at, state, revoked_at, revoked_by, note)"
+            " VALUES (?, ?, ?, ?, 'active', NULL, NULL, ?)",
+            (steward_id, scope, declared_by, time.time(), note or ""))
+        conn.commit()
+
+
+def steward_revoke(conn, lock, steward_id, actor):
+    with lock:
+        conn.execute(
+            "UPDATE stewardships SET state='revoked', revoked_at=?,"
+            " revoked_by=? WHERE steward_id=? AND state='active'",
+            (time.time(), actor, steward_id))
+        conn.commit()
+
+
+def steward_row(conn, lock, steward_id):
+    with lock:
+        return conn.execute("SELECT * FROM stewardships WHERE steward_id=?",
+                            (steward_id,)).fetchone()
+
+
+def steward_list(conn, lock, limit):
+    with lock:
+        return conn.execute(
+            "SELECT * FROM stewardships ORDER BY declared_at DESC LIMIT ?",
+            (limit,)).fetchall()
 
 
 # ---- charters (plan_governance.md M3) ---------------------------------------
