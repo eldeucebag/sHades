@@ -154,7 +154,7 @@ FIELD_ATTACHMENTS = LXMF.FIELD_FILE_ATTACHMENTS  # 0x05 — envelope ours (plan 
 
 # P11 version bridge: the server knows its own version. Lockstep with
 # buildozer.spec and kivy_client.APP_VERSION (tests/test_update_meta.py).
-SERVER_VERSION = "0.36.66"
+SERVER_VERSION = "0.36.67"
 
 # ----------------------------------------------------------------------------------
 # Database
@@ -4314,6 +4314,185 @@ def _review_event(case_id, etype, actor, payload):
     ev = store.review_case_append_event(db, db_lock, case_id, etype, actor,
                                         json.dumps(payload, sort_keys=True))
     return ev[1] if ev else ""
+
+
+# ---- charters (plan_governance.md M3) ---------------------------------------
+# The charter is the community's published governance document: a chain of
+# versions plus the explicit set of members who accepted each version
+# (MODERATION.md §3.2). Publishing it confers NOTHING — the text is a
+# document; only a code path grants a capability (MODERATION.md §15).
+
+CHARTER_MAX_TITLE = 120
+CHARTER_MAX_TEXT = 20000
+CHARTER_MAX_SUMMARY = 500
+
+
+def _charter_admin(viewer):
+    """Charter publication and amendment are community-level acts: they
+    need ADMIN. Acceptance is open to every member. Delegated
+    stewardship arrives with M4's delegation certificates."""
+    return has_role_perm(viewer, PERMS["ADMIN"])
+
+
+def _charter_payload_text(payload):
+    try:
+        data = json.loads(payload)
+    except Exception:
+        return ""
+    return data.get("text") if isinstance(data, dict) else ""
+
+
+@api_route("/api/v1/charter/publish")
+@wrap_json_api
+def api_v1_charter_publish(viewer, data, link_id):
+    """Publish the community's charter (version 0). The record is a
+    chain: every later amendment appends a version."""
+    if not viewer:
+        return {"ok": 0, "error": "authentication required", "code": 401}
+    if not _charter_admin(viewer):
+        return {"ok": 0, "error": "admin required", "code": 403}
+    if not rate_ok(viewer, "_charter_publish", 10, 60):
+        return {"ok": 0, "error": "rate limited", "code": 429}
+    title = (data.get("title") or "").strip()
+    text = (data.get("text") or "").strip()
+    if not title or len(title) > CHARTER_MAX_TITLE:
+        return {"ok": 0, "error": "bad title", "code": 400}
+    if not text or len(text) > CHARTER_MAX_TEXT:
+        return {"ok": 0, "error": "bad text", "code": 400}
+    charter_id = secrets.token_hex(16)
+    published = store.charter_publish(db, db_lock, charter_id, title, text,
+                                      viewer, GUILD_ID)
+    if published is None:
+        return {"ok": 0, "error": "could not publish", "code": 409}
+    version, head = published
+    _audit(viewer, "charter.publish", charter_id,
+           "version=%d title=%s" % (version, title[:40]))
+    return {"ok": 1, "charter_id": charter_id, "version": version, "head": head}
+
+
+@api_route("/api/v1/charter/amend")
+@wrap_json_api
+def api_v1_charter_amend(viewer, data, link_id):
+    """Amend the charter: a new version is appended to the chain. The
+    previous versions stay retrievable — the charter is a history, not a
+    mutable document (MODERATION.md §3.2)."""
+    if not viewer:
+        return {"ok": 0, "error": "authentication required", "code": 401}
+    if not _charter_admin(viewer):
+        return {"ok": 0, "error": "admin required", "code": 403}
+    if not rate_ok(viewer, "_charter_amend", 60, 60):
+        return {"ok": 0, "error": "rate limited", "code": 429}
+    charter_id = (data.get("charter_id") or "").strip().lower()
+    row = store.charter_row(db, db_lock, charter_id)
+    if row is None:
+        return {"ok": 0, "error": "no such charter", "code": 404}
+    text = (data.get("text") or "").strip()
+    summary = (data.get("summary") or "").strip()[:CHARTER_MAX_SUMMARY]
+    if not text or len(text) > CHARTER_MAX_TEXT:
+        return {"ok": 0, "error": "bad text", "code": 400}
+    payload = json.dumps({"text": text, "summary": summary}, sort_keys=True)
+    added = store.charter_append_version(db, db_lock, charter_id,
+                                         "charter.amended", viewer, payload)
+    if added is None:
+        return {"ok": 0, "error": "charter is full", "code": 429}
+    version, head = added
+    _audit(viewer, "charter.amend", charter_id,
+           "version=%d summary=%s" % (version, summary[:40]))
+    return {"ok": 1, "charter_id": charter_id, "version": version, "head": head}
+
+
+@api_route("/api/v1/charter/accept")
+@wrap_json_api
+def api_v1_charter_accept(viewer, data, link_id):
+    """Accept a version of the charter. Acceptance is a member's own
+    act: the accepted-by set is explicit, and accepting the same version
+    again changes nothing."""
+    if not viewer:
+        return {"ok": 0, "error": "authentication required", "code": 401}
+    if not rate_ok(viewer, "_charter_accept", 120, 60):
+        return {"ok": 0, "error": "rate limited", "code": 429}
+    charter_id = (data.get("charter_id") or "").strip().lower()
+    row = store.charter_row(db, db_lock, charter_id)
+    if row is None:
+        return {"ok": 0, "error": "no such charter", "code": 404}
+    version = data.get("version")
+    if version is None:
+        version = row["version_count"] - 1
+    else:
+        try:
+            version = int(version)
+        except (TypeError, ValueError):
+            return {"ok": 0, "error": "bad version", "code": 400}
+    if version < 0 or version >= row["version_count"]:
+        return {"ok": 0, "error": "no such version", "code": 404}
+    store.charter_accept(db, db_lock, charter_id, version, viewer,
+                         row["head_hash"])
+    _audit(viewer, "charter.accept", charter_id, "version=%d" % version)
+    return {"ok": 1, "charter_id": charter_id, "version": version,
+            "accepted": store.charter_accept_count(db, db_lock, charter_id,
+                                                   version)}
+
+
+@api_route("/api/v1/charter/get")
+@wrap_json_api
+def api_v1_charter_get(viewer, data, link_id):
+    """The charter: its versions (each with its text and digest), the
+    accepted-by set of a version, and the chain's verification verdict."""
+    if not viewer:
+        return {"ok": 0, "error": "authentication required", "code": 401}
+    charter_id = (data.get("charter_id") or "").strip().lower()
+    row = store.charter_row(db, db_lock, charter_id)
+    if row is None:
+        return {"ok": 0, "error": "no such charter", "code": 404}
+    versions = store.charter_versions(db, db_lock, charter_id)
+    ok, broken = store.charter_verify(db, db_lock, charter_id)
+    want = data.get("version")
+    accepts = []
+    if want is not None:
+        try:
+            want = int(want)
+        except (TypeError, ValueError):
+            return {"ok": 0, "error": "bad version", "code": 400}
+    else:
+        want = row["version_count"] - 1
+    if 0 <= want < len(versions):
+        accepts = [{"member": a["member_hash"], "ts": a["ts"]}
+                   for a in store.charter_accepts(db, db_lock, charter_id, want)]
+    return {
+        "ok": 1,
+        "charter_id": charter_id,
+        "title": row["title"],
+        "community": row["community"],
+        "created_by": row["created_by"],
+        "created_at": row["created_at"],
+        "head": row["head_hash"],
+        "version_count": row["version_count"],
+        "chain_ok": 1 if ok else 0,
+        "chain_broken_at": broken,
+        "current_version": row["version_count"] - 1,
+        "versions": [{"version": v["version"], "ts": v["ts"],
+                      "type": v["type"], "actor": v["actor"],
+                      "text": _charter_payload_text(v["payload"]),
+                      "summary": (json.loads(v["payload"]).get("summary")
+                                  if v["type"] == "charter.amended" else ""),
+                      "hash": v["event_hash"]}
+                     for v in versions],
+        "accepted_by": accepts,
+    }
+
+
+@api_route("/api/v1/charter/list")
+@wrap_json_api
+def api_v1_charter_list(viewer, data, link_id):
+    """The community's charters, with their heads and version counts."""
+    if not viewer:
+        return {"ok": 0, "error": "authentication required", "code": 401}
+    rows = store.charter_list(db, db_lock, 32)
+    return {"ok": 1, "charters": [
+        {"charter_id": r["charter_id"], "title": r["title"],
+         "community": r["community"], "created_by": r["created_by"],
+         "created_at": r["created_at"], "head": r["head_hash"],
+         "version_count": r["version_count"]} for r in rows]}
 
 
 @api_route("/api/v1/review/case/create")

@@ -17,6 +17,7 @@ import re
 import secrets
 import sqlite3
 import time
+import json
 import hashlib
 
 import RNS
@@ -100,6 +101,17 @@ CREATE TABLE IF NOT EXISTS review_assessments (
 CREATE TABLE IF NOT EXISTS review_statements (
     case_id TEXT, participant TEXT, body TEXT, ts REAL, event_hash TEXT,
     PRIMARY KEY (case_id, participant));
+CREATE TABLE IF NOT EXISTS charters (
+    charter_id TEXT PRIMARY KEY, title TEXT, community TEXT,
+    created_by TEXT, created_at REAL, head_hash TEXT NOT NULL DEFAULT '',
+    version_count INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS charter_versions (
+    charter_id TEXT, version INTEGER, ts REAL, type TEXT, actor TEXT,
+    payload TEXT, prev_hash TEXT, event_hash TEXT,
+    PRIMARY KEY (charter_id, version));
+CREATE TABLE IF NOT EXISTS charter_accepts (
+    charter_id TEXT, version INTEGER, member_hash TEXT, ts REAL,
+    event_hash TEXT, PRIMARY KEY (charter_id, version, member_hash));
 CREATE TABLE IF NOT EXISTS invites (
     code TEXT PRIMARY KEY, label TEXT, created_at REAL, expires_at REAL,
     max_uses INTEGER NOT NULL DEFAULT 0, uses INTEGER NOT NULL DEFAULT 0,
@@ -939,16 +951,42 @@ REVIEW_MAX_STATEMENTS = 64
 REVIEW_VERDICTS = ("uphold", "reject", "escalate", "abstain")
 
 
-def review_event_hash(case_id, seq, ts, etype, actor, payload, prev_hash):
-    """One event's digest: the case, the position in the chain, the type,
-    the actor, the payload and the previous event's digest. A changed
-    event breaks every later digest, so a rewritten history is visible."""
+def record_event_hash(scope, seq, ts, etype, actor, payload, prev_hash):
+    """The chain digest primitive: the record's scope, the position in
+    the chain, the time, the type, the actor, the payload and the
+    previous event's digest. A changed event breaks every later digest,
+    so a rewritten history is visible. Every portable record in the hub
+    (review cases, charters) is built on this one function."""
     h = hashlib.sha256()
-    for part in (case_id, str(seq), repr(ts), etype or "", actor or "",
+    for part in (scope, str(seq), repr(ts), etype or "", actor or "",
                  payload or "", prev_hash or ""):
         h.update(part.encode("utf-8"))
         h.update(b"\x1f")
     return h.hexdigest()
+
+
+def chain_verify(scope, rows, seq_key="seq"):
+    """(ok, broken_position) for a chain of events. broken_position is -1
+    when the chain is intact; otherwise the first event whose digest
+    does not follow from its predecessor. seq_key names the column that
+    holds the event's position in the chain ("seq" for review events,
+    "version" for charter versions)."""
+    prev = ""
+    for r in rows:
+        if (r["prev_hash"] or "") != prev:
+            return (False, r[seq_key])
+        expect = record_event_hash(scope, r[seq_key], r["ts"], r["type"],
+                                   r["actor"], r["payload"], prev)
+        if expect != r["event_hash"]:
+            return (False, r[seq_key])
+        prev = r["event_hash"]
+    return (True, -1)
+
+
+def review_event_hash(case_id, seq, ts, etype, actor, payload, prev_hash):
+    """The review-scoped name of the chain primitive."""
+    return record_event_hash(case_id, seq, ts, etype, actor, payload,
+                             prev_hash)
 
 
 def review_case_create(conn, lock, case_id, title, summary, subject_hash,
@@ -1173,6 +1211,142 @@ def review_case_import(conn, lock, case_id, case_fields, events, head,
         return ("extended", detail)
 
 
+# ---- charters (plan_governance.md M3) ---------------------------------------
+# A charter is the community's published governance document: a chain of
+# versions, each with its own digest, plus the explicit set of members
+# who accepted each version (MODERATION.md §3.2). Publishing a charter
+# confers NO capability — the text is a document, not an enforcement
+# path (MODERATION.md §15: participation is not authority).
+
+CHARTER_MAX_VERSIONS = 256
+CHARTER_MAX_TITLE = 120
+CHARTER_MAX_TEXT = 20000
+CHARTER_MAX_SUMMARY = 500
+
+
+def charter_publish(conn, lock, charter_id, title, text, actor, community=""):
+    """Publish a charter's first version. Returns (version, event_hash)."""
+    with lock:
+        row = conn.execute("SELECT charter_id FROM charters WHERE charter_id=?",
+                           (charter_id,)).fetchone()
+        if row is not None:
+            return None
+        conn.execute(
+            "INSERT INTO charters (charter_id, title, community, created_by,"
+            " created_at, head_hash, version_count)"
+            " VALUES (?, ?, ?, ?, ?, '', 0)",
+            (charter_id, title, community or "", actor or "", time.time()))
+        version = 0
+        payload = json.dumps({"text": text}, sort_keys=True)
+        ts = time.time()
+        ph = record_event_hash(charter_id, version, ts, "charter.published",
+                               actor, payload, "")
+        conn.execute(
+            "INSERT INTO charter_versions (charter_id, version, ts, type,"
+            " actor, payload, prev_hash, event_hash)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (charter_id, version, ts, "charter.published", actor, payload,
+             "", ph))
+        conn.execute("UPDATE charters SET head_hash=?, version_count=1"
+                     " WHERE charter_id=?", (ph, charter_id))
+        conn.commit()
+    return (version, ph)
+
+
+def charter_append_version(conn, lock, charter_id, etype, actor, payload):
+    """Append one charter version. Returns (version, event_hash), or None
+    when the charter does not exist or its chain is full."""
+    with lock:
+        row = conn.execute("SELECT head_hash, version_count FROM charters"
+                           " WHERE charter_id=?", (charter_id,)).fetchone()
+        if row is None:
+            return None
+        version = row["version_count"]
+        if version >= CHARTER_MAX_VERSIONS:
+            return None
+        prev = row["head_hash"] or ""
+        ts = time.time()
+        ph = record_event_hash(charter_id, version, ts, etype, actor, payload,
+                               prev)
+        conn.execute(
+            "INSERT INTO charter_versions (charter_id, version, ts, type,"
+            " actor, payload, prev_hash, event_hash)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (charter_id, version, ts, etype, actor, payload, prev, ph))
+        conn.execute("UPDATE charters SET head_hash=?, version_count=?"
+                     " WHERE charter_id=?",
+                     (ph, version + 1, charter_id))
+        conn.commit()
+    return (version, ph)
+
+
+def charter_accept(conn, lock, charter_id, version, member_hash, event_hash):
+    """Record one member's acceptance of a version. One row per member per
+    version; accepting again is idempotent."""
+    with lock:
+        conn.execute(
+            "INSERT OR REPLACE INTO charter_accepts (charter_id, version,"
+            " member_hash, ts, event_hash) VALUES (?, ?, ?, ?, ?)",
+            (charter_id, version, member_hash, time.time(), event_hash or ""))
+        conn.commit()
+
+
+def charter_row(conn, lock, charter_id):
+    with lock:
+        return conn.execute("SELECT * FROM charters WHERE charter_id=?",
+                            (charter_id,)).fetchone()
+
+
+def charter_versions(conn, lock, charter_id):
+    with lock:
+        return conn.execute(
+            "SELECT version, ts, type, actor, payload, prev_hash, event_hash"
+            " FROM charter_versions WHERE charter_id=? ORDER BY version",
+            (charter_id,)).fetchall()
+
+
+def charter_accepts(conn, lock, charter_id, version):
+    with lock:
+        return conn.execute(
+            "SELECT member_hash, ts, event_hash FROM charter_accepts"
+            " WHERE charter_id=? AND version=? ORDER BY ts",
+            (charter_id, version)).fetchall()
+
+
+def charter_accept_count(conn, lock, charter_id, version):
+    with lock:
+        return conn.execute(
+            "SELECT COUNT(*) c FROM charter_accepts WHERE charter_id=?"
+            " AND version=?", (charter_id, version)).fetchone()["c"]
+
+
+def charter_list(conn, lock, limit):
+    with lock:
+        return conn.execute(
+            "SELECT charter_id, title, community, created_by, created_at,"
+            " head_hash, version_count FROM charters ORDER BY created_at"
+            " LIMIT ?", (limit,)).fetchall()
+
+
+def charter_verify(conn, lock, charter_id):
+    """(ok, broken_version) for the charter's version chain."""
+    with lock:
+        rows = conn.execute(
+            "SELECT version, ts, type, actor, payload, prev_hash, event_hash"
+            " FROM charter_versions WHERE charter_id=? ORDER BY version",
+            (charter_id,)).fetchall()
+        if not rows:
+            return (True, -1)
+        ok, broken = chain_verify(charter_id, rows, "version")
+        if not ok:
+            return (False, broken)
+        head = conn.execute("SELECT head_hash FROM charters WHERE charter_id=?",
+                            (charter_id,)).fetchone()
+        if head is not None and (head["head_hash"] or "") != rows[-1]["event_hash"]:
+            return (False, len(rows))
+    return (True, -1)
+
+
 def review_case_verify(conn, lock, case_id):
     """Recompute the chain: (ok, broken_seq). broken_seq is -1 when the
     chain is intact; otherwise the first event whose digest does not
@@ -1181,19 +1355,15 @@ def review_case_verify(conn, lock, case_id):
         rows = conn.execute(
             "SELECT seq, ts, type, actor, payload, prev_hash, event_hash FROM"
             " review_events WHERE case_id=? ORDER BY seq", (case_id,)).fetchall()
-        prev = ""
-        for r in rows:
-            if (r["prev_hash"] or "") != prev:
-                return (False, r["seq"])
-            expect = review_event_hash(case_id, r["seq"], r["ts"], r["type"],
-                                       r["actor"], r["payload"], prev)
-            if expect != r["event_hash"]:
-                return (False, r["seq"])
-            prev = r["event_hash"]
+        ok, broken = chain_verify(case_id, rows)
+        if not ok:
+            return (False, broken)
         head = conn.execute("SELECT head_hash FROM review_cases WHERE case_id=?",
                             (case_id,)).fetchone()
-        if head is not None and (head["head_hash"] or "") != prev:
-            return (False, len(rows))
+        if head is not None:
+            prev = rows[-1]["event_hash"] if rows else ""
+            if (head["head_hash"] or "") != prev:
+                return (False, len(rows))
     return (True, -1)
 
 

@@ -25,7 +25,7 @@ bump and green CI. A property is only claimed when a receipt exists.
 |---|---|---|---|
 | M1 | Signed portable records + review records | MODERATION.md §5.1-5.5, Stage 1-2 | **landed** (v0.36.65) |
 | M2 | Portable casebooks (export/import, conflict resolution) | MODERATION.md §6 | **landed** (v0.36.66) |
-| M3 | Community charter (structure, publication, revision history) | MODERATION.md §3, Stage 3 | planned |
+| M3 | Community charter (structure, publication, revision history) | MODERATION.md §3, Stage 3 | **landed** (v0.36.67) |
 | M4 | Stewardship declarations + delegation certificates | MODERATION.md §4.1-4.4, Stage 3 | planned |
 | M5 | Key lifecycle: rotation, revocation, community-key separation | SECURITY.md §13, Stage 5 | planned |
 | M6 | Resource-cost budgets (Sybil resistance by cost, not by gate) | SECURITY.md §7.3, §8 | planned |
@@ -106,15 +106,36 @@ and source community; every import and every conflict is audited.
 over the network (that is the distribution layer, not the record);
 conflict resolution beyond reporting the divergence.
 
-### M3 — Community charter (planned)
+### M3 — Community charter (landed, v0.36.67)
 
-A charter is the community's published governance document: a versioned
-record of rules, amendments and the hashes of the members who accepted
-each version (MODERATION.md §3). Depends on M1 (versioned chain) and M5
-(signed publication). Acceptance: a charter version is published with a
-head hash; amendments append to the chain; the accepted-by set is
-explicit; a superseded version stays retrievable; no automatic
-enforcement of charter text without a code path.
+**What.** The charter is the community's published governance document: a
+chain of versions (each with its own digest) plus the explicit set of
+members who accepted each version (MODERATION.md §3.2). Publishing it
+confers NOTHING — the text is a document; only a code path grants a
+capability (MODERATION.md §15: participation is not authority).
+
+**Code surface.** `store.py`: `charters`, `charter_versions`,
+`charter_accepts`; `charter_publish`, `charter_append_version`,
+`charter_accept`, `charter_accepts`, `charter_verify`. The chain
+primitive is now shared: `record_event_hash` + `chain_verify` (with an
+explicit position key: "seq" for review events, "version" for charter
+versions). `sHades.py`: `/api/v1/charter/publish|amend|accept|get|list`.
+
+**Acceptance (receipt: `tests/test_charter.py`, 34/0).** An admin
+publishes version 0 with a head and the chain verifies; an amendment
+appends version 1 and the chain still verifies; the superseded version
+stays retrievable; the accepted-by set is explicit, one row per member
+per version, and accepting again is idempotent; publishing and amending
+need ADMIN while acceptance is open to members; **a charter grants no
+authority** — after an amendment claiming that everyone may moderate, a
+plain member still cannot close a review case or use a moderator
+endpoint; a rewritten version breaks the chain and the break is located;
+the title/text bounds and the rate limits hold; publication, amendment
+and acceptance are audited.
+
+**Not yet.** Signatures on a published version (M5); delegated
+stewardship (M4); any enforcement path that reads charter text — none
+is planned without an explicit code path.
 
 ### M4 — Stewardship declarations + delegation certificates (planned)
 
