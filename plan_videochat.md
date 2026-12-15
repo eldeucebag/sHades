@@ -275,10 +275,31 @@ law, applied to peer lanes).
 
 ## 7. Risks / open questions
 
-- Hub VPS CPU is unmeasured (loopback probe ≠ VPS). M1 gate: re-run the
-  probe there; if the per-packet cost is ≫ 1 ms, the relay lane's
-  fan-out cap (max concurrent relayed streams) becomes a server_config
-  setting with a named default.
+- **Hub VPS CPU — MEASURED (2026-12-15), the fan-out cap does NOT
+  trigger.** The §5 battery was run ON the hub VPS (199.231.189.136,
+  1 vCPU) with the hub and all six peers on that box: **75 pass, 1
+  fail** — all eight direct streams at ratio 1.0, integrity clean,
+  e2e p95 < 100 ms, zero relay use on the direct phase, and the relay
+  pair delivering at ratio 1.0 on the 400 B lane. The hub process used
+  **0.19–0.30 s of CPU for the whole ~2.5 min battery** while the box
+  itself was only **19.7 % busy** — the hub is not the bottleneck, so
+  the relay lane's max-concurrent-streams cap stays out of
+  server_config. Production hub deployed to v0.36.64 (service
+  `sHades-guild.service`, health verified).
+- **Open: the relay lane's publish-request latency on VPS hardware.**
+  The one failing assertion is the relay lane's e2e p95 (798 ms vs
+  the 250 ms threshold; avg 77 ms). The receipt localizes it: the
+  publisher's pacer stalled **6 × 0.83 s** while its
+  `/api/v1/video/publish` requests were outstanding (80 publishes,
+  20 chunks per frame, viewer `pkt_in` 1580 packets, ratio 1.0, zero
+  loss). The direct lane is unaffected — it is one 8 KB packet per
+  frame; the relay lane publishes one request per frame whose body is
+  the whole chunk list, and that request's round-trip is what stalls
+  the publisher's pacer on a 1-vCPU box. Same battery on the desktop
+  passes the 250 ms threshold. Candidate fixes (not yet claimed):
+  coalesce the hub's per-chunk raw frames into ONE raw frame per
+  published frame (fewer writes), and/or stop blocking the pacer on
+  the publish response.
 - MJPEG bitrate on noisy screen content: the ladder trades to 240p/q30
   before dropping below 2 fps; a future VP8 track (libvpx ctypes)
   cuts bitrate ~5–10× if MJPEG proves too fat for relay-heavy guilds.
