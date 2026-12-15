@@ -17,6 +17,7 @@ import re
 import secrets
 import sqlite3
 import time
+import hashlib
 
 import RNS
 
@@ -80,6 +81,23 @@ CREATE TABLE IF NOT EXISTS audit_log (
     ts REAL, actor TEXT, action TEXT, target TEXT, detail TEXT);
 CREATE TABLE IF NOT EXISTS server_config (
     key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS review_cases (
+    case_id TEXT PRIMARY KEY, title TEXT, summary TEXT,
+    subject_hash TEXT, opened_by TEXT, opened_at REAL,
+    status TEXT NOT NULL DEFAULT 'open', community TEXT NOT NULL DEFAULT '',
+    head_hash TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS review_events (
+    case_id TEXT, seq INTEGER, ts REAL, type TEXT, actor TEXT, payload TEXT,
+    prev_hash TEXT, event_hash TEXT, PRIMARY KEY (case_id, seq));
+CREATE TABLE IF NOT EXISTS review_evidence (
+    case_id TEXT, idx INTEGER, kind TEXT, submitted_by TEXT, ts REAL,
+    body TEXT, digest TEXT, PRIMARY KEY (case_id, idx));
+CREATE TABLE IF NOT EXISTS review_assessments (
+    case_id TEXT, reviewer TEXT, verdict TEXT, rationale TEXT, ts REAL,
+    event_hash TEXT, PRIMARY KEY (case_id, reviewer));
+CREATE TABLE IF NOT EXISTS review_statements (
+    case_id TEXT, participant TEXT, body TEXT, ts REAL, event_hash TEXT,
+    PRIMARY KEY (case_id, participant));
 CREATE TABLE IF NOT EXISTS invites (
     code TEXT PRIMARY KEY, label TEXT, created_at REAL, expires_at REAL,
     max_uses INTEGER NOT NULL DEFAULT 0, uses INTEGER NOT NULL DEFAULT 0,
@@ -887,6 +905,199 @@ def public_moderation_log(conn, lock, actions, limit):
             "SELECT ts, actor, action, target FROM audit_log WHERE action IN "
             "(%s) ORDER BY id DESC LIMIT ?" % ",".join("?" for _ in actions),
             (*actions, limit)).fetchall()
+
+
+# ---- review records (plan_governance.md M1: signed portable records) ------
+# A review case is NOT a chat message: it is a private record whose
+# history is a hash chain. Every event names its actor and carries the
+# digest of the event before it, so a rewritten history is detectable
+# (store.review_case_verify) and the record stays portable (the chain
+# is plain JSON-ready rows). The tables below are the CURRENT projection;
+# review_events is the history.
+
+REVIEW_MAX_EVENTS = 512
+REVIEW_MAX_EVIDENCE = 64
+REVIEW_MAX_ASSESSMENTS = 64
+REVIEW_MAX_STATEMENTS = 64
+REVIEW_VERDICTS = ("uphold", "reject", "escalate", "abstain")
+
+
+def review_event_hash(case_id, seq, ts, etype, actor, payload, prev_hash):
+    """One event's digest: the case, the position in the chain, the type,
+    the actor, the payload and the previous event's digest. A changed
+    event breaks every later digest, so a rewritten history is visible."""
+    h = hashlib.sha256()
+    for part in (case_id, str(seq), repr(ts), etype or "", actor or "",
+                 payload or "", prev_hash or ""):
+        h.update(part.encode("utf-8"))
+        h.update(b"\x1f")
+    return h.hexdigest()
+
+
+def review_case_create(conn, lock, case_id, title, summary, subject_hash,
+                       opened_by, community=""):
+    """Create a case row. False if the id is already taken."""
+    with lock:
+        row = conn.execute("SELECT case_id FROM review_cases WHERE case_id=?",
+                           (case_id,)).fetchone()
+        if row is not None:
+            return False
+        conn.execute(
+            "INSERT INTO review_cases (case_id, title, summary, subject_hash,"
+            " opened_by, opened_at, status, community, head_hash)"
+            " VALUES (?, ?, ?, ?, ?, ?, 'open', ?, '')",
+            (case_id, title, summary, subject_hash, opened_by, time.time(),
+             community or ""))
+        conn.commit()
+    return True
+
+
+def review_case_append_event(conn, lock, case_id, etype, actor, payload):
+    """Append one hash-chained event. Returns (seq, event_hash), or None
+    when the case does not exist or its chain is full."""
+    with lock:
+        row = conn.execute("SELECT head_hash FROM review_cases WHERE case_id=?",
+                           (case_id,)).fetchone()
+        if row is None:
+            return None
+        seq = conn.execute("SELECT COUNT(*) c FROM review_events WHERE case_id=?",
+                           (case_id,)).fetchone()["c"]
+        if seq >= REVIEW_MAX_EVENTS:
+            return None
+        prev = row["head_hash"] or ""
+        ts = time.time()
+        ph = review_event_hash(case_id, seq, ts, etype, actor, payload, prev)
+        conn.execute(
+            "INSERT INTO review_events (case_id, seq, ts, type, actor, payload,"
+            " prev_hash, event_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (case_id, seq, ts, etype, actor, payload, prev, ph))
+        conn.execute("UPDATE review_cases SET head_hash=? WHERE case_id=?",
+                     (ph, case_id))
+        conn.commit()
+    return (seq, ph)
+
+
+def review_evidence_add(conn, lock, case_id, idx, kind, submitted_by, body,
+                        digest):
+    with lock:
+        conn.execute(
+            "INSERT OR REPLACE INTO review_evidence (case_id, idx, kind,"
+            " submitted_by, ts, body, digest) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (case_id, idx, kind, submitted_by, time.time(), body, digest))
+        conn.commit()
+
+
+def review_assessment_set(conn, lock, case_id, reviewer, verdict, rationale,
+                          event_hash):
+    """One reviewer's CURRENT assessment. A revised assessment replaces
+    this projection; the chain keeps both events, so dissent and its
+    history are preserved."""
+    with lock:
+        conn.execute(
+            "INSERT OR REPLACE INTO review_assessments (case_id, reviewer,"
+            " verdict, rationale, ts, event_hash) VALUES (?, ?, ?, ?, ?, ?)",
+            (case_id, reviewer, verdict, rationale, time.time(), event_hash))
+        conn.commit()
+
+
+def review_statement_set(conn, lock, case_id, participant, body, event_hash):
+    with lock:
+        conn.execute(
+            "INSERT OR REPLACE INTO review_statements (case_id, participant,"
+            " body, ts, event_hash) VALUES (?, ?, ?, ?, ?)",
+            (case_id, participant, body, time.time(), event_hash))
+        conn.commit()
+
+
+def review_case_row(conn, lock, case_id):
+    with lock:
+        return conn.execute("SELECT * FROM review_cases WHERE case_id=?",
+                            (case_id,)).fetchone()
+
+
+def review_case_head(conn, lock, case_id):
+    with lock:
+        row = conn.execute("SELECT head_hash FROM review_cases WHERE case_id=?",
+                           (case_id,)).fetchone()
+        return (row["head_hash"] if row is not None else None)
+
+
+def review_case_status_set(conn, lock, case_id, status):
+    with lock:
+        conn.execute("UPDATE review_cases SET status=? WHERE case_id=?",
+                     (status, case_id))
+        conn.commit()
+
+
+def review_case_events(conn, lock, case_id, limit):
+    with lock:
+        return conn.execute(
+            "SELECT seq, ts, type, actor, payload, prev_hash, event_hash FROM"
+            " review_events WHERE case_id=? ORDER BY seq LIMIT ?",
+            (case_id, limit)).fetchall()
+
+
+def review_case_evidence(conn, lock, case_id):
+    with lock:
+        return conn.execute(
+            "SELECT idx, kind, submitted_by, ts, body, digest FROM"
+            " review_evidence WHERE case_id=? ORDER BY idx", (case_id,)).fetchall()
+
+
+def review_case_assessments(conn, lock, case_id):
+    with lock:
+        return conn.execute(
+            "SELECT reviewer, verdict, rationale, ts, event_hash FROM"
+            " review_assessments WHERE case_id=? ORDER BY ts",
+            (case_id,)).fetchall()
+
+
+def review_case_statements(conn, lock, case_id):
+    with lock:
+        return conn.execute(
+            "SELECT participant, body, ts, event_hash FROM review_statements"
+            " WHERE case_id=? ORDER BY ts", (case_id,)).fetchall()
+
+
+def review_case_list(conn, lock, limit, status=None):
+    """The cases, newest first. subject_hash is part of the row because
+    the caller's party check reads it (the API layer decides what the
+    viewer may see)."""
+    with lock:
+        if status:
+            return conn.execute(
+                "SELECT case_id, title, subject_hash, status, opened_by,"
+                " opened_at FROM review_cases WHERE status=?"
+                " ORDER BY opened_at DESC LIMIT ?",
+                (status, limit)).fetchall()
+        return conn.execute(
+            "SELECT case_id, title, subject_hash, status, opened_by,"
+            " opened_at FROM review_cases ORDER BY opened_at DESC LIMIT ?",
+            (limit,)).fetchall()
+
+
+def review_case_verify(conn, lock, case_id):
+    """Recompute the chain: (ok, broken_seq). broken_seq is -1 when the
+    chain is intact; otherwise the first event whose digest does not
+    follow from its predecessor (or the head, if the head disagrees)."""
+    with lock:
+        rows = conn.execute(
+            "SELECT seq, ts, type, actor, payload, prev_hash, event_hash FROM"
+            " review_events WHERE case_id=? ORDER BY seq", (case_id,)).fetchall()
+        prev = ""
+        for r in rows:
+            if (r["prev_hash"] or "") != prev:
+                return (False, r["seq"])
+            expect = review_event_hash(case_id, r["seq"], r["ts"], r["type"],
+                                       r["actor"], r["payload"], prev)
+            if expect != r["event_hash"]:
+                return (False, r["seq"])
+            prev = r["event_hash"]
+        head = conn.execute("SELECT head_hash FROM review_cases WHERE case_id=?",
+                            (case_id,)).fetchone()
+        if head is not None and (head["head_hash"] or "") != prev:
+            return (False, len(rows))
+    return (True, -1)
 
 
 def role_members(conn, lock, role_id):

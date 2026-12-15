@@ -154,7 +154,7 @@ FIELD_ATTACHMENTS = LXMF.FIELD_FILE_ATTACHMENTS  # 0x05 — envelope ours (plan 
 
 # P11 version bridge: the server knows its own version. Lockstep with
 # buildozer.spec and kivy_client.APP_VERSION (tests/test_update_meta.py).
-SERVER_VERSION = "0.36.64"
+SERVER_VERSION = "0.36.65"
 
 # ----------------------------------------------------------------------------------
 # Database
@@ -4272,6 +4272,263 @@ def api_v1_video_publish(viewer, data, link_id):
     RNS.log("video relay %s: %s track %s -> %d links (%d chunks)"
             % (cid[:8], viewer[:8], track, sent, len(chunks)), RNS.LOG_DEBUG)
     return {"ok": 1, "sent": sent}
+
+
+# ---- review records (plan_governance.md M1) -------------------------------
+# A review case is a private, hash-chained record — not a chat message.
+# MODERATION.md §5: cases carry evidence, independent assessments,
+# participant counterstatements, and preserve dissent. §5.5: a case is
+# confidential to its parties and the moderators.
+
+REVIEW_MAX_TITLE = 120
+REVIEW_MAX_SUMMARY = 2000
+REVIEW_MAX_BODY = 4000
+REVIEW_MAX_RATIONALE = 2000
+REVIEW_MAX_OPEN_CASES = 64
+REVIEW_EVENTS_RETURN = 256
+_REVIEW_HASH_RE = re.compile(r"^[0-9a-f]{32}$")
+
+
+def _review_case_row(case_id):
+    return store.review_case_row(db, db_lock, case_id)
+
+
+def _review_is_party(viewer, row):
+    """The opener, the subject, an assessor and the moderators may read a
+    case. Nobody else can — an allegation is not public by default."""
+    if viewer is None or row is None:
+        return False
+    if viewer == row["opened_by"] or viewer == row["subject_hash"]:
+        return True
+    if is_moderator(viewer):
+        return True
+    for a in store.review_case_assessments(db, db_lock, row["case_id"]):
+        if a["reviewer"] == viewer:
+            return True
+    return False
+
+
+def _review_event(case_id, etype, actor, payload):
+    """Append one chain event; returns its digest (or "" if the chain is
+    full). The caller records the projection row."""
+    ev = store.review_case_append_event(db, db_lock, case_id, etype, actor,
+                                        json.dumps(payload, sort_keys=True))
+    return ev[1] if ev else ""
+
+
+@api_route("/api/v1/review/case/create")
+@wrap_json_api
+def api_v1_review_case_create(viewer, data, link_id):
+    """Open a review case (MODERATION.md §5.1). The record is private to
+    its parties and the moderators; the history is a hash chain."""
+    if not viewer:
+        return {"ok": 0, "error": "authentication required", "code": 401}
+    if not rate_ok(viewer, "_review_create", 30, 60):
+        return {"ok": 0, "error": "rate limited", "code": 429}
+    title = (data.get("title") or "").strip()
+    summary = (data.get("summary") or "").strip()
+    subject = (data.get("subject") or "").strip().lower()
+    if not title or len(title) > REVIEW_MAX_TITLE:
+        return {"ok": 0, "error": "bad title", "code": 400}
+    if len(summary) > REVIEW_MAX_SUMMARY:
+        return {"ok": 0, "error": "summary too long", "code": 400}
+    if subject and not _REVIEW_HASH_RE.match(subject):
+        return {"ok": 0, "error": "subject must be a 32-hex hash", "code": 400}
+    open_cases = len(
+        store.review_case_list(db, db_lock, REVIEW_MAX_OPEN_CASES, "open"))
+    if open_cases >= REVIEW_MAX_OPEN_CASES:
+        return {"ok": 0, "error": "too many open cases", "code": 429}
+    case_id = secrets.token_hex(16)
+    if not store.review_case_create(db, db_lock, case_id, title, summary,
+                                    subject, viewer, GUILD_ID):
+        return {"ok": 0, "error": "case exists", "code": 409}
+    head = _review_event(case_id, "case.opened", viewer,
+                         {"title": title, "subject": subject})
+    _audit(viewer, "review.case.create", case_id,
+           "subject=%s" % (subject or "-"))
+    return {"ok": 1, "case_id": case_id, "head": head}
+
+
+@api_route("/api/v1/review/case/get")
+@wrap_json_api
+def api_v1_review_case_get(viewer, data, link_id):
+    """One case: its projection, its evidence, its assessments, the
+    participant statements, and the chain (with a verification verdict)."""
+    if not viewer:
+        return {"ok": 0, "error": "authentication required", "code": 401}
+    case_id = (data.get("case_id") or "").strip().lower()
+    row = _review_case_row(case_id)
+    if row is None:
+        return {"ok": 0, "error": "no such case", "code": 404}
+    if not _review_is_party(viewer, row):
+        return {"ok": 0, "error": "not a party to this case", "code": 403}
+    events = store.review_case_events(db, db_lock, case_id,
+                                      REVIEW_EVENTS_RETURN)
+    ok, broken = store.review_case_verify(db, db_lock, case_id)
+    return {
+        "ok": 1,
+        "case_id": case_id,
+        "title": row["title"],
+        "summary": row["summary"],
+        "subject": row["subject_hash"],
+        "opened_by": row["opened_by"],
+        "opened_at": row["opened_at"],
+        "status": row["status"],
+        "community": row["community"],
+        "head": row["head_hash"],
+        "chain_ok": 1 if ok else 0,
+        "chain_broken_at": broken,
+        "events": [{"seq": e["seq"], "ts": e["ts"], "type": e["type"],
+                    "actor": e["actor"], "payload": e["payload"],
+                    "prev": e["prev_hash"], "hash": e["event_hash"]}
+                   for e in events],
+        "evidence": [{"idx": e["idx"], "kind": e["kind"],
+                      "by": e["submitted_by"], "ts": e["ts"],
+                      "body": e["body"], "digest": e["digest"]}
+                     for e in store.review_case_evidence(db, db_lock, case_id)],
+        "assessments": [{"reviewer": a["reviewer"], "verdict": a["verdict"],
+                         "rationale": a["rationale"], "ts": a["ts"]}
+                        for a in store.review_case_assessments(db, db_lock,
+                                                              case_id)],
+        "statements": [{"participant": s["participant"], "body": s["body"],
+                        "ts": s["ts"]}
+                       for s in store.review_case_statements(db, db_lock,
+                                                             case_id)],
+    }
+
+
+@api_route("/api/v1/review/evidence/add")
+@wrap_json_api
+def api_v1_review_evidence_add(viewer, data, link_id):
+    """Attach evidence to a case (MODERATION.md §5.2: evidence is not
+    interpretation). The evidence is recorded as an event with its own
+    digest, so it can be re-checked later."""
+    if not viewer:
+        return {"ok": 0, "error": "authentication required", "code": 401}
+    if not rate_ok(viewer, "_review_evidence", 120, 60):
+        return {"ok": 0, "error": "rate limited", "code": 429}
+    case_id = (data.get("case_id") or "").strip().lower()
+    row = _review_case_row(case_id)
+    if row is None:
+        return {"ok": 0, "error": "no such case", "code": 404}
+    if not _review_is_party(viewer, row):
+        return {"ok": 0, "error": "not a party to this case", "code": 403}
+    if row["status"] != "open":
+        return {"ok": 0, "error": "case is closed", "code": 409}
+    body = (data.get("body") or "").strip()
+    kind = (data.get("kind") or "statement").strip()[:32]
+    if not body or len(body) > REVIEW_MAX_BODY:
+        return {"ok": 0, "error": "bad body", "code": 400}
+    idx = len(store.review_case_evidence(db, db_lock, case_id))
+    if idx >= store.REVIEW_MAX_EVIDENCE:
+        return {"ok": 0, "error": "too much evidence", "code": 429}
+    digest = store.review_event_hash(case_id, -1, 0, "evidence", viewer, body,
+                                     "")
+    store.review_evidence_add(db, db_lock, case_id, idx, kind, viewer, body,
+                              digest)
+    head = _review_event(case_id, "evidence.added", viewer,
+                         {"idx": idx, "kind": kind, "digest": digest})
+    return {"ok": 1, "idx": idx, "digest": digest, "head": head}
+
+
+@api_route("/api/v1/review/assessment/add")
+@wrap_json_api
+def api_v1_review_assessment_add(viewer, data, link_id):
+    """One reviewer's independent assessment (MODERATION.md §5.1-5.3).
+    A second assessment by the same reviewer replaces the projection but
+    appends another event, so a revised position and any earlier dissent
+    remain in the history."""
+    if not viewer:
+        return {"ok": 0, "error": "authentication required", "code": 401}
+    if not is_moderator(viewer):
+        return {"ok": 0, "error": "moderator required", "code": 403}
+    if not rate_ok(viewer, "_review_assess", 120, 60):
+        return {"ok": 0, "error": "rate limited", "code": 429}
+    case_id = (data.get("case_id") or "").strip().lower()
+    row = _review_case_row(case_id)
+    if row is None:
+        return {"ok": 0, "error": "no such case", "code": 404}
+    if row["status"] != "open":
+        return {"ok": 0, "error": "case is closed", "code": 409}
+    verdict = (data.get("verdict") or "").strip().lower()
+    if verdict not in store.REVIEW_VERDICTS:
+        return {"ok": 0, "error": "bad verdict", "code": 400}
+    rationale = (data.get("rationale") or "").strip()
+    if len(rationale) > REVIEW_MAX_RATIONALE:
+        return {"ok": 0, "error": "rationale too long", "code": 400}
+    head = _review_event(case_id, "assessment.added", viewer,
+                         {"verdict": verdict})
+    store.review_assessment_set(db, db_lock, case_id, viewer, verdict,
+                                rationale, head)
+    _audit(viewer, "review.assessment.add", case_id, "verdict=%s" % verdict)
+    return {"ok": 1, "head": head}
+
+
+@api_route("/api/v1/review/statement/add")
+@wrap_json_api
+def api_v1_review_statement_add(viewer, data, link_id):
+    """The participant's response (MODERATION.md §5.4). The subject, the
+    opener and the moderators may answer; nobody else may speak for
+    someone who is not present."""
+    if not viewer:
+        return {"ok": 0, "error": "authentication required", "code": 401}
+    if not rate_ok(viewer, "_review_statement", 60, 60):
+        return {"ok": 0, "error": "rate limited", "code": 429}
+    case_id = (data.get("case_id") or "").strip().lower()
+    row = _review_case_row(case_id)
+    if row is None:
+        return {"ok": 0, "error": "no such case", "code": 404}
+    if not _review_is_party(viewer, row):
+        return {"ok": 0, "error": "not a party to this case", "code": 403}
+    if row["status"] != "open":
+        return {"ok": 0, "error": "case is closed", "code": 409}
+    body = (data.get("body") or "").strip()
+    if not body or len(body) > REVIEW_MAX_BODY:
+        return {"ok": 0, "error": "bad body", "code": 400}
+    head = _review_event(case_id, "statement.added", viewer, {})
+    store.review_statement_set(db, db_lock, case_id, viewer, body, head)
+    return {"ok": 1, "head": head}
+
+
+@api_route("/api/v1/review/case/close")
+@wrap_json_api
+def api_v1_review_case_close(viewer, data, link_id):
+    """Close a case with its outcome. The closing is an event like any
+    other, and the record stays readable to its parties afterwards."""
+    if not viewer:
+        return {"ok": 0, "error": "authentication required", "code": 401}
+    if not is_moderator(viewer):
+        return {"ok": 0, "error": "moderator required", "code": 403}
+    case_id = (data.get("case_id") or "").strip().lower()
+    row = _review_case_row(case_id)
+    if row is None:
+        return {"ok": 0, "error": "no such case", "code": 404}
+    if row["status"] != "open":
+        return {"ok": 0, "error": "case is already closed", "code": 409}
+    outcome = (data.get("outcome") or "").strip().lower()
+    if outcome not in ("upheld", "rejected", "escalated", "withdrawn"):
+        return {"ok": 0, "error": "bad outcome", "code": 400}
+    head = _review_event(case_id, "case.closed", viewer, {"outcome": outcome})
+    store.review_case_status_set(db, db_lock, case_id, "closed")
+    _audit(viewer, "review.case.close", case_id, "outcome=%s" % outcome)
+    return {"ok": 1, "head": head}
+
+
+@api_route("/api/v1/review/case/list")
+@wrap_json_api
+def api_v1_review_case_list(viewer, data, link_id):
+    """The cases the viewer may see: their own, plus the ones they
+    assess. No global case list — a case is not public."""
+    if not viewer:
+        return {"ok": 0, "error": "authentication required", "code": 401}
+    rows = store.review_case_list(db, db_lock, 64)
+    out = []
+    for r in rows:
+        if _review_is_party(viewer, r):
+            out.append({"case_id": r["case_id"], "title": r["title"],
+                        "status": r["status"], "opened_by": r["opened_by"],
+                        "opened_at": r["opened_at"]})
+    return {"ok": 1, "cases": out}
 
 
 def _on_node_link_established(link):
