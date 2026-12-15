@@ -85,7 +85,9 @@ CREATE TABLE IF NOT EXISTS review_cases (
     case_id TEXT PRIMARY KEY, title TEXT, summary TEXT,
     subject_hash TEXT, opened_by TEXT, opened_at REAL,
     status TEXT NOT NULL DEFAULT 'open', community TEXT NOT NULL DEFAULT '',
-    head_hash TEXT NOT NULL DEFAULT '');
+    head_hash TEXT NOT NULL DEFAULT '',
+    source_community TEXT NOT NULL DEFAULT '', publisher TEXT NOT NULL DEFAULT '',
+    imported_at REAL);
 CREATE TABLE IF NOT EXISTS review_events (
     case_id TEXT, seq INTEGER, ts REAL, type TEXT, actor TEXT, payload TEXT,
     prev_hash TEXT, event_hash TEXT, PRIMARY KEY (case_id, seq));
@@ -153,6 +155,13 @@ def migrate_schema(conn):
                       ("topic", "TEXT"), ("position", "INTEGER NOT NULL DEFAULT 0")):
         if col not in have:
             conn.execute("ALTER TABLE channels ADD COLUMN %s %s" % (col, decl))
+    have_cases = {r["name"] for r in
+                  conn.execute("PRAGMA table_info(review_cases)").fetchall()}
+    for col, decl in (("source_community", "TEXT NOT NULL DEFAULT ''"),
+                      ("publisher", "TEXT NOT NULL DEFAULT ''"),
+                      ("imported_at", "REAL")):
+        if col not in have_cases:
+            conn.execute("ALTER TABLE review_cases ADD COLUMN %s %s" % (col, decl))
     have_inv = {r["name"] for r in conn.execute("PRAGMA table_info(invites)").fetchall()}
     if "channel_id" not in have_inv:
         conn.execute("ALTER TABLE invites ADD COLUMN channel_id TEXT")
@@ -1067,13 +1076,93 @@ def review_case_list(conn, lock, limit, status=None):
         if status:
             return conn.execute(
                 "SELECT case_id, title, subject_hash, status, opened_by,"
-                " opened_at FROM review_cases WHERE status=?"
-                " ORDER BY opened_at DESC LIMIT ?",
+                " opened_at, community, source_community FROM review_cases"
+                " WHERE status=? ORDER BY opened_at DESC LIMIT ?",
                 (status, limit)).fetchall()
         return conn.execute(
             "SELECT case_id, title, subject_hash, status, opened_by,"
-            " opened_at FROM review_cases ORDER BY opened_at DESC LIMIT ?",
-            (limit,)).fetchall()
+            " opened_at, community, source_community FROM review_cases"
+            " ORDER BY opened_at DESC LIMIT ?", (limit,)).fetchall()
+
+
+def review_case_import(conn, lock, case_id, case_fields, events, head,
+                       publisher, source_community="", community=""):
+    """Import a portable casebook.
+
+    The imported events are stored VERBATIM — their digests are the
+    source community's, not this hub's — so the record stays verifiable
+    against the publisher's chain and the local copy can be checked
+    against it later.
+
+    Returns (status, detail). status is one of:
+      "created"   the case was new here; the chain was inserted as-is;
+      "extended"  the local chain was a strict prefix; the tail was added;
+      "duplicate" the local chain already reaches the same head;
+      "ahead"     the local chain is longer than the imported one;
+      "conflict"  the chains diverge — NOTHING is written, and the
+                  caller reports both heads (MODERATION.md §6.3: a
+                  conflicting history is shown, never silently merged).
+    detail carries the heads, the lengths and the divergence point.
+    """
+    with lock:
+        row = conn.execute("SELECT * FROM review_cases WHERE case_id=?",
+                           (case_id,)).fetchone()
+        local = conn.execute(
+            "SELECT seq, ts, type, actor, payload, prev_hash, event_hash FROM"
+            " review_events WHERE case_id=? ORDER BY seq", (case_id,)).fetchall()
+        overlap = min(len(local), len(events))
+        div = -1
+        for i in range(overlap):
+            l, r = local[i], events[i]
+            if (l["seq"] != r["seq"] or l["type"] != r["type"]
+                    or l["actor"] != r["actor"] or l["payload"] != r["payload"]
+                    or (l["prev_hash"] or "") != (r["prev_hash"] or "")
+                    or l["event_hash"] != r["event_hash"]):
+                div = i
+                break
+        detail = {"local_head": (row["head_hash"] if row is not None else ""),
+                  "remote_head": head or "",
+                  "local_events": len(local), "remote_events": len(events),
+                  "diverged_at": div}
+        if div != -1:
+            return ("conflict", detail)
+        if row is None:
+            conn.execute(
+                "INSERT INTO review_cases (case_id, title, summary,"
+                " subject_hash, opened_by, opened_at, status, community,"
+                " head_hash, source_community, publisher, imported_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (case_id, case_fields.get("title") or "",
+                 case_fields.get("summary") or "",
+                 case_fields.get("subject") or "",
+                 case_fields.get("opened_by") or "", time.time(),
+                 case_fields.get("status") or "closed",
+                 community or source_community or "", head or "",
+                 source_community or "", publisher or "", time.time()))
+            for e in events:
+                conn.execute(
+                    "INSERT INTO review_events (case_id, seq, ts, type, actor,"
+                    " payload, prev_hash, event_hash)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (case_id, e["seq"], e["ts"], e["type"], e["actor"],
+                     e["payload"], e["prev_hash"], e["event_hash"]))
+            conn.commit()
+            return ("created", detail)
+        if len(local) >= len(events):
+            if (row["head_hash"] or "") == (head or ""):
+                return ("duplicate", detail)
+            return ("ahead", detail)
+        for e in events[len(local):]:
+            conn.execute(
+                "INSERT INTO review_events (case_id, seq, ts, type, actor,"
+                " payload, prev_hash, event_hash)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (case_id, e["seq"], e["ts"], e["type"], e["actor"],
+                 e["payload"], e["prev_hash"], e["event_hash"]))
+        conn.execute("UPDATE review_cases SET head_hash=? WHERE case_id=?",
+                     (head or "", case_id))
+        conn.commit()
+        return ("extended", detail)
 
 
 def review_case_verify(conn, lock, case_id):

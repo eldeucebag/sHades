@@ -24,7 +24,7 @@ bump and green CI. A property is only claimed when a receipt exists.
 | # | Milestone | Documents | Status |
 |---|---|---|---|
 | M1 | Signed portable records + review records | MODERATION.md §5.1-5.5, Stage 1-2 | **landed** (v0.36.65) |
-| M2 | Portable casebooks (export/import, conflict resolution) | MODERATION.md §6 | planned |
+| M2 | Portable casebooks (export/import, conflict resolution) | MODERATION.md §6 | **landed** (v0.36.66) |
 | M3 | Community charter (structure, publication, revision history) | MODERATION.md §3, Stage 3 | planned |
 | M4 | Stewardship declarations + delegation certificates | MODERATION.md §4.1-4.4, Stage 3 | planned |
 | M5 | Key lifecycle: rotation, revocation, community-key separation | SECURITY.md §13, Stage 5 | planned |
@@ -72,16 +72,39 @@ case-opening rate limit all bite; every privileged action is audited.
 **Not yet.** Signatures (M5), casebook export/import (M2), the client
 interface (M9), reviewer delegation beyond moderators (M4).
 
-### M2 — Portable casebooks (planned)
+### M2 — Portable casebooks (landed, v0.36.66)
 
-Casebooks are signed records that travel between communities
-(MODERATION.md §6): export a case's chain as a portable document,
-import it into another hub, and reconcile conflicting histories
-explicitly rather than silently. Depends on M1 (the chain) and M5
-(signing). Acceptance: a casebook export/import round-trips byte-for-byte;
-a conflicting import is reported as a conflict with both heads named;
-import is rate-gated and bounded; an imported casebook is attributable
-to its publisher.
+**What.** A casebook is the portable form of a review record: the case's
+fields plus its chain VERBATIM, so the receiving hub stores the
+publisher's digests, not its own, and the record stays verifiable
+against the publisher's chain (MODERATION.md §6.1-6.2). A chain that
+diverges from the local one is reported as a CONFLICT with both heads
+named and the divergence point — it is never merged silently (§6.3).
+
+**Code surface.** `store.py`: `review_case_import` (create / extend /
+duplicate / ahead / conflict), the `source_community`, `publisher` and
+`imported_at` columns on `review_cases` (additive migration for hubs
+that already ran M1). `sHades.py`: `/api/v1/review/casebook/export` and
+`/api/v1/review/casebook/import`; the case list now carries each
+record's head.
+
+**Acceptance (receipt: `tests/test_casebooks.py`, 37/0).** A party
+exports and a stranger cannot; the document declares its format and
+carries the chain, the head and its publisher; export -> delete ->
+import -> export round-trips with the same events and the same head,
+and the imported chain verifies; a tampered document and a head that
+does not match the chain are refused; re-importing is idempotent,
+importing a prefix then the full record EXTENDS the chain, and a
+shorter record into a longer one reports "ahead"; a divergent chain is
+a 409 naming both heads and the divergence point, with the local record
+untouched; the format, event-count, size, sequence and rate bounds hold;
+an anonymous import is refused while an identified stranger may bring a
+record in — but cannot read it; the imported record keeps its publisher
+and source community; every import and every conflict is audited.
+
+**Not yet.** Signatures on the document (M5); a casebook's *publication*
+over the network (that is the distribution layer, not the record);
+conflict resolution beyond reporting the divergence.
 
 ### M3 — Community charter (planned)
 

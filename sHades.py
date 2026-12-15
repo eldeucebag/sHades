@@ -154,7 +154,7 @@ FIELD_ATTACHMENTS = LXMF.FIELD_FILE_ATTACHMENTS  # 0x05 — envelope ours (plan 
 
 # P11 version bridge: the server knows its own version. Lockstep with
 # buildozer.spec and kivy_client.APP_VERSION (tests/test_update_meta.py).
-SERVER_VERSION = "0.36.65"
+SERVER_VERSION = "0.36.66"
 
 # ----------------------------------------------------------------------------------
 # Database
@@ -4514,6 +4514,135 @@ def api_v1_review_case_close(viewer, data, link_id):
     return {"ok": 1, "head": head}
 
 
+CASEBOOK_FORMAT = "sHades-casebook-v1"
+CASEBOOK_MAX_EVENTS = 512
+CASEBOOK_MAX_BYTES = 512 * 1024
+
+
+def _casebook_document(viewer, row, events):
+    """The portable record (MODERATION.md §6.1): the case's fields, its
+    chain verbatim, and the head that identifies it. `signature` is
+    reserved for M5 (signed publication); until then the chain's head
+    digest is what identifies the document."""
+    return {
+        "format": CASEBOOK_FORMAT,
+        "case": {
+            "case_id": row["case_id"],
+            "title": row["title"],
+            "summary": row["summary"],
+            "subject": row["subject_hash"],
+            "opened_by": row["opened_by"],
+            "opened_at": row["opened_at"],
+            "status": row["status"],
+            "community": row["community"],
+        },
+        "events": [{"seq": e["seq"], "ts": e["ts"], "type": e["type"],
+                    "actor": e["actor"], "payload": e["payload"],
+                    "prev_hash": e["prev_hash"], "event_hash": e["event_hash"]}
+                   for e in events],
+        "head": row["head_hash"],
+        "publisher": viewer,
+        "published_at": now(),
+        "signature": "",
+    }
+
+
+@api_route("/api/v1/review/casebook/export")
+@wrap_json_api
+def api_v1_review_casebook_export(viewer, data, link_id):
+    """Export a case as a portable casebook. Only a party may export:
+    a casebook carries the same confidentiality as the case."""
+    if not viewer:
+        return {"ok": 0, "error": "authentication required", "code": 401}
+    case_id = (data.get("case_id") or "").strip().lower()
+    row = _review_case_row(case_id)
+    if row is None:
+        return {"ok": 0, "error": "no such case", "code": 404}
+    if not _review_is_party(viewer, row):
+        return {"ok": 0, "error": "not a party to this case", "code": 403}
+    events = store.review_case_events(db, db_lock, case_id, CASEBOOK_MAX_EVENTS)
+    return {"ok": 1, "casebook": _casebook_document(viewer, row, events)}
+
+
+@api_route("/api/v1/review/casebook/import")
+@wrap_json_api
+def api_v1_review_casebook_import(viewer, data, link_id):
+    """Import a casebook from another community (MODERATION.md §6.2).
+
+    The document's chain is verified HERE before anything is written: a
+    broken chain is refused. A chain that diverges from the local one is
+    reported as a conflict with both heads named — it is never merged
+    silently (§6.3). The import is attributable to the importer, and the
+    publisher named in the document is kept with the record."""
+    if not viewer:
+        return {"ok": 0, "error": "authentication required", "code": 401}
+    if not rate_ok(viewer, "_review_import", 30, 60):
+        return {"ok": 0, "error": "rate limited", "code": 429}
+    doc = data.get("casebook")
+    if not isinstance(doc, dict):
+        return {"ok": 0, "error": "no casebook", "code": 400}
+    if doc.get("format") != CASEBOOK_FORMAT:
+        return {"ok": 0, "error": "unknown casebook format", "code": 400}
+    raw_events = doc.get("events")
+    if not isinstance(raw_events, list) or not raw_events:
+        return {"ok": 0, "error": "no events", "code": 400}
+    if len(raw_events) > CASEBOOK_MAX_EVENTS:
+        return {"ok": 0, "error": "casebook too large", "code": 413}
+    if len(json.dumps(doc)) > CASEBOOK_MAX_BYTES:
+        return {"ok": 0, "error": "casebook too large", "code": 413}
+    case_fields = doc.get("case") if isinstance(doc.get("case"), dict) else {}
+    case_id = (case_fields.get("case_id") or "").strip().lower()
+    if not re.match(r"^[0-9a-f]{32}$", case_id):
+        return {"ok": 0, "error": "bad case id", "code": 400}
+    events = []
+    for i, e in enumerate(raw_events):
+        if not isinstance(e, dict):
+            return {"ok": 0, "error": "bad event", "code": 400}
+        try:
+            events.append({
+                "seq": int(e["seq"]), "ts": float(e["ts"]),
+                "type": str(e["type"])[:64], "actor": str(e["actor"])[:64],
+                "payload": str(e["payload"])[:8000],
+                "prev_hash": str(e.get("prev_hash") or "")[:64],
+                "event_hash": str(e["event_hash"])[:64]})
+        except (KeyError, TypeError, ValueError):
+            return {"ok": 0, "error": "bad event", "code": 400}
+        if events[-1]["seq"] != i:
+            return {"ok": 0, "error": "events are not sequential", "code": 400}
+    head = str(doc.get("head") or "")[:64]
+    publisher = str(doc.get("publisher") or "")[:64]
+    source_community = str(case_fields.get("community") or "")[:64]
+    # verify the document's own chain before writing anything
+    prev = ""
+    for e in events:
+        if (e["prev_hash"] or "") != prev:
+            return {"ok": 0, "error": "casebook chain is broken",
+                    "code": 400, "at": e["seq"]}
+        expect = store.review_event_hash(case_id, e["seq"], e["ts"],
+                                         e["type"], e["actor"], e["payload"],
+                                         prev)
+        if expect != e["event_hash"]:
+            return {"ok": 0, "error": "casebook chain is broken",
+                    "code": 400, "at": e["seq"]}
+        prev = e["event_hash"]
+    if head and prev != head:
+        return {"ok": 0, "error": "casebook head does not match",
+                "code": 400}
+    status, detail = store.review_case_import(
+        db, db_lock, case_id, case_fields, events, head or prev, publisher,
+        source_community, GUILD_ID)
+    if status == "conflict":
+        _audit(viewer, "review.casebook.conflict", case_id,
+               "local=%s remote=%s at=%s" % (detail["local_head"][:12],
+                                             detail["remote_head"][:12],
+                                             detail["diverged_at"]))
+        return {"ok": 0, "error": "conflicting casebook", "code": 409,
+                "conflict": detail}
+    _audit(viewer, "review.casebook.import", case_id,
+           "status=%s publisher=%s" % (status, publisher[:12] or "-"))
+    return {"ok": 1, "status": status, "case_id": case_id, "detail": detail}
+
+
 @api_route("/api/v1/review/case/list")
 @wrap_json_api
 def api_v1_review_case_list(viewer, data, link_id):
@@ -4527,7 +4656,10 @@ def api_v1_review_case_list(viewer, data, link_id):
         if _review_is_party(viewer, r):
             out.append({"case_id": r["case_id"], "title": r["title"],
                         "status": r["status"], "opened_by": r["opened_by"],
-                        "opened_at": r["opened_at"]})
+                        "opened_at": r["opened_at"],
+                        "head": store.review_case_head(db, db_lock,
+                                                       r["case_id"]),
+                        "community": r["community"]})
     return {"ok": 1, "cases": out}
 
 
