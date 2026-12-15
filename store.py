@@ -149,28 +149,36 @@ def migrate_schema(conn):
     """Additive migrations for databases written by earlier versions.
 
     CREATE TABLE IF NOT EXISTS never alters an existing table, so a column added
-    to SCHEMA after a guild has already booted has to be added explicitly."""
-    have = {r["name"] for r in conn.execute("PRAGMA table_info(channels)").fetchall()}
-    for col, decl in (("kind", "TEXT NOT NULL DEFAULT 'chat'"), ("manifest", "TEXT"),
-                      ("topic", "TEXT"), ("position", "INTEGER NOT NULL DEFAULT 0")):
-        if col not in have:
-            conn.execute("ALTER TABLE channels ADD COLUMN %s %s" % (col, decl))
-    have_cases = {r["name"] for r in
-                  conn.execute("PRAGMA table_info(review_cases)").fetchall()}
-    for col, decl in (("source_community", "TEXT NOT NULL DEFAULT ''"),
-                      ("publisher", "TEXT NOT NULL DEFAULT ''"),
-                      ("imported_at", "REAL")):
-        if col not in have_cases:
-            conn.execute("ALTER TABLE review_cases ADD COLUMN %s %s" % (col, decl))
-    have_inv = {r["name"] for r in conn.execute("PRAGMA table_info(invites)").fetchall()}
-    if "channel_id" not in have_inv:
-        conn.execute("ALTER TABLE invites ADD COLUMN channel_id TEXT")
-    have_turns = {r["name"] for r in
-                  conn.execute("PRAGMA table_info(llm_turns)").fetchall()}
-    if have_turns and "sid" not in have_turns:
-        # per-session transcripts: the column that existed before sessions
-        # is the default session's history
-        conn.execute("ALTER TABLE llm_turns ADD COLUMN sid TEXT NOT NULL DEFAULT ''")
+    to SCHEMA after a guild has already booted has to be added explicitly.
+
+    Every ALTER is guarded by the table's own existence: a guild whose
+    database predates a table has nothing to migrate, and ALTER on a
+    missing table is an error (a guild upgrading from a pre-table build
+    would otherwise fail to boot)."""
+    tables = {r["name"] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+
+    def add_columns(table, columns):
+        if table not in tables:
+            return
+        have = {r["name"] for r in
+                conn.execute("PRAGMA table_info(%s)" % table).fetchall()}
+        for col, decl in columns:
+            if col not in have:
+                conn.execute("ALTER TABLE %s ADD COLUMN %s %s"
+                             % (table, col, decl))
+
+    add_columns("channels", (("kind", "TEXT NOT NULL DEFAULT 'chat'"),
+                             ("manifest", "TEXT"), ("topic", "TEXT"),
+                             ("position", "INTEGER NOT NULL DEFAULT 0")))
+    add_columns("invites", (("channel_id", "TEXT"),))
+    add_columns("review_cases", (("source_community",
+                                  "TEXT NOT NULL DEFAULT ''"),
+                                 ("publisher", "TEXT NOT NULL DEFAULT ''"),
+                                 ("imported_at", "REAL")))
+    # per-session transcripts: the column that existed before sessions
+    # is the default session's history
+    add_columns("llm_turns", (("sid", "TEXT NOT NULL DEFAULT ''"),))
 
 
 def open_db(path):

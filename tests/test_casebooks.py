@@ -239,6 +239,22 @@ check("the import is audited", len(audit_rows("review.casebook.import")) >= 1,
 check("the conflict is audited", len(audit_rows("review.casebook.conflict")) == 1,
       audit_rows("review.casebook.conflict"))
 
+# ---- a legacy guild (pre-M1 database) migrates cleanly -------------------------------------
+legacy_path = os.path.join(base, "legacy.db")
+legacy = sqlite3.connect(legacy_path)
+legacy.row_factory = sqlite3.Row
+legacy.executescript("CREATE TABLE guilds (id TEXT PRIMARY KEY, name TEXT,"
+                     " node_hash TEXT, delivery_hash TEXT, prop_hash TEXT);")
+legacy.commit()
+legacy.close()
+legacy = sqlite3.connect(legacy_path)
+legacy.row_factory = sqlite3.Row
+sHades._migrate_schema(legacy)
+legacy.commit()
+cols = {r["name"] for r in legacy.execute("PRAGMA table_info(review_cases)").fetchall()}
+check("a legacy guild (no review tables) migrates without error", True)
+legacy.close()
+
 # ---- the import rate limit -----------------------------------------------------------------
 last = None
 for _ in range(40):
