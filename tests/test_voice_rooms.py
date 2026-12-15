@@ -213,6 +213,58 @@ def main():
           bool(alice_row) and alice_row[0].get("tracks") == tracks,
           alice_row)
 
+    # ---- moderator stop-stream (plan_videochat.md M4) ---------------------
+    call("/api/v1/voice/join",
+         {"channel": cid, "dest": "aa11bb22cc33dd44"}, ident=a_ident)
+    call("/api/v1/voice/join",
+         {"channel": cid, "dest": "5566778800aabbcc"}, ident=b_ident)
+    check("both members in the room for the stop-stream tests",
+          set((sHades.VOICE_ROOMS.get(cid) or {})) == {ALICE, BOB},
+          sHades.VOICE_ROOMS.get(cid))
+
+    r = call("/api/v1/voice/stop", {"channel": cid, "viewer": BOB},
+             ident=b_ident)
+    check("stop-stream refused to a non-moderator", r.get("code") == 403, r)
+
+    # alice must be a moderator. MODERATORS is the legacy set
+    # (is_moderator honors it) — force it without touching roles.
+    sHades.MODERATORS.add(ALICE)
+    r = call("/api/v1/voice/stop", {"channel": chat_cid, "viewer": BOB},
+             ident=a_ident)
+    check("stop-stream refused on a chat channel", r.get("code") == 400, r)
+    r = call("/api/v1/voice/stop", {"channel": "nope", "viewer": BOB},
+             ident=a_ident)
+    check("stop-stream refused on an unknown channel", r.get("code") == 404,
+          r)
+    r = call("/api/v1/voice/stop", {"channel": cid, "viewer": STRANGER},
+             ident=a_ident)
+    check("stop-stream refused for a member not in the room",
+          r.get("code") == 404, r)
+    r = call("/api/v1/voice/stop", {"channel": cid, "viewer": BOB},
+             ident=a_ident)
+    check("moderator stop-stream removes the member",
+          r.get("ok") == 1 and r.get("stopped") == BOB, r)
+    check("the stopped member left the room",
+          BOB not in (sHades.VOICE_ROOMS.get(cid) or {}),
+          sHades.VOICE_ROOMS.get(cid))
+    ev = last_event(cid)
+    check("stop-stream emitted a roster event",
+          ev and ev.get("kind") == "voice_state"
+          and all(m["viewer"] != BOB for m in ev["data"]["members"]),
+          ev and ev.get("data"))
+    rows = sHades.store.public_moderation_log(
+        sHades.db, sHades.db_lock, ["mod.stop_stream"], 5)
+    stop_rows = [x for x in rows if x["action"] == "mod.stop_stream"]
+    check("stop-stream audited",
+          stop_rows and stop_rows[0]["actor"] == ALICE
+          and stop_rows[0]["target"] == BOB,
+          [dict(x) for x in stop_rows])
+    r = call("/api/v1/moderation/public", {"limit": 50}, ident=a_ident)
+    check("stop-stream lands in the public moderation log",
+          any(e["action"] == "mod.stop_stream" for e in r.get("entries",
+                                                              [])),
+          [e["action"] for e in r.get("entries", [])])
+
     # staleness sweep: timestamps forced past the cutoff, next join sweeps
     _sweep_check()
     check("staleness sweep emptied the room",

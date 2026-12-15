@@ -110,6 +110,7 @@ class MediaEngine(object):
         self.pkt_skipped = {}    # remote dest -> frames skipped (dead link)
         self.late_ticks = {}     # kind -> lifetime late tick count
         self.ladder_drops = {}   # kind -> ticks skipped for lateness
+        self.ladder_rungs = {}   # kind -> adapt_down() calls (the receipt)
         self._last_link_ka = 0.0
 
     # ---- wiring -------------------------------------------------------
@@ -380,6 +381,17 @@ class MediaEngine(object):
                     self._late[kind] = 0
                     self.ladder_drops[kind] = \
                         self.ladder_drops.get(kind, 0) + 1
+                elif self._late.get(kind, 0) >= LATE_TICKS_DOWN:
+                    # fps floor reached and ticks stay late: trade
+                    # resolution/quality instead (plan_videochat.md M4).
+                    # Sources without adapt_down (bench lambdas) just
+                    # keep the fps floor.
+                    adapt = getattr(src, "adapt_down", None)
+                    if adapt is not None:
+                        adapt()
+                        self.ladder_rungs[kind] = \
+                            self.ladder_rungs.get(kind, 0) + 1
+                    self._late[kind] = 0
                 body = src()
                 if not body:
                     continue    # nothing captured / no change this tick

@@ -251,6 +251,24 @@ law, applied to peer lanes).
 - **M4 — hardening.** Adaptive ladder receipts, multi-hop 431 lane
   validated over a 2-hop RNS path, moderator "stop stream" (leave-room
   force via existing mod powers), docs.
+  Landed (v0.36.64):
+  - *Ladder rungs*: at the fps floor the engine calls the source's
+    `adapt_down()` — the source trades resolution and quality (rungs
+    from its preset down to ~half size / q30 floor); `ladder_rungs` is
+    the receipt. Bench/lambda sources without `adapt_down` degrade
+    silently to the fps floor.
+  - *431 lane*: `tests/test_video_431lane.py` — the dialing side's
+    interface carries `fixed_mtu = 500`, the link negotiates MDU 431,
+    8 KB frames flow as 19-chunk packets (ratio 1.0, e2e p95 19 ms).
+    Finding: RNS 1.1.3 signals the INITIATOR's next-hop HW_MTU in the
+    link request and the terminator accepts it unclamped — a
+    server-side `fixed_mtu` does NOT cap the link; the dialing side's
+    interface must carry it.
+  - *Moderator stop-stream*: `/api/v1/voice/stop` (mod-only leave-room
+    force; roster push drops the member and peers tear their links
+    down), `GuildAPI.voice_stop`, audited (`mod.stop_stream`) and in
+    the public moderation log. Calling it from a client UI is queued
+    behind M5.
 - **M5 — Android.** MediaProjection (screen) + CameraX (camera) via
   jnius; its own build-order doc when claimed. Android voice already
   ships; Android video is deliberately NOT in v1.

@@ -81,12 +81,22 @@ def encode_jpeg(img, quality=QUALITY):
     return buf.getvalue()
 
 
+LADDER_QUALITY_FLOOR = 30
+LADDER_MIN_DIM = 120    # never encode below ~240p-class for a 320 source
+
+
 class ScreenSource(object):
     """One screen-share track's capture loop body.
 
     grab     injected callable -> PIL Image (real lane: mss_grab)
     quality  JPEG quality preset (the ladder's quality knob)
     max_w/h  the downscale ceiling (CameraSource overrides both)
+
+    The adaptive ladder (plan_videochat.md M4): when the engine's fps
+    ladder reaches its floor and ticks stay late, adapt_down() trades
+    resolution and quality instead of fps. Levels run from the
+    constructor bounds down to roughly half size / the quality floor;
+    idempotent at the bottom. `level` is the receipt.
     """
 
     def __init__(self, grab=None, quality=QUALITY, max_w=MAX_W,
@@ -95,9 +105,28 @@ class ScreenSource(object):
         self.quality = quality
         self.max_w = max_w
         self.max_h = max_h
+        self._base = (max_w, max_h, quality)
+        self.level = 0
         self._last_hash = None
         self.skipped = 0       # identical-frame skips (the receipt)
         self.captured = 0
+
+    def adapt_down(self):
+        """One rung down the quality/resolution ladder. Called by the
+        engine at its fps floor (late ticks continue); safe to call
+        repeatedly (clamps at the floor). Never raises."""
+        try:
+            base_w, base_h, base_q = self._base
+            level = min(self.level + 1, 2)
+            frac = (1.0, 0.75, 0.55)[level]
+            self.level = level
+            self.max_w = max(LADDER_MIN_DIM, int(base_w * frac))
+            self.max_h = max(LADDER_MIN_DIM, int(base_h * frac))
+            self.quality = max(LADDER_QUALITY_FLOOR, base_q - 10 * level)
+            self._last_hash = None  # a resize is a content change
+        except Exception:
+            pass
+        return self.level
 
     def poll(self):
         """One tick -> encoded jpeg bytes, or None (nothing changed, or

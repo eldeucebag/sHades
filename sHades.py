@@ -154,7 +154,7 @@ FIELD_ATTACHMENTS = LXMF.FIELD_FILE_ATTACHMENTS  # 0x05 — envelope ours (plan 
 
 # P11 version bridge: the server knows its own version. Lockstep with
 # buildozer.spec and kivy_client.APP_VERSION (tests/test_update_meta.py).
-SERVER_VERSION = "0.36.63"
+SERVER_VERSION = "0.36.64"
 
 # ----------------------------------------------------------------------------------
 # Database
@@ -4052,6 +4052,35 @@ def api_v1_voice_leave(viewer, data, link_id):
     return {"ok": 1, "left": sorted(set(touched))}
 
 
+@api_route("/api/v1/voice/stop")
+@wrap_json_api
+def api_v1_voice_stop(viewer, data, link_id):
+    """Moderator stop-stream (plan_videochat.md M4): the leave-room
+    force. Rides the existing moderator powers (is_moderator); the
+    roster push drops the member and every peer's engine tears their
+    media links down — existing behavior, no new client machinery."""
+    if not is_moderator(viewer):
+        return {"ok": 0, "error": "moderator required", "code": 403}
+    cid = data.get("channel")
+    target = data.get("viewer") or ""
+    chan = store.channel_row(db, db_lock, cid)
+    if not chan:
+        return {"ok": 0, "error": "unknown channel", "code": 404}
+    if chan["kind"] != "voice":
+        return {"ok": 0, "error": "channel is not a voice channel",
+                "code": 400}
+    with VOICE_ROOMS_LOCK:
+        room = VOICE_ROOMS.get(cid) or {}
+        if target not in room:
+            return {"ok": 0, "error": "not in room", "code": 404}
+        room.pop(target, None)
+        if not room:
+            VOICE_ROOMS.pop(cid, None)
+    _voice_emit_roster(cid, "mod-stop")
+    _audit(viewer, "mod.stop_stream", target, "channel=%s" % cid)
+    return {"ok": 1, "channel": cid, "stopped": target}
+
+
 @api_route("/api/v1/voice/rooms")
 @wrap_json_api
 def api_v1_voice_rooms(viewer, data, link_id):
@@ -6401,7 +6430,8 @@ def api_v1_moderation_public(viewer, data, link_id):
         limit = 50
     actions = ("mod.muted", "mod.unmuted", "mod.banned", "mod.unbanned",
                "mods.add", "mods.remove", "admins.add", "admins.remove",
-               "channel.delete", "role.assign", "role.unassign")
+               "channel.delete", "role.assign", "role.unassign",
+               "mod.stop_stream")
     rows = store.public_moderation_log(db, db_lock, actions, limit)
     return {"ok": 1, "entries": [
         {"ts": r["ts"], "actor": r["actor"], "action": r["action"],

@@ -76,7 +76,8 @@ def boot_hub(base):
     return proc, info
 
 
-def _spawn_worker(base, key, room, total, stream_s, wait_secs):
+def _spawn_worker(base, key, room, total, stream_s, wait_secs,
+                  link_mtu=None):
     mode = "publishers" if key.startswith("pub") else key
     log_path = os.path.join(base, "worker_%s.log" % key)
     args = [sys.executable, os.path.join(RETI_DIR, "tests",
@@ -88,6 +89,8 @@ def _spawn_worker(base, key, room, total, stream_s, wait_secs):
             "--wait-secs", str(wait_secs)]
     if key.startswith("pub"):
         args += ["--pub-index", key[3:]]
+    if link_mtu:
+        args += ["--link-mtu", str(link_mtu)]
     env = dict(os.environ)
     env["PYTHONUNBUFFERED"] = "1"
     log = open(log_path, "wb")

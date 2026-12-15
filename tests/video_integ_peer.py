@@ -69,7 +69,8 @@ def _next_hop_is_direct(dest_hex):
 def parse_args(argv):
     args = {"store": None, "mode": "publishers", "room": None,
             "receipt": None, "hub_port": 42451, "stream_s": 60.0,
-            "total": 6, "wait_secs": 15.0, "pub_index": 0}
+            "total": 6, "wait_secs": 15.0, "pub_index": 0,
+            "link_mtu": 0}
     argv = list(argv)
     i = 0
     while i < len(argv):
@@ -78,7 +79,7 @@ def parse_args(argv):
             key = a[2:].replace("-", "_")
             if key in ("store", "mode", "room", "receipt"):
                 args[key] = argv[i + 1]
-            elif key in ("hub_port", "total", "pub_index"):
+            elif key in ("hub_port", "total", "pub_index", "link_mtu"):
                 args[key] = int(argv[i + 1])
             elif key in ("stream_s", "wait_secs"):
                 args[key] = float(argv[i + 1])
@@ -430,7 +431,7 @@ class Participant(object):
     def _check_ready(self):
         if self.ready:
             return
-        if self.args["total"] <= 2:
+        if self.args["mode"] == "relay":
             # relay pair: the publisher is ready when the relay lane is
             # moving; the viewer when its dials all failed for good
             if self.kind is not None:
@@ -438,15 +439,17 @@ class Participant(object):
                     self.ready = True
             elif not self.engine._out_links and not self.engine._dial_q:
                 self.ready = True
-            return
-        if self.kind is not None:
-            # publisher (filtered roster: only the viewers' rows): both
+        elif self.kind is not None:
+            # publisher (filtered roster: only the viewers' rows): its
             # viewers' links are in, so the fan-out window is fair
+            want = 2 if self.args["total"] > 2 else 1
             if self.roster_size >= 2 and sum(
-                    len(v) for v in self.engine._in_links.values()) >= 2:
+                    len(v) for v in self.engine._in_links.values()) >= want:
                 self.ready = True
-        elif len(self.engine._out_links) >= self.args["total"] - 2:
-            self.ready = True
+        else:
+            want = max(1, self.args["total"] - 2)
+            if len(self.engine._out_links) >= want:
+                self.ready = True
         if self.ready:
             print("PEER-READY %s" % self.name, flush=True)
 
@@ -478,6 +481,14 @@ def main():
                         "    type = TCPClientInterface\n    enabled = yes\n"
                         "    target_host = 127.0.0.1\n    target_port = %d\n"
                         % (i, args["hub_port"] + 2 + i))
+                if args.get("link_mtu"):
+                    # the narrow hop (plan_videochat.md M4): RNS signals
+                    # the INITIATOR's next-hop HW_MTU in the link request
+                    # and the terminator accepts it unclamped, so the
+                    # dialing side's interface must carry fixed_mtu — the
+                    # links it dials negotiate MDU 431 and the publisher's
+                    # chunk budget must adapt per link
+                    f.write("    fixed_mtu = %d\n" % args["link_mtu"])
     RNS.Reticulum(configdir=cfg, loglevel=int(
         os.environ.get("SHADES_PEER_RNS_LOGLEVEL", 2)))
 
@@ -559,6 +570,9 @@ def main():
             "out_links_max": p.out_max,
             "in_links": sum(len(v)
                             for v in p.engine._in_links.values()),
+            "link_mdu": min([getattr(proxy, "mdu", 0)
+                             for kind_links in p.engine._in_links.values()
+                             for proxy in kind_links.values()] or [0]),
             "frames_out": p.engine.frames_out,
             "frames_in": p.engine.frames_in,
             "late_ticks": dict(p.engine.late_ticks),

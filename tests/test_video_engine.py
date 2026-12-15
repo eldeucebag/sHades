@@ -26,10 +26,10 @@ A, B = "A" * 64, "B" * 64
 A_CAM, B_CAM = "a-cam-dest", "b-cam-dest"
 
 
-def check(name, cond, extra=""):
+def check(name, cond, extra=None):
     (PASS if cond else FAIL).append(name)
-    print(("PASS  " if cond else "FAIL  ") + name +
-          ("" if cond else "  | " + str(extra)))
+    tail = "" if extra is None or cond else "  | " + str(extra)
+    print(("PASS  " if cond else "FAIL  ") + name + tail)
 
 
 def body_of(n, seed=0):
@@ -286,6 +286,54 @@ def main():
     check("the republished track is dialable again",
           (f.track_announce() or {}).get("cam", {}).get("dest")
           == "f-cam-dest", f.track_announce())
+
+    # ---- 9 (M4): the fps floor trades to the quality/resolution ladder
+    class LadderSource(object):
+        def __init__(self):
+            self.level = 0
+            self.runs = 0
+
+        def __call__(self):
+            time.sleep(1.5)
+            self.runs += 1
+            return body_of(500, seed=1)
+
+        def adapt_down(self):
+            self.level += 1
+
+    rung_src = LadderSource()
+    h = app_video.MediaEngine(viewer="H" * 64)
+    h.publish_track(vw.KIND_CAM, fps=app_video.MIN_FPS, w=320, h=240)
+    h.set_track_dest(vw.KIND_CAM, "h-cam-dest")
+    h.set_room("room-9")
+    h.attach_source(vw.KIND_CAM, rung_src)
+    h.start()
+    time.sleep(6.0)
+    check("a source with adapt_down hit the rung ladder",
+          h.fps(vw.KIND_CAM) == app_video.MIN_FPS
+          and rung_src.level >= 1
+          and h.ladder_rungs.get(vw.KIND_CAM, 0) >= 1,
+          (h.fps(vw.KIND_CAM), rung_src.level, h.ladder_rungs))
+    check("the rung ladder kept publishing",
+          h.frames_out > 0, h.frames_out)
+    h.leave()
+
+    # a source WITHOUT adapt_down degrades to the fps floor silently
+    i = app_video.MediaEngine(viewer="I" * 64)
+    i.publish_track(vw.KIND_CAM, fps=app_video.MIN_FPS, w=320, h=240)
+    i.set_track_dest(vw.KIND_CAM, "i-cam-dest")
+    i.set_room("room-9")
+
+    def floor_src():
+        time.sleep(1.5)
+        return body_of(500, seed=1)
+    i.attach_source(vw.KIND_CAM, floor_src)
+    i.start()
+    time.sleep(6.0)
+    check("a plain source holds the fps floor without crashing",
+          i.fps(vw.KIND_CAM) == app_video.MIN_FPS and i.frames_out > 0,
+          (i.fps(vw.KIND_CAM), i.frames_out))
+    i.leave()
 
     print("RESULT: %d pass, %d fail" % (len(PASS), len(FAIL)))
     sys.exit(1 if FAIL else 0)

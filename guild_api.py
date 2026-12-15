@@ -271,6 +271,13 @@ class GuildAPI:
     def voice_leave(self):
         return self._request_json("/api/v1/voice/leave", {})
 
+    def voice_stop(self, channel, viewer):
+        """Moderator stop-stream (plan_videochat.md M4): force a member
+        out of one voice room. Moderator powers; the roster push drops
+        the member and peers tear their links down."""
+        return self._request_json("/api/v1/voice/stop",
+                                  {"channel": channel, "viewer": viewer})
+
     def voice_rooms(self):
         """Roster counts per voice channel, for the rail."""
         return self._request_json("/api/v1/voice/rooms", {})
