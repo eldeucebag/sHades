@@ -288,18 +288,33 @@ law, applied to peer lanes).
   `sHades-guild.service`, health verified).
 - **Open: the relay lane's publish-request latency on VPS hardware.**
   The one failing assertion is the relay lane's e2e p95 (798 ms vs
-  the 250 ms threshold; avg 77 ms). The receipt localizes it: the
-  publisher's pacer stalled **6 × 0.83 s** while its
-  `/api/v1/video/publish` requests were outstanding (80 publishes,
-  20 chunks per frame, viewer `pkt_in` 1580 packets, ratio 1.0, zero
-  loss). The direct lane is unaffected — it is one 8 KB packet per
-  frame; the relay lane publishes one request per frame whose body is
-  the whole chunk list, and that request's round-trip is what stalls
-  the publisher's pacer on a 1-vCPU box. Same battery on the desktop
-  passes the 250 ms threshold. Candidate fixes (not yet claimed):
-  coalesce the hub's per-chunk raw frames into ONE raw frame per
-  published frame (fewer writes), and/or stop blocking the pacer on
-  the publish response.
+  the 250 ms threshold; avg 77 ms). Localized by measurement, not
+  inference:
+  - the publisher's pacer stalled **6 × 0.83 s** while its
+    `/api/v1/video/publish` requests were outstanding (80 publishes,
+    20 chunks per frame, viewer `pkt_in` 1580 packets, ratio 1.0, zero
+    loss);
+  - the **hub is exonerated**: instrumenting the hub's fan-out on the
+    VPS (a scratch copy of the repo, never production) shows
+    **7–16 ms per 20-chunk frame** for the whole `_push_video` loop,
+    and the request handler does no DB/audit write;
+  - **not CPU**: the VPS box was 4–25 % busy during the relay phase
+    (max 70.6 % over the whole run) — a 1-vCPU box that was idle;
+  - **not contention with the dialer**: the dialer runs on its own
+    thread, and the publisher's 9 dial failures are recorded
+    separately from the stalls;
+  - so the stall is in the **RNS request round-trip itself**
+    (11 KB request body: base64 of the frame's msgpack'd chunk list),
+    intermittently, on VPS hardware — while the same battery on the
+    desktop passes the 250 ms threshold.
+  Next step (not yet claimed): profile the request round-trip on the
+  VPS by publishing 1 chunk vs. 20 per request — if the stall scales
+  with the request body, it is RNS request fragmentation/flow-control
+  on the link, and the fix is to shrink or split the published body
+  (e.g. coalesce the hub's per-chunk raw frames into ONE raw frame
+  per published frame, and/or keep the publisher's request off the
+  pacer's critical path). The direct lane is unaffected — it is one
+  8 KB packet per frame.
 - MJPEG bitrate on noisy screen content: the ladder trades to 240p/q30
   before dropping below 2 fps; a future VP8 track (libvpx ctypes)
   cuts bitrate ~5–10× if MJPEG proves too fat for relay-heavy guilds.
