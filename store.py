@@ -103,6 +103,9 @@ CREATE TABLE IF NOT EXISTS review_assessments (
 CREATE TABLE IF NOT EXISTS review_statements (
     case_id TEXT, participant TEXT, body TEXT, ts REAL, event_hash TEXT,
     PRIMARY KEY (case_id, participant));
+CREATE TABLE IF NOT EXISTS budget_buckets (
+    identity TEXT, bucket TEXT, tokens REAL NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL DEFAULT 0, PRIMARY KEY (identity, bucket));
 CREATE TABLE IF NOT EXISTS community_keys (
     key_id TEXT PRIMARY KEY, public_key TEXT, state TEXT NOT NULL DEFAULT 'active',
     created_at REAL, created_by TEXT, state_changed_at REAL, note TEXT);
@@ -1230,6 +1233,87 @@ def review_case_import(conn, lock, case_id, case_fields, events, head,
                      (head or "", case_id))
         conn.commit()
         return ("extended", detail)
+
+
+# ---- resource budgets (plan_governance.md M6) ------------------------------
+# Sybil resistance by COST, not by gate (SECURITY.md §7.3, §8): each
+# identity holds a token bucket per operation class. The bucket holds at
+# most `capacity` tokens and refills at `refill_per_s` tokens per second,
+# so an expensive operation costs more than a cheap one and a burst by
+# one identity never starves another. The buckets are persisted, so a
+# restart does not hand everyone a fresh allowance.
+
+BUDGET_MAX_CAPACITY = 4096
+
+
+def budget_spend(conn, lock, identity, bucket, cost, capacity, refill_per_s,
+                 now_ts=None):
+    """Spend from an identity's budget.
+
+    Returns (allowed, retry_after_s). retry_after_s is None when the
+    bucket never refills (an unfunded budget is a configuration error,
+    not a silent block)."""
+    ts = now_ts if now_ts is not None else time.time()
+    with lock:
+        row = conn.execute(
+            "SELECT tokens, updated_at FROM budget_buckets WHERE identity=?"
+            " AND bucket=?", (identity, bucket)).fetchone()
+        if row is None:
+            tokens = float(capacity)
+        else:
+            tokens = float(row["tokens"])
+            elapsed = max(0.0, ts - float(row["updated_at"]))
+            tokens = min(float(capacity),
+                         tokens + elapsed * float(refill_per_s))
+        if tokens + 1e-9 < float(cost):
+            needed = float(cost) - tokens
+            retry = (needed / float(refill_per_s)) if refill_per_s > 0 else None
+            conn.execute(
+                "INSERT OR REPLACE INTO budget_buckets (identity, bucket,"
+                " tokens, updated_at) VALUES (?, ?, ?, ?)",
+                (identity, bucket, tokens, ts))
+            conn.commit()
+            return (False, retry)
+        tokens -= float(cost)
+        conn.execute(
+            "INSERT OR REPLACE INTO budget_buckets (identity, bucket, tokens,"
+            " updated_at) VALUES (?, ?, ?, ?)",
+            (identity, bucket, tokens, ts))
+        conn.commit()
+    return (True, 0.0)
+
+
+def budget_state(conn, lock, identity, bucket, capacity, refill_per_s,
+                 now_ts=None):
+    """The read-only view of one bucket: tokens now, capacity, refill."""
+    ts = now_ts if now_ts is not None else time.time()
+    with lock:
+        row = conn.execute(
+            "SELECT tokens, updated_at FROM budget_buckets WHERE identity=?"
+            " AND bucket=?", (identity, bucket)).fetchone()
+        if row is None:
+            tokens = float(capacity)
+        else:
+            tokens = min(float(capacity), float(row["tokens"]) +
+                         max(0.0, ts - float(row["updated_at"])) *
+                         float(refill_per_s))
+    return {"bucket": bucket, "tokens": round(tokens, 3),
+            "capacity": capacity, "refill_per_s": refill_per_s}
+
+
+def budget_list(conn, lock, identity):
+    with lock:
+        return conn.execute(
+            "SELECT bucket, tokens, updated_at FROM budget_buckets"
+            " WHERE identity=? ORDER BY bucket", (identity,)).fetchall()
+
+
+def budget_reset(conn, lock, identity, bucket):
+    """An admin's remedy: refill one identity's bucket."""
+    with lock:
+        conn.execute("DELETE FROM budget_buckets WHERE identity=? AND"
+                     " bucket=?", (identity, bucket))
+        conn.commit()
 
 
 # ---- the community signing key (plan_governance.md M5) ----------------------

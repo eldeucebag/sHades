@@ -155,7 +155,7 @@ FIELD_ATTACHMENTS = LXMF.FIELD_FILE_ATTACHMENTS  # 0x05 — envelope ours (plan 
 
 # P11 version bridge: the server knows its own version. Lockstep with
 # buildozer.spec and kivy_client.APP_VERSION (tests/test_update_meta.py).
-SERVER_VERSION = "0.36.69"
+SERVER_VERSION = "0.36.70"
 
 # ----------------------------------------------------------------------------------
 # Database
@@ -4620,8 +4620,6 @@ def api_v1_delegation_issue(viewer, data, link_id):
     (MODERATION.md §15). The certificate is visible to the delegate."""
     if not viewer:
         return {"ok": 0, "error": "authentication required", "code": 401}
-    if not rate_ok(viewer, "_delegation_issue", 30, 60):
-        return {"ok": 0, "error": "rate limited", "code": 429}
     delegate = (data.get("delegate") or "").strip().lower()
     if not re.match(r"^[0-9a-f]{32}$", delegate):
         return {"ok": 0, "error": "delegate must be a 32-hex hash",
@@ -4648,6 +4646,11 @@ def api_v1_delegation_issue(viewer, data, link_id):
         return {"ok": 0, "error": "bad expiry", "code": 400}
     expires_at = (now() + expires_in) if expires_in else 0
     note = (data.get("note") or "").strip()[:200]
+    # the budget is charged only for work that is actually done: a
+    # malformed request costs the identity nothing
+    refusal = _budget_spend(viewer, "delegation", 2)
+    if refusal is not None:
+        return refusal
     cert_id = secrets.token_hex(16)
     issued = store.delegation_issue(db, db_lock, cert_id, viewer, delegate,
                                     scope, bits, expires_at, note)
@@ -4920,6 +4923,74 @@ def api_v1_charter_list(viewer, data, link_id):
          "version_count": r["version_count"]} for r in rows]}
 
 
+# ---- resource budgets (plan_governance.md M6) ------------------------------
+# Sybil resistance by COST, not by gate (SECURITY.md §7.3, §8). Each
+# identity holds a token bucket per operation class; the bucket refills
+# over time, so a legitimate newcomer is never blocked by someone else's
+# burst, and an expensive operation costs proportionally more.
+#
+# bucket: (capacity, refill_per_s)
+BUDGETS = {
+    "review":     (30, 0.5),
+    "casebook":   (20, 0.2),
+    "upload":     (40, 0.5),
+    "invite":     (10, 0.1),
+    "delegation": (20, 0.2),
+}
+
+
+def _budget_spend(viewer, bucket, cost=1):
+    """Charge an operation against the identity's budget.
+
+    Returns None when the operation may proceed, or the refusal payload
+    (a named reason and a retry-after)."""
+    policy = BUDGETS.get(bucket)
+    if policy is None:
+        return {"ok": 0, "error": "budget not configured: %s" % bucket,
+                "code": 500}
+    capacity, refill = policy
+    if capacity <= 0 or refill <= 0:
+        # an unfunded budget is a configuration error, not a silent block
+        return {"ok": 0, "error": "budget is not funded: %s" % bucket,
+                "code": 500}
+    allowed, retry = store.budget_spend(db, db_lock, viewer, bucket, cost,
+                                        capacity, refill)
+    if allowed:
+        return None
+    return {"ok": 0, "error": "budget exhausted: %s" % bucket, "code": 429,
+            "bucket": bucket, "cost": cost,
+            "retry_after": round(retry, 1) if retry is not None else None}
+
+
+@api_route("/api/v1/governance/budget")
+@wrap_json_api
+def api_v1_governance_budget(viewer, data, link_id):
+    """The viewer's own budgets: what is left, how fast it refills, and
+    what each operation class costs. An admin may also refill another
+    identity's bucket."""
+    if not viewer:
+        return {"ok": 0, "error": "authentication required", "code": 401}
+    target = (data.get("identity") or "").strip().lower()
+    if target and target != viewer:
+        if not has_role_perm(viewer, PERMS["ADMIN"]):
+            return {"ok": 0, "error": "admin required", "code": 403}
+        if not re.match(r"^[0-9a-f]{32}$", target):
+            return {"ok": 0, "error": "identity must be a 32-hex hash",
+                    "code": 400}
+        if (data.get("reset") or "").strip():
+            bucket = (data.get("reset") or "").strip()
+            if bucket not in BUDGETS:
+                return {"ok": 0, "error": "no such budget", "code": 400}
+            store.budget_reset(db, db_lock, target, bucket)
+            _audit(viewer, "budget.reset", target, "bucket=%s" % bucket)
+        who = target
+    else:
+        who = viewer
+    buckets = [store.budget_state(db, db_lock, who, name, cap, refill)
+               for name, (cap, refill) in sorted(BUDGETS.items())]
+    return {"ok": 1, "identity": who, "buckets": buckets}
+
+
 @api_route("/api/v1/review/case/create")
 @wrap_json_api
 def api_v1_review_case_create(viewer, data, link_id):
@@ -4927,8 +4998,6 @@ def api_v1_review_case_create(viewer, data, link_id):
     its parties and the moderators; the history is a hash chain."""
     if not viewer:
         return {"ok": 0, "error": "authentication required", "code": 401}
-    if not rate_ok(viewer, "_review_create", 30, 60):
-        return {"ok": 0, "error": "rate limited", "code": 429}
     title = (data.get("title") or "").strip()
     summary = (data.get("summary") or "").strip()
     subject = (data.get("subject") or "").strip().lower()
@@ -4942,6 +5011,12 @@ def api_v1_review_case_create(viewer, data, link_id):
         store.review_case_list(db, db_lock, REVIEW_MAX_OPEN_CASES, "open"))
     if open_cases >= REVIEW_MAX_OPEN_CASES:
         return {"ok": 0, "error": "too many open cases", "code": 429}
+    # the budget IS the gate here (SECURITY.md §7.3: cost, not a flat
+    # window) — the bucket's capacity and refill bound the burst. It is
+    # charged only after the request is known to be well-formed.
+    refusal = _budget_spend(viewer, "review", 1)
+    if refusal is not None:
+        return refusal
     case_id = secrets.token_hex(16)
     if not store.review_case_create(db, db_lock, case_id, title, summary,
                                     subject, viewer, GUILD_ID):
@@ -5189,8 +5264,6 @@ def api_v1_review_casebook_import(viewer, data, link_id):
     publisher named in the document is kept with the record."""
     if not viewer:
         return {"ok": 0, "error": "authentication required", "code": 401}
-    if not rate_ok(viewer, "_review_import", 30, 60):
-        return {"ok": 0, "error": "rate limited", "code": 429}
     doc = data.get("casebook")
     if not isinstance(doc, dict):
         return {"ok": 0, "error": "no casebook", "code": 400}
@@ -5262,6 +5335,11 @@ def api_v1_review_casebook_import(viewer, data, link_id):
     if head and prev != head:
         return {"ok": 0, "error": "casebook head does not match",
                 "code": 400}
+    # the budget is charged only after the document's chain and
+    # signature have been verified — a document we refuse costs nothing
+    refusal = _budget_spend(viewer, "casebook", 1 + len(events) // 16)
+    if refusal is not None:
+        return refusal
     status, detail = store.review_case_import(
         db, db_lock, case_id, case_fields, events, head or prev, publisher,
         source_community, GUILD_ID)
@@ -5759,6 +5837,9 @@ def api_v1_blobs_put_chunk(viewer, data, link_id):
         return {"ok": 0, "error": "offset out of range", "code": 400}
     if offset + len(chunk) > up["size"]:
         return {"ok": 0, "error": "chunk overruns declared size", "code": 400}
+    refusal = _budget_spend(viewer, "upload", 1 + len(chunk) // 65536)
+    if refusal is not None:
+        return refusal
     if up.get("mem") is not None:
         with BLOB_UPLOADS_LOCK:
             cur = BLOB_UPLOADS.get(upload_id)

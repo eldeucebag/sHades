@@ -28,7 +28,7 @@ bump and green CI. A property is only claimed when a receipt exists.
 | M3 | Community charter (structure, publication, revision history) | MODERATION.md §3, Stage 3 | **landed** (v0.36.67) |
 | M4 | Stewardship declarations + delegation certificates | MODERATION.md §4.1-4.4, Stage 3 | **landed** (v0.36.68) |
 | M5 | Key lifecycle: rotation, revocation, community-key separation | SECURITY.md §13, Stage 5 | **landed** (v0.36.69) |
-| M6 | Resource-cost budgets (Sybil resistance by cost, not by gate) | SECURITY.md §7.3, §8 | planned |
+| M6 | Resource-cost budgets (Sybil resistance by cost, not by gate) | SECURITY.md §7.3, §8 | **landed** (v0.36.70) |
 | M7 | Trust constellations (independent sources, trust policies) | MODERATION.md §7, Stage 4 | planned |
 | M8 | Defensive exclusion (application vs. transport) | MODERATION.md §8-9, SECURITY.md §11 | planned |
 | M9 | Review interface (client UI) + moderation interface | MODERATION.md §11, Stage 2 | planned |
@@ -224,16 +224,45 @@ operation); delegation certificates carry the community's chain but are
 not themselves signed yet — they are attributable to the delegator's
 identity hash, which the hub records.
 
-### M6 — Resource-cost budgets (planned)
+### M6 — Resource-cost budgets (landed, v0.36.70)
 
-Sybil resistance by cost rather than by gate (SECURITY.md §7.3, §8):
-expensive operations (destination creation, large uploads, review-case
-creation, relay publication) consume a per-identity budget that
-replenishes over time, so a legitimate newcomer is not blocked by a
-single actor's burst. Acceptance: budgets are per identity and
-replenishing; exceeding one is refused with a named reason and a
-retry-after; the cost of an operation is proportional to the resource
-it consumes; no operation is gated by an unfunded global allowlist.
+**What.** Sybil resistance by COST, not by gate (SECURITY.md §7.3, §8).
+Each identity holds a token bucket per operation class: the bucket
+holds at most `capacity` tokens and refills at `refill_per_s` tokens
+per second, so a legitimate newcomer is never blocked by someone else's
+burst, and an expensive operation costs proportionally more (a large
+casebook or a large upload costs more than a small one). The buckets
+are persisted, so a restart does not hand everyone a fresh allowance.
+
+**The budget REPLACES the flat rate gate on the operations it covers**
+— a window gate in front of a budget would mean the budget never
+binds, which is the opposite of "cost, not gate". The uncovered
+operations keep their existing rate gates. The charge happens AFTER the
+request is validated: a malformed request costs the identity nothing.
+
+**Code surface.** `store.py`: `budget_buckets` + `budget_spend` (a token
+bucket with an injectable clock), `budget_state`, `budget_list`,
+`budget_reset`. `sHades.py`: the `BUDGETS` policy (bucket → capacity and
+refill), `_budget_spend` (the refusal carries a NAMED reason and a
+retry-after), `/api/v1/governance/budget` (the identity's own buckets;
+an admin may refill another's), and the charges: review case creation
+(1), casebook import (1 + events/16), blob upload chunk (1 + 64 KiB
+chunks), delegation issue (2).
+
+**Acceptance (receipt: `tests/test_budgets.py`, 23/0).** Every budget is
+funded (capacity and refill above zero) and bounded (under the cap) —
+no operation is gated by an unfunded global allowlist; a budgeted
+operation spends from the identity's bucket and the identity can see
+what is left; exhaustion is refused with the bucket named and a
+retry-after; the bucket replenishes over time (the clock is injected,
+so the bench does not sleep); one identity's burst never starves
+another; the cost is proportional to the resource; an admin can refill
+an identity's bucket and a member cannot; the buckets are persisted.
+
+**Not yet.** The LLM turn path is not charged (it is served over the
+site's HTTP lane rather than the RNS JSON API, so it needs its own
+budget hook); the invite bucket is declared but the invite endpoint has
+not been charged yet.
 
 ### M7 — Trust constellations (planned)
 
