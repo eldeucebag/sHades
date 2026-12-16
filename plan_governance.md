@@ -29,7 +29,7 @@ bump and green CI. A property is only claimed when a receipt exists.
 | M4 | Stewardship declarations + delegation certificates | MODERATION.md §4.1-4.4, Stage 3 | **landed** (v0.36.68) |
 | M5 | Key lifecycle: rotation, revocation, community-key separation | SECURITY.md §13, Stage 5 | **landed** (v0.36.69) |
 | M6 | Resource-cost budgets (Sybil resistance by cost, not by gate) | SECURITY.md §7.3, §8 | **landed** (v0.36.70) |
-| M7 | Trust constellations (independent sources, trust policies) | MODERATION.md §7, Stage 4 | planned |
+| M7 | Trust constellations (independent sources, trust policies) | MODERATION.md §7, Stage 4 | **landed** (v0.36.71) |
 | M8 | Defensive exclusion (application vs. transport) | MODERATION.md §8-9, SECURITY.md §11 | planned |
 | M9 | Review interface (client UI) + moderation interface | MODERATION.md §11, Stage 2 | planned |
 | M10 | Administrative observatory (console) | MODERATION.md §10 | planned |
@@ -264,14 +264,40 @@ site's HTTP lane rather than the RNS JSON API, so it needs its own
 budget hook); the invite bucket is declared but the invite endpoint has
 not been charged yet.
 
-### M7 — Trust constellations (planned)
+### M7 — Trust constellations (landed, v0.36.71)
 
-Independent advisory sources, explicit trust policies, and reputation
-as *claims* rather than a universal score (MODERATION.md §7). Depends
-on M1, M3, M5. Acceptance: a trust claim names its source and is
-verifiable against that source; the community's policy decides what to
-do with a claim; no global reputation number exists anywhere in the
-code; withdrawing trust is possible and is recorded.
+**What.** Trust is a set of CLAIMS, each from a named source, each
+verifiable — never a universal score (MODERATION.md §7.1, §7.4). A
+claim grants NOTHING by itself: the community's POLICY decides what a
+claim of a given kind means, which sources it accepts, and what it
+grants (the existing permission bits), within a scope. Withdrawal is a
+fact in the claim's own history, not a deletion — and it stops counting
+at once.
+
+**Code surface.** `store.py`: `trust_claims`, `trust_events`,
+`trust_policies`, `trust_policy_versions` + the claim/policy lifecycle
+and verification functions. `sHades.py`: `has_trust_perm` — consulted by
+`has_perm`, so a policy-recognized claim confers exactly what the
+policy says and nothing more; `/api/v1/trust/claim|withdraw|claims` and
+`/api/v1/trust/policy|policy/set`.
+
+**Acceptance (receipt: `tests/test_trust.py`, 35/0).** A claim names its
+source, carries the community's signature, and its chain verifies; a
+claim alone grants no capability; the policy decides — an unrecognized
+claim kind does nothing, a claim from an unaccepted source does not
+count, and a recognized claim from an accepted source grants exactly
+the policy's bits and nothing beyond them; withdrawal stops the claim
+counting at once and is recorded in its history; the schema has no
+score column and nothing sums the claims into a number; a claim's
+statement is private to its source, its subject and admins while other
+members see only the kind and source; a rewritten claim event breaks
+its chain; only an admin publishes the policy; the acts are audited.
+
+**Not yet.** Claims from ANOTHER community are recorded with their
+source named, but there is no import path for a foreign signed claim
+document yet (the casebook's signed-import pattern is the template);
+the trust policy is a single document per community, not a
+constellation of policies.
 
 ### M8 — Defensive exclusion (planned)
 

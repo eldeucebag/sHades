@@ -155,7 +155,7 @@ FIELD_ATTACHMENTS = LXMF.FIELD_FILE_ATTACHMENTS  # 0x05 — envelope ours (plan 
 
 # P11 version bridge: the server knows its own version. Lockstep with
 # buildozer.spec and kivy_client.APP_VERSION (tests/test_update_meta.py).
-SERVER_VERSION = "0.36.70"
+SERVER_VERSION = "0.36.71"
 
 # ----------------------------------------------------------------------------------
 # Database
@@ -460,6 +460,8 @@ def has_perm(user, channel_id, bit):
     if user is None:
         return False
     if has_delegated_perm(user, channel_id, bit):
+        return True
+    if has_trust_perm(user, channel_id, bit):
         return True
     if bit & _GUILD_MANAGE_BITS:
         return has_role_perm(user, bit)
@@ -4960,6 +4962,246 @@ def _budget_spend(viewer, bucket, cost=1):
     return {"ok": 0, "error": "budget exhausted: %s" % bucket, "code": 429,
             "bucket": bucket, "cost": cost,
             "retry_after": round(retry, 1) if retry is not None else None}
+
+
+# ---- trust constellations (plan_governance.md M7) ---------------------------
+# Trust is a set of CLAIMS, each from a named source, each verifiable —
+# never a universal score (MODERATION.md §7.1, §7.4). The community's
+# POLICY decides what a claim means: which kinds it recognizes, which
+# sources it accepts, and what each claim grants.
+
+TRUST_POLICY_ID = "trust_policy"
+
+
+def _trust_policy_rules():
+    """The community's current trust policy rules (empty when the
+    community has published none)."""
+    row = store.trust_policy_row(db, db_lock, TRUST_POLICY_ID)
+    if row is None:
+        return []
+    try:
+        rules = json.loads(row["rules"])
+    except Exception:
+        return []
+    return rules if isinstance(rules, list) else []
+
+
+def has_trust_perm(user, channel_id, bit):
+    """Does a trust CLAIM grant this bit here?
+
+    The policy decides, not a score: a claim counts when its kind is
+    recognized, its source is accepted, its scope covers this channel,
+    and it is active. Several claims never add up to a number — each one
+    either grants the bit or it does not (MODERATION.md §7.1)."""
+    if user is None or not bit:
+        return False
+    rules = _trust_policy_rules()
+    if not rules:
+        return False
+    claims = store.trust_claims_for(db, db_lock, user, store.TRUST_MAX_CLAIMS)
+    if not claims:
+        return False
+    for rule in rules:
+        if not isinstance(rule, dict):
+            continue
+        bits = 0
+        for name in rule.get("bits") or []:
+            bit_value = PERMS.get(str(name).strip().upper())
+            if bit_value:
+                bits |= bit_value
+        if not (bits & bit):
+            continue
+        scope = rule.get("scope") or "*"
+        if scope not in ("*", channel_id):
+            continue
+        sources = rule.get("sources") or ["*"]
+        for claim in claims:
+            if claim["kind"] != (rule.get("kind") or ""):
+                continue
+            source = claim["source_hash"]
+            source_community = claim["source_community"] or ""
+            accepted = ("*" in sources or source in sources
+                        or (source_community and source_community in sources))
+            if accepted:
+                return True
+    return False
+
+
+@api_route("/api/v1/trust/claim")
+@wrap_json_api
+def api_v1_trust_claim(viewer, data, link_id):
+    """Record a trust claim about a participant (MODERATION.md §7.4).
+
+    The claim names its source — the issuer — carries the community's
+    signature over its content, and is verifiable against that source.
+    It is not a score, and it grants nothing by itself: the community's
+    policy decides what a claim of this kind means."""
+    if not viewer:
+        return {"ok": 0, "error": "authentication required", "code": 401}
+    if not rate_ok(viewer, "_trust_claim", 60, 60):
+        return {"ok": 0, "error": "rate limited", "code": 429}
+    subject = (data.get("subject") or "").strip().lower()
+    if not re.match(r"^[0-9a-f]{32}$", subject):
+        return {"ok": 0, "error": "subject must be a 32-hex hash",
+                "code": 400}
+    kind = (data.get("kind") or "").strip()[:32]
+    if not kind:
+        return {"ok": 0, "error": "kind required", "code": 400}
+    statement = (data.get("statement") or "").strip()
+    if len(statement) > store.TRUST_MAX_STATEMENT:
+        return {"ok": 0, "error": "statement too long", "code": 400}
+    source_community = (data.get("source_community") or "").strip()[:64]
+    claim_id = secrets.token_hex(16)
+    payload = json.dumps({"subject": subject, "kind": kind,
+                          "source": viewer,
+                          "source_community": source_community,
+                          "statement": statement}, sort_keys=True)
+    signature = _community_sign_payload(payload)
+    issued = store.trust_claim_issue(
+        db, db_lock, claim_id, subject, viewer, source_community, kind,
+        statement, signature[0], signature[1],
+        store.community_key_row(db, db_lock, signature[1])["public_key"]
+        if signature[1] else "")
+    if issued is None:
+        return {"ok": 0, "error": "could not record the claim", "code": 409}
+    _audit(viewer, "trust.claim", claim_id,
+           "subject=%s kind=%s" % (subject[:12], kind[:24]))
+    return {"ok": 1, "claim_id": claim_id, "head": issued[1]}
+
+
+@api_route("/api/v1/trust/withdraw")
+@wrap_json_api
+def api_v1_trust_withdraw(viewer, data, link_id):
+    """Withdraw a claim. The source, the subject and an admin may do it;
+    the withdrawal is an event in the claim's history, so the fact that a
+    claim was made and withdrawn both remain visible."""
+    if not viewer:
+        return {"ok": 0, "error": "authentication required", "code": 401}
+    claim_id = (data.get("claim_id") or "").strip().lower()
+    row = store.trust_claim_row(db, db_lock, claim_id)
+    if row is None:
+        return {"ok": 0, "error": "no such claim", "code": 404}
+    allowed = (viewer == row["source_hash"] or viewer == row["subject_hash"]
+               or has_role_perm(viewer, PERMS["ADMIN"]))
+    if not allowed:
+        return {"ok": 0, "error": "not your claim", "code": 403}
+    if row["state"] != "active":
+        return {"ok": 0, "error": "claim is not active", "code": 409}
+    reason = (data.get("reason") or "").strip()[:200]
+    withdrawn = store.trust_claim_withdraw(db, db_lock, claim_id, viewer,
+                                           reason)
+    if withdrawn is None:
+        return {"ok": 0, "error": "could not withdraw", "code": 409}
+    _audit(viewer, "trust.withdraw", claim_id, "reason=%s" % reason[:60])
+    return {"ok": 1, "claim_id": claim_id}
+
+
+@api_route("/api/v1/trust/claims")
+@wrap_json_api
+def api_v1_trust_claims(viewer, data, link_id):
+    """The claims about a participant: who stands behind them, and what
+    kind each is. The statement text is visible to the source, the
+    subject and admins only — a claim's substance is not a public
+    record (MODERATION.md §13)."""
+    if not viewer:
+        return {"ok": 0, "error": "authentication required", "code": 401}
+    subject = (data.get("subject") or "").strip().lower()
+    if not re.match(r"^[0-9a-f]{32}$", subject):
+        return {"ok": 0, "error": "subject must be a 32-hex hash",
+                "code": 400}
+    claims = store.trust_claims_for(db, db_lock, subject, store.TRUST_MAX_CLAIMS)
+    is_party = has_role_perm(viewer, PERMS["ADMIN"]) or viewer == subject
+    out = []
+    for c in claims:
+        visible = is_party or viewer == c["source_hash"]
+        out.append({"claim_id": c["claim_id"], "subject": c["subject_hash"],
+                    "source": c["source_hash"],
+                    "source_community": c["source_community"],
+                    "kind": c["kind"], "issued_at": c["issued_at"],
+                    "signed": bool(c["signature"]),
+                    "signer_key": c["signer_key"],
+                    "statement": c["statement"] if visible else ""})
+    return {"ok": 1, "subject": subject, "claims": out,
+            "active_claims": len(claims)}
+
+
+@api_route("/api/v1/trust/policy")
+@wrap_json_api
+def api_v1_trust_policy(viewer, data, link_id):
+    """The community's trust policy: the rules it recognizes, the
+    sources it accepts, and what each claim kind grants."""
+    if not viewer:
+        return {"ok": 0, "error": "authentication required", "code": 401}
+    row = store.trust_policy_row(db, db_lock, TRUST_POLICY_ID)
+    ok, broken = store.trust_policy_verify(db, db_lock, TRUST_POLICY_ID)
+    versions = store.trust_policy_versions(db, db_lock, TRUST_POLICY_ID)
+    return {
+        "ok": 1,
+        "policy_id": TRUST_POLICY_ID,
+        "name": row["name"] if row is not None else "",
+        "version": row["version"] if row is not None else 0,
+        "rules": _trust_policy_rules(),
+        "head": row["head_hash"] if row is not None else "",
+        "chain_ok": 1 if ok else 0,
+        "chain_broken_at": broken,
+        "versions": [{"version": v["version"], "ts": v["ts"],
+                      "actor": v["actor"], "hash": v["event_hash"],
+                      "signed": bool(v["signature"])} for v in versions],
+    }
+
+
+@api_route("/api/v1/trust/policy/set")
+@wrap_json_api
+def api_v1_trust_policy_set(viewer, data, link_id):
+    """Publish a trust policy version (admin only). The rules name the
+    claim kinds the community recognizes, the sources it accepts, the
+    permission bits each kind grants, and the scope they apply to."""
+    if not viewer:
+        return {"ok": 0, "error": "authentication required", "code": 401}
+    if not has_role_perm(viewer, PERMS["ADMIN"]):
+        return {"ok": 0, "error": "admin required", "code": 403}
+    if not rate_ok(viewer, "_trust_policy", 20, 60):
+        return {"ok": 0, "error": "rate limited", "code": 429}
+    rules = data.get("rules")
+    if not isinstance(rules, list) or not rules:
+        return {"ok": 0, "error": "rules required", "code": 400}
+    if len(rules) > store.TRUST_MAX_RULES:
+        return {"ok": 0, "error": "too many rules", "code": 400}
+    clean = []
+    for rule in rules:
+        if not isinstance(rule, dict):
+            return {"ok": 0, "error": "bad rule", "code": 400}
+        kind = str(rule.get("kind") or "").strip()[:32]
+        if not kind:
+            return {"ok": 0, "error": "rule kind required", "code": 400}
+        bits = []
+        for name in rule.get("bits") or []:
+            key = str(name).strip().upper()
+            if key not in PERMS:
+                return {"ok": 0, "error": "unknown permission: %s" % key[:24],
+                        "code": 400}
+            bits.append(key)
+        if not bits:
+            return {"ok": 0, "error": "rule grants nothing", "code": 400}
+        sources = [str(s).strip().lower() for s in (rule.get("sources") or
+                                                    ["*"]) if str(s).strip()]
+        if not sources:
+            sources = ["*"]
+        scope = str(rule.get("scope") or "*").strip()
+        if scope != "*" and not re.match(r"^[0-9a-f]{32}$", scope):
+            return {"ok": 0, "error": "bad scope", "code": 400}
+        clean.append({"kind": kind, "bits": bits, "sources": sources,
+                      "scope": scope})
+    name = (data.get("name") or "trust policy").strip()[:120]
+    payload = json.dumps({"rules": clean, "name": name}, sort_keys=True)
+    signature = _community_sign_payload(payload)
+    version, head = store.trust_policy_set(
+        db, db_lock, TRUST_POLICY_ID, name, GUILD_ID,
+        json.dumps(clean, sort_keys=True), viewer, payload, signature[0],
+        signature[1])
+    _audit(viewer, "trust.policy.set", TRUST_POLICY_ID,
+           "version=%d rules=%d" % (version, len(clean)))
+    return {"ok": 1, "version": version, "head": head, "rules": clean}
 
 
 @api_route("/api/v1/governance/budget")

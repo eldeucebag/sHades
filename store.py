@@ -103,6 +103,23 @@ CREATE TABLE IF NOT EXISTS review_assessments (
 CREATE TABLE IF NOT EXISTS review_statements (
     case_id TEXT, participant TEXT, body TEXT, ts REAL, event_hash TEXT,
     PRIMARY KEY (case_id, participant));
+CREATE TABLE IF NOT EXISTS trust_claims (
+    claim_id TEXT PRIMARY KEY, subject_hash TEXT, source_hash TEXT,
+    source_community TEXT, kind TEXT, statement TEXT, issued_at REAL,
+    state TEXT NOT NULL DEFAULT 'active', withdrawn_at REAL, withdrawn_by TEXT,
+    signature TEXT, signer_key TEXT, signer_public_key TEXT,
+    head_hash TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS trust_events (
+    claim_id TEXT, seq INTEGER, ts REAL, type TEXT, actor TEXT, payload TEXT,
+    prev_hash TEXT, event_hash TEXT, PRIMARY KEY (claim_id, seq));
+CREATE TABLE IF NOT EXISTS trust_policies (
+    policy_id TEXT PRIMARY KEY, name TEXT, community TEXT, version INTEGER
+    NOT NULL DEFAULT 0, rules TEXT NOT NULL DEFAULT '[]', created_by TEXT,
+    created_at REAL, head_hash TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS trust_policy_versions (
+    policy_id TEXT, version INTEGER, ts REAL, type TEXT, actor TEXT,
+    payload TEXT, prev_hash TEXT, event_hash TEXT, signature TEXT,
+    signer_key TEXT, PRIMARY KEY (policy_id, version));
 CREATE TABLE IF NOT EXISTS budget_buckets (
     identity TEXT, bucket TEXT, tokens REAL NOT NULL DEFAULT 0,
     updated_at REAL NOT NULL DEFAULT 0, PRIMARY KEY (identity, bucket));
@@ -1233,6 +1250,200 @@ def review_case_import(conn, lock, case_id, case_fields, events, head,
                      (head or "", case_id))
         conn.commit()
         return ("extended", detail)
+
+
+# ---- trust constellations (plan_governance.md M7) ---------------------------
+# Trust is a set of CLAIMS, each from a named source, each verifiable —
+# never a universal score (MODERATION.md §7.1, §7.4). The community's
+# POLICY decides what a claim means: which kinds it recognizes, which
+# sources it accepts, and what each claim grants. Withdrawal is a fact
+# in the claim's own history, not a deletion.
+
+TRUST_MAX_CLAIMS = 512
+TRUST_MAX_RULES = 32
+TRUST_MAX_STATEMENT = 1000
+
+
+def trust_claim_issue(conn, lock, claim_id, subject_hash, source_hash,
+                      source_community, kind, statement, signature="",
+                      signer_key="", signer_public_key=""):
+    """Record one trust claim. The claim's history is a chain, like every
+    other portable record."""
+    with lock:
+        row = conn.execute("SELECT claim_id FROM trust_claims WHERE"
+                           " claim_id=?", (claim_id,)).fetchone()
+        if row is not None:
+            return None
+        ts = time.time()
+        conn.execute(
+            "INSERT INTO trust_claims (claim_id, subject_hash, source_hash,"
+            " source_community, kind, statement, issued_at, state,"
+            " signature, signer_key, signer_public_key, head_hash)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, '')",
+            (claim_id, subject_hash, source_hash, source_community or "",
+             kind, statement, ts, signature or "", signer_key or "",
+             signer_public_key or ""))
+        payload = json.dumps({"subject": subject_hash, "kind": kind,
+                              "source": source_hash,
+                              "source_community": source_community or ""},
+                             sort_keys=True)
+        ph = record_event_hash(claim_id, 0, ts, "claim.issued", source_hash,
+                               payload, "")
+        conn.execute(
+            "INSERT INTO trust_events (claim_id, seq, ts, type, actor,"
+            " payload, prev_hash, event_hash) VALUES (?, 0, ?, ?, ?, ?, '', ?)",
+            (claim_id, ts, "claim.issued", source_hash, payload, ph))
+        conn.execute("UPDATE trust_claims SET head_hash=? WHERE claim_id=?",
+                     (ph, claim_id))
+        conn.commit()
+    return (0, ph)
+
+
+def trust_claim_withdraw(conn, lock, claim_id, actor, reason=""):
+    """Withdraw a claim: it stops counting at once, and the withdrawal is
+    an event in the claim's history."""
+    with lock:
+        row = conn.execute("SELECT state FROM trust_claims WHERE claim_id=?",
+                           (claim_id,)).fetchone()
+        if row is None or row["state"] != "active":
+            return None
+        ts = time.time()
+        seq = conn.execute("SELECT COUNT(*) c FROM trust_events"
+                           " WHERE claim_id=?", (claim_id,)).fetchone()["c"]
+        prev = conn.execute("SELECT head_hash FROM trust_claims WHERE"
+                            " claim_id=?", (claim_id,)).fetchone()["head_hash"]
+        payload = json.dumps({"reason": reason or ""}, sort_keys=True)
+        ph = record_event_hash(claim_id, seq, ts, "claim.withdrawn", actor,
+                               payload, prev or "")
+        conn.execute(
+            "INSERT INTO trust_events (claim_id, seq, ts, type, actor,"
+            " payload, prev_hash, event_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (claim_id, seq, ts, "claim.withdrawn", actor, payload,
+             prev or "", ph))
+        conn.execute(
+            "UPDATE trust_claims SET state='withdrawn', withdrawn_at=?,"
+            " withdrawn_by=?, head_hash=? WHERE claim_id=?",
+            (ts, actor, ph, claim_id))
+        conn.commit()
+    return (seq, ph)
+
+
+def trust_claim_row(conn, lock, claim_id):
+    with lock:
+        return conn.execute("SELECT * FROM trust_claims WHERE claim_id=?",
+                            (claim_id,)).fetchone()
+
+
+def trust_claim_events(conn, lock, claim_id):
+    with lock:
+        return conn.execute(
+            "SELECT seq, ts, type, actor, payload, prev_hash, event_hash FROM"
+            " trust_events WHERE claim_id=? ORDER BY seq", (claim_id,)).fetchall()
+
+
+def trust_claim_verify(conn, lock, claim_id):
+    """(ok, broken_seq) for a claim's chain."""
+    with lock:
+        rows = trust_claim_events(conn, lock, claim_id)
+        if not rows:
+            return (True, -1)
+        ok, broken = chain_verify(claim_id, rows)
+        if not ok:
+            return (False, broken)
+        head = conn.execute("SELECT head_hash FROM trust_claims WHERE"
+                            " claim_id=?", (claim_id,)).fetchone()
+        if head is not None and (head["head_hash"] or "") != rows[-1]["event_hash"]:
+            return (False, len(rows))
+    return (True, -1)
+
+
+def trust_claims_for(conn, lock, subject_hash, limit):
+    """The ACTIVE claims about one subject (the community's policy reads
+    these; there is no score)."""
+    with lock:
+        return conn.execute(
+            "SELECT * FROM trust_claims WHERE subject_hash=? AND state='active'"
+            " LIMIT ?", (subject_hash, limit)).fetchall()
+
+
+def trust_claims_by_source(conn, lock, source_hash, limit):
+    with lock:
+        return conn.execute(
+            "SELECT * FROM trust_claims WHERE source_hash=? AND state='active'"
+            " LIMIT ?", (source_hash, limit)).fetchall()
+
+
+def trust_claim_count(conn, lock):
+    with lock:
+        return conn.execute("SELECT COUNT(*) c FROM trust_claims"
+                            " WHERE state='active'").fetchone()["c"]
+
+
+def trust_policy_set(conn, lock, policy_id, name, community, rules, actor,
+                     payload=None, signature="", signer_key=""):
+    """Publish a policy version: the rules the community recognizes and
+    what each claim kind grants."""
+    with lock:
+        row = conn.execute("SELECT * FROM trust_policies WHERE policy_id=?",
+                           (policy_id,)).fetchone()
+        version = (row["version"] + 1) if row is not None else 1
+        if row is None:
+            conn.execute(
+                "INSERT INTO trust_policies (policy_id, name, community,"
+                " version, rules, created_by, created_at, head_hash)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, '')",
+                (policy_id, name, community or "", version, rules, actor,
+                 time.time()))
+            prev = ""
+        else:
+            prev = row["head_hash"] or ""
+            conn.execute(
+                "UPDATE trust_policies SET version=?, rules=?, head_hash=?"
+                " WHERE policy_id=?", (version, rules, "", policy_id))
+        if payload is None:
+            payload = json.dumps({"rules": rules}, sort_keys=True)
+        ts = time.time()
+        ph = record_event_hash(policy_id, version, ts, "policy.published",
+                               actor, payload, prev)
+        conn.execute(
+            "INSERT INTO trust_policy_versions (policy_id, version, ts, type,"
+            " actor, payload, prev_hash, event_hash, signature, signer_key)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (policy_id, version, ts, "policy.published", actor, payload, prev,
+             ph, signature or "", signer_key or ""))
+        conn.execute("UPDATE trust_policies SET head_hash=? WHERE policy_id=?",
+                     (ph, policy_id))
+        conn.commit()
+    return (version, ph)
+
+
+def trust_policy_row(conn, lock, policy_id):
+    with lock:
+        return conn.execute("SELECT * FROM trust_policies WHERE policy_id=?",
+                            (policy_id,)).fetchone()
+
+
+def trust_policy_versions(conn, lock, policy_id):
+    with lock:
+        return conn.execute(
+            "SELECT version, ts, type, actor, payload, prev_hash, event_hash,"
+            " signature, signer_key FROM trust_policy_versions"
+            " WHERE policy_id=? ORDER BY version", (policy_id,)).fetchall()
+
+
+def trust_policy_verify(conn, lock, policy_id):
+    with lock:
+        rows = trust_policy_versions(conn, lock, policy_id)
+        if not rows:
+            return (True, -1)
+        ok, broken = chain_verify(policy_id, rows, "version")
+        if not ok:
+            return (False, broken)
+        head = conn.execute("SELECT head_hash FROM trust_policies WHERE"
+                            " policy_id=?", (policy_id,)).fetchone()
+        if head is not None and (head["head_hash"] or "") != rows[-1]["event_hash"]:
+            return (False, len(rows))
+    return (True, -1)
 
 
 # ---- resource budgets (plan_governance.md M6) ------------------------------
