@@ -103,6 +103,15 @@ CREATE TABLE IF NOT EXISTS review_assessments (
 CREATE TABLE IF NOT EXISTS review_statements (
     case_id TEXT, participant TEXT, body TEXT, ts REAL, event_hash TEXT,
     PRIMARY KEY (case_id, participant));
+CREATE TABLE IF NOT EXISTS transport_exclusions (
+    exclusion_id TEXT PRIMARY KEY, peer_hash TEXT, scope TEXT, reason TEXT,
+    issued_at REAL, issued_by TEXT, state TEXT NOT NULL DEFAULT 'active',
+    revoked_at REAL, revoked_by TEXT, signature TEXT, signer_key TEXT,
+    signer_public_key TEXT, head_hash TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS transport_exclusion_events (
+    exclusion_id TEXT, seq INTEGER, ts REAL, type TEXT, actor TEXT,
+    payload TEXT, prev_hash TEXT, event_hash TEXT,
+    PRIMARY KEY (exclusion_id, seq));
 CREATE TABLE IF NOT EXISTS trust_claims (
     claim_id TEXT PRIMARY KEY, subject_hash TEXT, source_hash TEXT,
     source_community TEXT, kind TEXT, statement TEXT, issued_at REAL,
@@ -1250,6 +1259,130 @@ def review_case_import(conn, lock, case_id, case_fields, events, head,
                      (head or "", case_id))
         conn.commit()
         return ("extended", detail)
+
+
+# ---- defensive exclusion (plan_governance.md M8) ---------------------------
+# TWO different things, kept apart (MODERATION.md §8.1-8.4, §15):
+#   - APPLICATION exclusion: the community's decision about a
+#     participant's participation here (the ban/mute tables);
+#   - TRANSPORT exclusion: THIS OPERATOR's decision about traffic at its
+#     own infrastructure — an operator statement, never a community
+#     decision, and never produced automatically from a ban.
+# The tables are separate on purpose, and the hub exposes no path that
+# converts one into the other.
+
+TRANSPORT_EXCLUSION_MAX = 256
+
+
+def transport_exclusion_issue(conn, lock, exclusion_id, peer_hash, scope,
+                              reason, issued_by, signature="", signer_key="",
+                              signer_public_key=""):
+    """Record an OPERATOR's transport-level exclusion."""
+    with lock:
+        row = conn.execute("SELECT exclusion_id FROM transport_exclusions"
+                           " WHERE exclusion_id=?", (exclusion_id,)).fetchone()
+        if row is not None:
+            return None
+        ts = time.time()
+        conn.execute(
+            "INSERT INTO transport_exclusions (exclusion_id, peer_hash,"
+            " scope, reason, issued_at, issued_by, state, signature,"
+            " signer_key, signer_public_key, head_hash)"
+            " VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, '')",
+            (exclusion_id, peer_hash, scope, reason, ts, issued_by,
+             signature or "", signer_key or "", signer_public_key or ""))
+        payload = json.dumps({"peer": peer_hash, "scope": scope,
+                              "reason": reason}, sort_keys=True)
+        ph = record_event_hash(exclusion_id, 0, ts, "transport.excluded",
+                               issued_by, payload, "")
+        conn.execute(
+            "INSERT INTO transport_exclusion_events (exclusion_id, seq, ts,"
+            " type, actor, payload, prev_hash, event_hash)"
+            " VALUES (?, 0, ?, ?, ?, ?, '', ?)",
+            (exclusion_id, ts, "transport.excluded", issued_by, payload, ph))
+        conn.execute("UPDATE transport_exclusions SET head_hash=? WHERE"
+                     " exclusion_id=?", (ph, exclusion_id))
+        conn.commit()
+    return (0, ph)
+
+
+def transport_exclusion_revoke(conn, lock, exclusion_id, actor, reason=""):
+    """Withdraw an operator's transport exclusion — it is the operator's
+    own decision to undo, and the withdrawal is in its history."""
+    with lock:
+        row = conn.execute("SELECT state FROM transport_exclusions WHERE"
+                           " exclusion_id=?", (exclusion_id,)).fetchone()
+        if row is None or row["state"] != "active":
+            return None
+        ts = time.time()
+        seq = conn.execute("SELECT COUNT(*) c FROM transport_exclusion_events"
+                           " WHERE exclusion_id=?",
+                           (exclusion_id,)).fetchone()["c"]
+        prev = conn.execute("SELECT head_hash FROM transport_exclusions WHERE"
+                            " exclusion_id=?",
+                            (exclusion_id,)).fetchone()["head_hash"]
+        payload = json.dumps({"reason": reason or ""}, sort_keys=True)
+        ph = record_event_hash(exclusion_id, seq, ts, "transport.revoked",
+                               actor, payload, prev or "")
+        conn.execute(
+            "INSERT INTO transport_exclusion_events (exclusion_id, seq, ts,"
+            " type, actor, payload, prev_hash, event_hash)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (exclusion_id, seq, ts, "transport.revoked", actor, payload,
+             prev or "", ph))
+        conn.execute(
+            "UPDATE transport_exclusions SET state='revoked', revoked_at=?,"
+            " revoked_by=?, head_hash=? WHERE exclusion_id=?",
+            (ts, actor, ph, exclusion_id))
+        conn.commit()
+    return (seq, ph)
+
+
+def transport_exclusion_row(conn, lock, exclusion_id):
+    with lock:
+        return conn.execute("SELECT * FROM transport_exclusions WHERE"
+                            " exclusion_id=?", (exclusion_id,)).fetchone()
+
+
+def transport_exclusion_events(conn, lock, exclusion_id):
+    with lock:
+        return conn.execute(
+            "SELECT seq, ts, type, actor, payload, prev_hash, event_hash FROM"
+            " transport_exclusion_events WHERE exclusion_id=? ORDER BY seq",
+            (exclusion_id,)).fetchall()
+
+
+def transport_exclusion_verify(conn, lock, exclusion_id):
+    with lock:
+        rows = transport_exclusion_events(conn, lock, exclusion_id)
+        if not rows:
+            return (True, -1)
+        ok, broken = chain_verify(exclusion_id, rows)
+        if not ok:
+            return (False, broken)
+        head = conn.execute("SELECT head_hash FROM transport_exclusions WHERE"
+                            " exclusion_id=?",
+                            (exclusion_id,)).fetchone()
+        if head is not None and (head["head_hash"] or "") != rows[-1]["event_hash"]:
+            return (False, len(rows))
+    return (True, -1)
+
+
+def transport_exclusion_list(conn, lock, limit, state=None):
+    with lock:
+        if state:
+            return conn.execute(
+                "SELECT * FROM transport_exclusions WHERE state=?"
+                " ORDER BY issued_at DESC LIMIT ?", (state, limit)).fetchall()
+        return conn.execute(
+            "SELECT * FROM transport_exclusions ORDER BY issued_at DESC"
+            " LIMIT ?", (limit,)).fetchall()
+
+
+def transport_exclusion_count(conn, lock):
+    with lock:
+        return conn.execute("SELECT COUNT(*) c FROM transport_exclusions"
+                            " WHERE state='active'").fetchone()["c"]
 
 
 # ---- trust constellations (plan_governance.md M7) ---------------------------

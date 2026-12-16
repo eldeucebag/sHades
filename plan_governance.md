@@ -30,7 +30,7 @@ bump and green CI. A property is only claimed when a receipt exists.
 | M5 | Key lifecycle: rotation, revocation, community-key separation | SECURITY.md §13, Stage 5 | **landed** (v0.36.69) |
 | M6 | Resource-cost budgets (Sybil resistance by cost, not by gate) | SECURITY.md §7.3, §8 | **landed** (v0.36.70) |
 | M7 | Trust constellations (independent sources, trust policies) | MODERATION.md §7, Stage 4 | **landed** (v0.36.71) |
-| M8 | Defensive exclusion (application vs. transport) | MODERATION.md §8-9, SECURITY.md §11 | planned |
+| M8 | Defensive exclusion (application vs. transport) | MODERATION.md §8-9, SECURITY.md §11 | **landed** (v0.36.72) |
 | M9 | Review interface (client UI) + moderation interface | MODERATION.md §11, Stage 2 | planned |
 | M10 | Administrative observatory (console) | MODERATION.md §10 | planned |
 | M11 | Attributed automation in the review flow | MODERATION.md §12, §4.4 | planned |
@@ -299,16 +299,46 @@ document yet (the casebook's signed-import pattern is the template);
 the trust policy is a single document per community, not a
 constellation of policies.
 
-### M8 — Defensive exclusion (planned)
+### M8 — Defensive exclusion (landed, v0.36.72)
 
-Application-level exclusion (a ban) and transport-level exclusion (an
-operator blackholing a peer) are different things and must never be
-converted into each other automatically (MODERATION.md §8.1-8.4, §9,
-§15). The repo currently has application-level bans only.
-Acceptance: a community ban never changes transport state; a peer's
-own transport decisions are never published as community decisions;
-exclusion is scoped, revocable, and attributable; key rotation (M5) is
-offered as the cryptographic alternative to exclusion.
+**What.** APPLICATION exclusion (the community's decision about a
+participant's participation here) and TRANSPORT exclusion (this
+operator's decision about traffic at its own infrastructure) are
+different things, and the hub never converts one into the other
+(MODERATION.md §8.1-8.4, §15). A transport exclusion here is an
+**operator statement**: it says what this operator does, it is labelled
+as one everywhere it is returned (`kind:
+operator.transport_exclusion`, `community_decision: false`), and it
+never springs from a ban. The cryptographic alternative is named
+alongside it — rotating the community key excludes nobody.
+
+**Code surface.** `store.py`: `transport_exclusions` +
+`transport_exclusion_events` — SEPARATE tables from `banned`/`muted`
+on purpose — with the issue/revoke/verify/list functions.
+`sHades.py`: `/api/v1/exclusion/transport` (issue),
+`/api/v1/exclusion/transport/revoke`, `/api/v1/exclusion/transport/list`
+and `/api/v1/exclusion/boundary` — the hub's own statement of the
+boundary, the two counts side by side, and the renewal alternative.
+
+**Acceptance (receipt: `tests/test_exclusion.py`, 30/0).** The boundary
+endpoint names both kinds and states that a ban never becomes a
+blackhole; **a community ban creates NO transport exclusion and leaves
+the transport exclusion list unchanged** (the boundary holds in the
+data, not only in prose); the two counts are tracked separately; a
+transport exclusion is labelled an operator statement everywhere, names
+its issuer, is scoped to a peer and a scope, is signed, and its chain
+verifies; the exclusion carries the renewal alternative; the source, the
+subject-equivalent and an admin may revoke it, the revocation is in its
+history, and the history still verifies; a rewritten exclusion event
+breaks its chain; only an admin issues or revokes; the acts are
+audited.
+
+**Not yet.** Publishing an operator's transport exclusions to other
+communities (the federated blackhole publication of MODERATION.md §9.2)
+has no export path yet — the signed-document pattern of M2/M5 is the
+template; the operator's actual transport-level blackholing lives in
+the RNS/Reticulum node's own configuration, which this hub does not
+manage and must not pretend to.
 
 ### M9 — Review interface (client UI) (planned)
 

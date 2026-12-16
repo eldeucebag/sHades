@@ -155,7 +155,7 @@ FIELD_ATTACHMENTS = LXMF.FIELD_FILE_ATTACHMENTS  # 0x05 — envelope ours (plan 
 
 # P11 version bridge: the server knows its own version. Lockstep with
 # buildozer.spec and kivy_client.APP_VERSION (tests/test_update_meta.py).
-SERVER_VERSION = "0.36.71"
+SERVER_VERSION = "0.36.72"
 
 # ----------------------------------------------------------------------------------
 # Database
@@ -5025,6 +5025,169 @@ def has_trust_perm(user, channel_id, bit):
             if accepted:
                 return True
     return False
+
+
+# ---- defensive exclusion (plan_governance.md M8) ---------------------------
+# APPLICATION exclusion (the community's ban/mute) and TRANSPORT exclusion
+# (this operator's own decision about traffic at its infrastructure) are
+# different things and are never converted into one another
+# (MODERATION.md §8.1-8.4, §15). A transport exclusion here is an
+# OPERATOR statement: it says what THIS operator does, it is not a
+# community decision, and it never springs from a ban.
+
+TRANSPORT_EXCLUSION_FORMAT = "sHades-transport-exclusions-v1"
+
+
+@api_route("/api/v1/exclusion/transport")
+@wrap_json_api
+def api_v1_exclusion_transport(viewer, data, link_id):
+    """Record this OPERATOR's transport-level exclusion of a peer.
+
+    This is an operator statement, not a community decision: it says
+    what this operator does with traffic at its own infrastructure. It
+    is signed, scoped, revocable, and attributable. A community ban
+    never produces one (MODERATION.md §15)."""
+    if not viewer:
+        return {"ok": 0, "error": "authentication required", "code": 401}
+    if not has_role_perm(viewer, PERMS["ADMIN"]):
+        return {"ok": 0, "error": "admin required", "code": 403}
+    if not rate_ok(viewer, "_transport_exclusion", 20, 60):
+        return {"ok": 0, "error": "rate limited", "code": 429}
+    peer = (data.get("peer") or "").strip().lower()
+    if not re.match(r"^[0-9a-f]{32}$", peer):
+        return {"ok": 0, "error": "peer must be a 32-hex hash", "code": 400}
+    scope = (data.get("scope") or "transport").strip()[:32]
+    reason = (data.get("reason") or "").strip()[:200]
+    exclusion_id = secrets.token_hex(16)
+    payload = json.dumps({"peer": peer, "scope": scope, "reason": reason},
+                         sort_keys=True)
+    signature = _community_sign_payload(payload)
+    signer_row = (store.community_key_row(db, db_lock, signature[1])
+                  if signature[1] else None)
+    issued = store.transport_exclusion_issue(
+        db, db_lock, exclusion_id, peer, scope, reason, viewer,
+        signature[0], signature[1],
+        signer_row["public_key"] if signer_row is not None else "")
+    if issued is None:
+        return {"ok": 0, "error": "could not record the exclusion",
+                "code": 409}
+    _audit(viewer, "exclusion.transport", exclusion_id,
+           "peer=%s scope=%s" % (peer[:12], scope[:24]))
+    # the cryptographic alternative to exclusion: this operator can
+    # rotate its community key instead of excluding anyone
+    active = store.community_key_active(db, db_lock)
+    return {"ok": 1, "exclusion_id": exclusion_id, "head": issued[1],
+            "kind": "operator.transport_exclusion",
+            "community_decision": False,
+            "renewal_alternative": {
+                "community_key": active["key_id"] if active is not None
+                else None,
+                "rotate_endpoint": "/api/v1/governance/key/rotate",
+                "note": "rotating the community key excludes no one",
+            }}
+
+
+@api_route("/api/v1/exclusion/transport/revoke")
+@wrap_json_api
+def api_v1_exclusion_transport_revoke(viewer, data, link_id):
+    """Withdraw an operator's transport exclusion."""
+    if not viewer:
+        return {"ok": 0, "error": "authentication required", "code": 401}
+    if not has_role_perm(viewer, PERMS["ADMIN"]):
+        return {"ok": 0, "error": "admin required", "code": 403}
+    exclusion_id = (data.get("exclusion_id") or "").strip().lower()
+    row = store.transport_exclusion_row(db, db_lock, exclusion_id)
+    if row is None:
+        return {"ok": 0, "error": "no such exclusion", "code": 404}
+    if row["state"] != "active":
+        return {"ok": 0, "error": "exclusion is not active", "code": 409}
+    reason = (data.get("reason") or "").strip()[:200]
+    revoked = store.transport_exclusion_revoke(db, db_lock, exclusion_id,
+                                               viewer, reason)
+    if revoked is None:
+        return {"ok": 0, "error": "could not revoke", "code": 409}
+    _audit(viewer, "exclusion.transport.revoke", exclusion_id,
+           "reason=%s" % reason[:60])
+    return {"ok": 1, "exclusion_id": exclusion_id}
+
+
+@api_route("/api/v1/exclusion/transport/list")
+@wrap_json_api
+def api_v1_exclusion_transport_list(viewer, data, link_id):
+    """This operator's transport exclusions — each one labelled as an
+    operator statement, never as a community decision."""
+    if not viewer:
+        return {"ok": 0, "error": "authentication required", "code": 401}
+    rows = store.transport_exclusion_list(db, db_lock, 64)
+    out = []
+    for r in rows:
+        ok, broken = store.transport_exclusion_verify(db, db_lock,
+                                                      r["exclusion_id"])
+        out.append({"exclusion_id": r["exclusion_id"],
+                    "peer": r["peer_hash"],
+                    "scope": r["scope"], "reason": r["reason"],
+                    "issued_at": r["issued_at"], "issued_by": r["issued_by"],
+                    "state": r["state"], "revoked_at": r["revoked_at"],
+                    "signed": bool(r["signature"]),
+                    "signer_key": r["signer_key"],
+                    "kind": "operator.transport_exclusion",
+                    "community_decision": False,
+                    "chain_ok": 1 if ok else 0,
+                    "chain_broken_at": broken})
+    return {"ok": 1, "kind": "operator.transport_exclusion",
+            "community_decision": False, "exclusions": out}
+
+
+@api_route("/api/v1/exclusion/boundary")
+@wrap_json_api
+def api_v1_exclusion_boundary(viewer, data, link_id):
+    """The boundary, stated by the hub itself: what application exclusion
+    is, what transport exclusion is, and that no path converts one into
+    the other. The cryptographic alternative (key rotation) is named
+    alongside it (MODERATION.md §8.3, §9)."""
+    if not viewer:
+        return {"ok": 0, "error": "authentication required", "code": 401}
+    # the community has a key from the start: the renewal alternative is
+    # only real if there is a key to rotate
+    _community_key_ensure("system")
+    active = store.community_key_active(db, db_lock)
+    transitions = store.key_transitions(db, db_lock, GUILD_ID)
+    last_rotation = None
+    for t in reversed(transitions):
+        if t["type"] in ("key.retired", "key.activated", "key.generated"):
+            last_rotation = {"type": t["type"], "ts": t["ts"],
+                             "actor": t["actor"]}
+            break
+    return {
+        "ok": 1,
+        "application_exclusion": {
+            "what": "the community's decision about a participant's"
+                    " participation here",
+            "mechanisms": ["ban", "mute"],
+            "scope": "this community",
+        },
+        "transport_exclusion": {
+            "what": "this operator's decision about traffic at its own"
+                    " infrastructure",
+            "kind": "operator.transport_exclusion",
+            "community_decision": False,
+            "scope": "this operator's infrastructure",
+        },
+        "automatic_conversion": {
+            "community_ban_to_transport_blackhole": False,
+            "note": "no path in the hub converts one into the other",
+        },
+        "cryptographic_alternative": {
+            "community_key": active["key_id"] if active is not None else None,
+            "last_transition": last_rotation,
+            "endpoint": "/api/v1/governance/key/rotate",
+        },
+        "counts": {
+            "application_bans": len(store.list_banned(db, db_lock)),
+            "transport_exclusions": store.transport_exclusion_count(
+                db, db_lock),
+        },
+    }
 
 
 @api_route("/api/v1/trust/claim")
