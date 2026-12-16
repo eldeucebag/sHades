@@ -27,7 +27,7 @@ bump and green CI. A property is only claimed when a receipt exists.
 | M2 | Portable casebooks (export/import, conflict resolution) | MODERATION.md §6 | **landed** (v0.36.66) |
 | M3 | Community charter (structure, publication, revision history) | MODERATION.md §3, Stage 3 | **landed** (v0.36.67) |
 | M4 | Stewardship declarations + delegation certificates | MODERATION.md §4.1-4.4, Stage 3 | **landed** (v0.36.68) |
-| M5 | Key lifecycle: rotation, revocation, community-key separation | SECURITY.md §13, Stage 5 | planned |
+| M5 | Key lifecycle: rotation, revocation, community-key separation | SECURITY.md §13, Stage 5 | **landed** (v0.36.69) |
 | M6 | Resource-cost budgets (Sybil resistance by cost, not by gate) | SECURITY.md §7.3, §8 | planned |
 | M7 | Trust constellations (independent sources, trust policies) | MODERATION.md §7, Stage 4 | planned |
 | M8 | Defensive exclusion (application vs. transport) | MODERATION.md §8-9, SECURITY.md §11 | planned |
@@ -179,16 +179,50 @@ community-wide, so a channel-scoped certificate is currently only
 meaningful for channel-scoped capabilities (message management, site
 edit).
 
-### M5 — Key lifecycle: rotation, revocation, community-key separation (planned)
+### M5 — Key lifecycle: rotation, revocation, community-key separation (landed, v0.36.69)
 
-SECURITY.md §13 asks for rotation, revocation and the separation of
-community keys from individual identity keys. The repo has
-`recovery.py` (a portable passphrase-encrypted identity kit) but no
-rotation or revocation. Acceptance: a community's shared material can be
-rotated and the old material stops being accepted for new membership;
-an individual's compromise does not affect unrelated communities;
-revocation is recorded as a transition event; historical verification is
-preserved where possible.
+**What.** The community has its own signing key (Ed25519), created at
+boot and separate from every participant's identity key. It signs the
+community's records — charter versions, casebooks — and its own
+lifecycle: every generation, retirement, activation and revocation is a
+**signed transition event** in one chain (SECURITY.md §13).
+  - rotation: the OLD key signs the retirement and the activation of the
+    new key, so the chain proves the succession; the old key's public
+    key is kept, so what it signed stays verifiable (historical
+    verification is preserved where possible);
+  - revocation is a signed transition event; the ACTIVE key cannot be
+    revoked in place (rotate first);
+  - a casebook carries the community signature, and an import verifies
+    it — a tampered document is refused, and so is one signed by a key
+    this community knows to be revoked.
+
+**Code surface.** `governance_keys.py` (new): Ed25519 keygen/sign/verify
+and `canonical_event_bytes` — the ONE serialization the chain digest and
+the signature both cover, so a signature can never be detached from the
+event it belongs to. `store.py`: `community_keys`, `key_transitions` +
+the lifecycle functions and `key_transition_verify` (digests AND
+signatures); `charter_versions` gained `signature`/`signer_key`.
+`sHades.py`: `/api/v1/governance/key/status|rotate|revoke`, the boot-time
+genesis, and signing wired into the charter publish/amend and the
+casebook export/import.
+
+**Acceptance (receipt: `tests/test_key_lifecycle.py`, 35/0).** The
+community has an active key and a verifying, signed transition chain;
+the private half lives in the guild's storage with 0600; the key is not
+any participant's identity hash and rotating it changes no member's
+hash; the old key signs its own retirement and the chain proves the
+succession; after a rotation the new key signs new publications; the
+retired key's public key is retained; the active key cannot be revoked
+in place; revocation is a signed event; a tampered signed casebook is
+refused at import, as is one signed by a revoked key; a rewritten
+transition breaks the chain and the break is located; only an admin
+rotates or revokes; the acts are audited.
+
+**Not yet.** The hub's own RNS identity is NOT rotated by this (that
+changes the guild's network addresses and is a separate, disruptive
+operation); delegation certificates carry the community's chain but are
+not themselves signed yet — they are attributable to the delegator's
+identity hash, which the hub records.
 
 ### M6 — Resource-cost budgets (planned)
 

@@ -22,6 +22,8 @@ import hashlib
 
 import RNS
 
+import governance_keys
+
 # Channel kinds: chat, a NomadNet micron "site", or a terminal stream.
 CHANNEL_KINDS = ("chat", "site", "term", "announce", "voice")
 
@@ -101,6 +103,13 @@ CREATE TABLE IF NOT EXISTS review_assessments (
 CREATE TABLE IF NOT EXISTS review_statements (
     case_id TEXT, participant TEXT, body TEXT, ts REAL, event_hash TEXT,
     PRIMARY KEY (case_id, participant));
+CREATE TABLE IF NOT EXISTS community_keys (
+    key_id TEXT PRIMARY KEY, public_key TEXT, state TEXT NOT NULL DEFAULT 'active',
+    created_at REAL, created_by TEXT, state_changed_at REAL, note TEXT);
+CREATE TABLE IF NOT EXISTS key_transitions (
+    community TEXT, seq INTEGER, ts REAL, type TEXT, actor TEXT, payload TEXT,
+    prev_hash TEXT, event_hash TEXT, signature TEXT, signer_key TEXT,
+    PRIMARY KEY (community, seq));
 CREATE TABLE IF NOT EXISTS delegations (
     cert_id TEXT PRIMARY KEY, delegator TEXT, delegate TEXT, scope TEXT,
     bits INTEGER NOT NULL DEFAULT 0, issued_at REAL, expires_at REAL NOT NULL DEFAULT 0,
@@ -120,6 +129,7 @@ CREATE TABLE IF NOT EXISTS charters (
 CREATE TABLE IF NOT EXISTS charter_versions (
     charter_id TEXT, version INTEGER, ts REAL, type TEXT, actor TEXT,
     payload TEXT, prev_hash TEXT, event_hash TEXT,
+    signature TEXT, signer_key TEXT,
     PRIMARY KEY (charter_id, version));
 CREATE TABLE IF NOT EXISTS charter_accepts (
     charter_id TEXT, version INTEGER, member_hash TEXT, ts REAL,
@@ -203,6 +213,8 @@ def migrate_schema(conn):
     # per-session transcripts: the column that existed before sessions
     # is the default session's history
     add_columns("llm_turns", (("sid", "TEXT NOT NULL DEFAULT ''"),))
+    add_columns("charter_versions", (("signature", "TEXT"),
+                                     ("signer_key", "TEXT")))
 
 
 def open_db(path):
@@ -969,12 +981,9 @@ def record_event_hash(scope, seq, ts, etype, actor, payload, prev_hash):
     previous event's digest. A changed event breaks every later digest,
     so a rewritten history is visible. Every portable record in the hub
     (review cases, charters) is built on this one function."""
-    h = hashlib.sha256()
-    for part in (scope, str(seq), repr(ts), etype or "", actor or "",
-                 payload or "", prev_hash or ""):
-        h.update(part.encode("utf-8"))
-        h.update(b"\x1f")
-    return h.hexdigest()
+    return hashlib.sha256(
+        governance_keys.canonical_event_bytes(scope, seq, ts, etype, actor,
+                                              payload, prev_hash)).hexdigest()
 
 
 def chain_verify(scope, rows, seq_key="seq"):
@@ -1223,6 +1232,126 @@ def review_case_import(conn, lock, case_id, case_fields, events, head,
         return ("extended", detail)
 
 
+# ---- the community signing key (plan_governance.md M5) ----------------------
+# One community, one key lifecycle: the transition chain is the record
+# of every key this community has had — generated, retired, revoked —
+# and each event is signed by the key that was active when it happened.
+# A retired key's PUBLIC key is kept, so records it signed stay
+# verifiable for as long as the community keeps the history
+# (SECURITY.md §13: historical verification is preserved where possible).
+
+KEY_STATE_ACTIVE = "active"
+KEY_STATE_RETIRED = "retired"
+KEY_STATE_REVOKED = "revoked"
+
+
+def community_key_insert(conn, lock, key_id, public_key, created_by, note=""):
+    with lock:
+        conn.execute(
+            "INSERT INTO community_keys (key_id, public_key, state,"
+            " created_at, created_by, state_changed_at, note)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (key_id, public_key, KEY_STATE_ACTIVE, time.time(), created_by,
+             time.time(), note or ""))
+        conn.commit()
+
+
+def community_key_row(conn, lock, key_id):
+    with lock:
+        return conn.execute("SELECT * FROM community_keys WHERE key_id=?",
+                            (key_id,)).fetchone()
+
+
+def community_key_active(conn, lock):
+    with lock:
+        return conn.execute(
+            "SELECT * FROM community_keys WHERE state=? ORDER BY created_at"
+            " DESC LIMIT 1", (KEY_STATE_ACTIVE,)).fetchone()
+
+
+def community_key_set_state(conn, lock, key_id, state, note=None):
+    with lock:
+        if note is None:
+            conn.execute(
+                "UPDATE community_keys SET state=?, state_changed_at=?"
+                " WHERE key_id=?", (state, time.time(), key_id))
+        else:
+            conn.execute(
+                "UPDATE community_keys SET state=?, state_changed_at=?,"
+                " note=? WHERE key_id=?", (state, time.time(), note, key_id))
+        conn.commit()
+
+
+def key_transition_prepare(conn, lock, community):
+    """(seq, prev_hash, ts): what the caller needs BEFORE it signs, so
+    the signature covers exactly the bytes the stored event covers."""
+    with lock:
+        row = conn.execute(
+            "SELECT event_hash FROM key_transitions WHERE community=?"
+            " ORDER BY seq DESC LIMIT 1", (community,)).fetchone()
+        seq = conn.execute("SELECT COUNT(*) c FROM key_transitions"
+                           " WHERE community=?", (community,)).fetchone()["c"]
+        prev = row["event_hash"] if row is not None else ""
+        return (seq, prev, time.time())
+
+
+def key_transition_append(conn, lock, community, seq, ts, prev_hash, etype,
+                          actor, payload, signature, signer_key):
+    """Append one signed transition event to the community's key chain.
+
+    The event's digest covers the same bytes its signature covers, so a
+    signature cannot be detached from the event it belongs to."""
+    with lock:
+        prev = prev_hash or ""
+        ph = record_event_hash(community, seq, ts, etype, actor, payload, prev)
+        conn.execute(
+            "INSERT INTO key_transitions (community, seq, ts, type, actor,"
+            " payload, prev_hash, event_hash, signature, signer_key)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (community, seq, ts, etype, actor, payload, prev, ph,
+             signature or "", signer_key or ""))
+        conn.commit()
+    return (seq, ph)
+
+
+def key_transitions(conn, lock, community):
+    with lock:
+        return conn.execute(
+            "SELECT seq, ts, type, actor, payload, prev_hash, event_hash,"
+            " signature, signer_key FROM key_transitions WHERE community=?"
+            " ORDER BY seq", (community,)).fetchall()
+
+
+def key_transition_verify(conn, lock, community):
+    """(ok, broken_seq): the chain's digests AND every event's signature.
+
+    A transition is valid when its digest follows from its predecessor
+    and its signature verifies under the public key named by its
+    signer_key."""
+    with lock:
+        rows = key_transitions(conn, lock, community)
+        if not rows:
+            return (True, -1)
+        ok, broken = chain_verify(community, rows)
+        if not ok:
+            return (False, broken)
+        for r in rows:
+            signer = community_key_row(conn, lock, r["signer_key"])
+            if signer is None:
+                return (False, r["seq"])
+            data = governance_keys.canonical_event_bytes(
+                community, r["seq"], r["ts"], r["type"], r["actor"],
+                r["payload"], r["prev_hash"])
+            try:
+                sig = bytes.fromhex(r["signature"] or "")
+                pub = bytes.fromhex(signer["public_key"])
+            except ValueError:
+                return (False, r["seq"])
+            if not governance_keys.verify(pub, data, sig):
+                return (False, r["seq"])
+    return (True, -1)
+
+
 # ---- delegations and stewardship (plan_governance.md M4) -------------------
 # A delegation is an explicit, revocable certificate: the delegator, the
 # delegate, the scope (a channel, or "*" for the whole community), the
@@ -1416,8 +1545,13 @@ CHARTER_MAX_TEXT = 20000
 CHARTER_MAX_SUMMARY = 500
 
 
-def charter_publish(conn, lock, charter_id, title, text, actor, community=""):
-    """Publish a charter's first version. Returns (version, event_hash)."""
+def charter_publish(conn, lock, charter_id, title, text, actor, community="",
+                    payload=None, signature=None, signer_key=None):
+    """Publish a charter's first version. Returns (version, event_hash).
+
+    The caller may pass the payload it signed (the community key's
+    signature over the version's content) — the signature is stored with
+    the version, so what the community published stays verifiable."""
     with lock:
         row = conn.execute("SELECT charter_id FROM charters WHERE charter_id=?",
                            (charter_id,)).fetchone()
@@ -1429,23 +1563,25 @@ def charter_publish(conn, lock, charter_id, title, text, actor, community=""):
             " VALUES (?, ?, ?, ?, ?, '', 0)",
             (charter_id, title, community or "", actor or "", time.time()))
         version = 0
-        payload = json.dumps({"text": text}, sort_keys=True)
+        if payload is None:
+            payload = json.dumps({"text": text}, sort_keys=True)
         ts = time.time()
         ph = record_event_hash(charter_id, version, ts, "charter.published",
                                actor, payload, "")
         conn.execute(
             "INSERT INTO charter_versions (charter_id, version, ts, type,"
-            " actor, payload, prev_hash, event_hash)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            " actor, payload, prev_hash, event_hash, signature, signer_key)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (charter_id, version, ts, "charter.published", actor, payload,
-             "", ph))
+             "", ph, signature or "", signer_key or ""))
         conn.execute("UPDATE charters SET head_hash=?, version_count=1"
                      " WHERE charter_id=?", (ph, charter_id))
         conn.commit()
     return (version, ph)
 
 
-def charter_append_version(conn, lock, charter_id, etype, actor, payload):
+def charter_append_version(conn, lock, charter_id, etype, actor, payload,
+                           signature=None, signer_key=None):
     """Append one charter version. Returns (version, event_hash), or None
     when the charter does not exist or its chain is full."""
     with lock:
@@ -1462,9 +1598,10 @@ def charter_append_version(conn, lock, charter_id, etype, actor, payload):
                                prev)
         conn.execute(
             "INSERT INTO charter_versions (charter_id, version, ts, type,"
-            " actor, payload, prev_hash, event_hash)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (charter_id, version, ts, etype, actor, payload, prev, ph))
+            " actor, payload, prev_hash, event_hash, signature, signer_key)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (charter_id, version, ts, etype, actor, payload, prev, ph,
+             signature or "", signer_key or ""))
         conn.execute("UPDATE charters SET head_hash=?, version_count=?"
                      " WHERE charter_id=?",
                      (ph, version + 1, charter_id))

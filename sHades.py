@@ -35,6 +35,7 @@ from collections import defaultdict, deque
 
 import RNS
 import LXMF
+import governance_keys
 from RNS.vendor import umsgpack as msgpack
 
 # ----------------------------------------------------------------------------------
@@ -154,7 +155,7 @@ FIELD_ATTACHMENTS = LXMF.FIELD_FILE_ATTACHMENTS  # 0x05 — envelope ours (plan 
 
 # P11 version bridge: the server knows its own version. Lockstep with
 # buildozer.spec and kivy_client.APP_VERSION (tests/test_update_meta.py).
-SERVER_VERSION = "0.36.68"
+SERVER_VERSION = "0.36.69"
 
 # ----------------------------------------------------------------------------------
 # Database
@@ -4402,6 +4403,213 @@ def _delegation_bits(names):
     return (bits, None)
 
 
+# ---- the community signing key (plan_governance.md M5) ----------------------
+# The community's key signs the community's records. It is separate from
+# every participant's identity key, it is rotated and revoked through a
+# signed transition chain, and a retired key's public key is kept so
+# what it signed stays verifiable (SECURITY.md §13).
+
+
+def _community_key_path():
+    return os.path.join(STORAGE or ".", "community_key.bin")
+
+
+def _community_private():
+    """The active key's private half, or None. It lives in the guild's
+    storage with 0600 — the same trust boundary as the hub's own RNS
+    identity file."""
+    try:
+        with open(_community_key_path(), "rb") as fh:
+            return fh.read()
+    except OSError:
+        return None
+
+
+def _community_private_store(priv):
+    path = _community_key_path()
+    with open(path, "wb") as fh:
+        fh.write(priv)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def _community_key_ensure(viewer):
+    """(key_id, private_bytes): the community's active key, creating the
+    first one (self-signed genesis) if the community has none."""
+    row = store.community_key_active(db, db_lock)
+    priv = _community_private()
+    if row is not None:
+        return (row["key_id"], priv)
+    priv, pub = governance_keys.generate_keypair()
+    key_id = governance_keys.new_key_id()
+    store.community_key_insert(db, db_lock, key_id, pub.hex(), viewer,
+                               "initial community key")
+    _community_private_store(priv)
+    payload = json.dumps(
+        {"key_id": key_id, "public_key": pub.hex()}, sort_keys=True)
+    _community_key_transition("key.generated", viewer, payload, priv, key_id)
+    return (key_id, priv)
+
+
+def _community_key_transition(etype, actor, payload, signer_priv, signer_key):
+    """Sign and append one transition event to the community's key chain."""
+    seq, prev, ts = store.key_transition_prepare(db, db_lock, GUILD_ID)
+    data = governance_keys.canonical_event_bytes(GUILD_ID, seq, ts, etype,
+                                                 actor, payload, prev)
+    signature = governance_keys.sign(signer_priv, data)
+    store.key_transition_append(db, db_lock, GUILD_ID, seq, ts, prev, etype,
+                                actor, payload, signature.hex(), signer_key)
+    return seq
+
+
+def _community_sign_payload(payload):
+    """Sign a record's payload with the community's active key.
+    Returns (signature_hex, signer_key_id) — empty when the community has
+    no usable key (the record is then published unsigned, and says so)."""
+    key_id, priv = _community_key_ensure("system")
+    if key_id is None or priv is None:
+        return ("", "")
+    signature = governance_keys.sign(priv, payload.encode("utf-8"))
+    return (signature.hex(), key_id)
+
+
+def _community_sign_document(document):
+    """Sign a published document with the community's active key. Returns
+    (signer_key_id, public_key_hex, signature_hex) or (None, None, None)
+    when the community has no usable key."""
+    key_id, priv = _community_key_ensure("system")
+    if key_id is None or priv is None:
+        return (None, None, None)
+    row = store.community_key_row(db, db_lock, key_id)
+    if row is None:
+        return (None, None, None)
+    signature = governance_keys.sign(
+        priv, governance_keys.canonical_document_bytes(document))
+    return (key_id, row["public_key"], signature.hex())
+
+
+@api_route("/api/v1/governance/key/status")
+@wrap_json_api
+def api_v1_governance_key_status(viewer, data, link_id):
+    """The community's key state: the active key, every key it has had,
+    and the signed transition chain with its verification verdict."""
+    if not viewer:
+        return {"ok": 0, "error": "authentication required", "code": 401}
+    # the community has a key from the start: create the genesis one if
+    # this community has never had a key
+    _community_key_ensure("system")
+    active = store.community_key_active(db, db_lock)
+    rows = store.key_transitions(db, db_lock, GUILD_ID)
+    ok, broken = store.key_transition_verify(db, db_lock, GUILD_ID)
+    all_keys = [dict(r) for r in _community_keys_all()]
+    return {
+        "ok": 1,
+        "community": GUILD_ID,
+        "active_key": active["key_id"] if active is not None else None,
+        "active_public_key": active["public_key"] if active is not None else None,
+        "keys": all_keys,
+        "transitions": [{"seq": t["seq"], "ts": t["ts"], "type": t["type"],
+                         "actor": t["actor"], "payload": t["payload"],
+                         "hash": t["event_hash"], "signer_key": t["signer_key"],
+                         "signed": bool(t["signature"])} for t in rows],
+        "chain_ok": 1 if ok else 0,
+        "chain_broken_at": broken,
+    }
+
+
+def _community_keys_all():
+    """Every key the community has had, with its state."""
+    with db_lock:
+        return db.execute(
+            "SELECT key_id, public_key, state, created_at, created_by,"
+            " state_changed_at, note FROM community_keys"
+            " ORDER BY created_at").fetchall()
+
+
+@api_route("/api/v1/governance/key/rotate")
+@wrap_json_api
+def api_v1_governance_key_rotate(viewer, data, link_id):
+    """Rotate the community's key.
+
+    The OLD key signs the retirement and the activation of the new key,
+    so the transition chain proves the succession; the old key's public
+    key is kept, so what it signed stays verifiable (SECURITY.md §13:
+    historical verification is preserved where possible)."""
+    if not viewer:
+        return {"ok": 0, "error": "authentication required", "code": 401}
+    if not has_role_perm(viewer, PERMS["ADMIN"]):
+        return {"ok": 0, "error": "admin required", "code": 403}
+    if not rate_ok(viewer, "_key_rotate", 5, 60):
+        return {"ok": 0, "error": "rate limited", "code": 429}
+    old = store.community_key_active(db, db_lock)
+    old_priv = _community_private()
+    if old is not None and old_priv is None:
+        return {"ok": 0, "error": "the active key's private half is gone",
+                "code": 409}
+    priv, pub = governance_keys.generate_keypair()
+    new_id = governance_keys.new_key_id()
+    note = (data.get("note") or "").strip()[:200]
+    store.community_key_insert(db, db_lock, new_id, pub.hex(), viewer,
+                               note or "rotated in")
+    payload = json.dumps({"key_id": new_id, "public_key": pub.hex(),
+                          "note": note}, sort_keys=True)
+    if old is None:
+        _community_key_transition("key.generated", viewer, payload, priv,
+                                  new_id)
+    else:
+        retire = json.dumps({"key_id": old["key_id"], "new_key": new_id},
+                            sort_keys=True)
+        _community_key_transition("key.retired", viewer, retire, old_priv,
+                                  old["key_id"])
+        _community_key_transition("key.activated", viewer, payload, old_priv,
+                                  old["key_id"])
+        store.community_key_set_state(db, db_lock, old["key_id"],
+                                      store.KEY_STATE_RETIRED,
+                                      "rotated out")
+    _community_private_store(priv)
+    _audit(viewer, "governance.key.rotate", new_id,
+           "previous=%s" % (old["key_id"] if old is not None else "-"))
+    return {"ok": 1, "key_id": new_id, "public_key": pub.hex(),
+            "previous_key": old["key_id"] if old is not None else None}
+
+
+@api_route("/api/v1/governance/key/revoke")
+@wrap_json_api
+def api_v1_governance_key_revoke(viewer, data, link_id):
+    """Revoke a key — a compromised or retired one. The revocation is a
+    signed transition event, so the history shows when and why a key
+    stopped being trusted. The ACTIVE key cannot be revoked: rotate
+    first, then revoke the old one."""
+    if not viewer:
+        return {"ok": 0, "error": "authentication required", "code": 401}
+    if not has_role_perm(viewer, PERMS["ADMIN"]):
+        return {"ok": 0, "error": "admin required", "code": 403}
+    if not rate_ok(viewer, "_key_revoke", 10, 60):
+        return {"ok": 0, "error": "rate limited", "code": 429}
+    key_id = (data.get("key_id") or "").strip().lower()
+    row = store.community_key_row(db, db_lock, key_id)
+    if row is None:
+        return {"ok": 0, "error": "no such key", "code": 404}
+    active = store.community_key_active(db, db_lock)
+    if active is not None and active["key_id"] == key_id:
+        return {"ok": 0, "error": "rotate first: the active key cannot be"
+                " revoked in place", "code": 409}
+    reason = (data.get("reason") or "").strip()[:200]
+    active_priv = _community_private()
+    if active is None or active_priv is None:
+        return {"ok": 0, "error": "no usable active key to sign with",
+                "code": 409}
+    payload = json.dumps({"key_id": key_id, "reason": reason}, sort_keys=True)
+    _community_key_transition("key.revoked", viewer, payload, active_priv,
+                              active["key_id"])
+    store.community_key_set_state(db, db_lock, key_id,
+                                  store.KEY_STATE_REVOKED, reason or "revoked")
+    _audit(viewer, "governance.key.revoke", key_id, "reason=%s" % reason[:60])
+    return {"ok": 1, "key_id": key_id}
+
+
 @api_route("/api/v1/delegation/issue")
 @wrap_json_api
 def api_v1_delegation_issue(viewer, data, link_id):
@@ -4572,8 +4780,11 @@ def api_v1_charter_publish(viewer, data, link_id):
     if not text or len(text) > CHARTER_MAX_TEXT:
         return {"ok": 0, "error": "bad text", "code": 400}
     charter_id = secrets.token_hex(16)
+    payload = json.dumps({"text": text}, sort_keys=True)
+    signature = _community_sign_payload(payload)
     published = store.charter_publish(db, db_lock, charter_id, title, text,
-                                      viewer, GUILD_ID)
+                                      viewer, GUILD_ID, payload,
+                                      signature[0], signature[1])
     if published is None:
         return {"ok": 0, "error": "could not publish", "code": 409}
     version, head = published
@@ -4603,8 +4814,10 @@ def api_v1_charter_amend(viewer, data, link_id):
     if not text or len(text) > CHARTER_MAX_TEXT:
         return {"ok": 0, "error": "bad text", "code": 400}
     payload = json.dumps({"text": text, "summary": summary}, sort_keys=True)
+    signature = _community_sign_payload(payload)
     added = store.charter_append_version(db, db_lock, charter_id,
-                                         "charter.amended", viewer, payload)
+                                         "charter.amended", viewer, payload,
+                                         signature[0], signature[1])
     if added is None:
         return {"ok": 0, "error": "charter is full", "code": 429}
     version, head = added
@@ -4915,7 +5128,7 @@ def _casebook_document(viewer, row, events):
     chain verbatim, and the head that identifies it. `signature` is
     reserved for M5 (signed publication); until then the chain's head
     digest is what identifies the document."""
-    return {
+    doc = {
         "format": CASEBOOK_FORMAT,
         "case": {
             "case_id": row["case_id"],
@@ -4935,7 +5148,16 @@ def _casebook_document(viewer, row, events):
         "publisher": viewer,
         "published_at": now(),
         "signature": "",
+        "signer_key": "",
+        "signer_public_key": "",
     }
+    # the community signs the document (the signature covers the document
+    # without the signature fields themselves)
+    signer_key, signer_pub, signature = _community_sign_document(doc)
+    doc["signer_key"] = signer_key or ""
+    doc["signer_public_key"] = signer_pub or ""
+    doc["signature"] = signature or ""
+    return doc
 
 
 @api_route("/api/v1/review/casebook/export")
@@ -4981,6 +5203,27 @@ def api_v1_review_casebook_import(viewer, data, link_id):
         return {"ok": 0, "error": "casebook too large", "code": 413}
     if len(json.dumps(doc)) > CASEBOOK_MAX_BYTES:
         return {"ok": 0, "error": "casebook too large", "code": 413}
+    signature = str(doc.get("signature") or "")
+    signer_key = str(doc.get("signer_key") or "")
+    signer_pub = str(doc.get("signer_public_key") or "")
+    if signature:
+        if not signer_pub:
+            return {"ok": 0, "error": "signed casebook without a public key",
+                    "code": 400}
+        try:
+            sig_bytes = bytes.fromhex(signature)
+            pub_bytes = bytes.fromhex(signer_pub)
+        except ValueError:
+            return {"ok": 0, "error": "bad signature encoding", "code": 400}
+        if not governance_keys.verify(
+                pub_bytes,
+                governance_keys.canonical_document_bytes(doc), sig_bytes):
+            return {"ok": 0, "error": "casebook signature does not verify",
+                    "code": 400}
+        known = store.community_key_row(db, db_lock, signer_key)
+        if known is not None and known["state"] == store.KEY_STATE_REVOKED:
+            return {"ok": 0, "error": "casebook is signed by a revoked key",
+                    "code": 400}
     case_fields = doc.get("case") if isinstance(doc.get("case"), dict) else {}
     case_id = (case_fields.get("case_id") or "").strip().lower()
     if not re.match(r"^[0-9a-f]{32}$", case_id):
@@ -7567,6 +7810,14 @@ def run(argv=None):
     delivery_hash = hexstr(guild_delivery.hash)
     prop_hash     = hexstr(router.propagation_destination.hash)
     store.save_guild(db, db_lock, GUILD_ID, GUILD_NAME, node_hash, delivery_hash, prop_hash)
+    # the community's signing key exists from boot: the community's
+    # records (charters, casebooks, delegation certificates) are signed
+    # with it, and its lifecycle is a signed transition chain
+    try:
+        _community_key_ensure("system")
+    except Exception as e:
+        RNS.log("community key: could not create the genesis key: %s" % e,
+                RNS.LOG_ERROR)
 
     info = {"name": GUILD_NAME, "node_hash": node_hash,
             "delivery_hash": delivery_hash, "prop_hash": prop_hash,

@@ -28,6 +28,7 @@ import tempfile
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import sHades  # noqa: E402
 import RNS      # noqa: E402
+import governance_keys  # noqa: E402
 
 PASS, FAIL = [], []
 
@@ -81,6 +82,17 @@ def call(path, data=None, ident=None, anon=False):
     raw = sHades.API_ROUTES[path]("/api/v1/x", payload, "req-1", "L1",
                                   ident, sHades.now())
     return sHades.json.loads(raw.decode("utf-8"))
+
+
+def resign(doc):
+    """Re-sign a modified casebook with the community key (the bench has
+    the guild's storage). A signed casebook cannot be edited and keep
+    its signature — that is the point — so a bench document that is
+    deliberately altered must be signed again."""
+    priv = open(os.path.join(base, "community_key.bin"), "rb").read()
+    doc["signature"] = governance_keys.sign(
+        priv, governance_keys.canonical_document_bytes(doc)).hex()
+    return doc
 
 
 def audit_rows(action):
@@ -161,6 +173,7 @@ check("re-importing the same record is idempotent",
 prefix = copy.deepcopy(doc)
 prefix["events"] = prefix["events"][:2]
 prefix["head"] = prefix["events"][-1]["event_hash"]
+resign(prefix)
 sHades.db.execute("DELETE FROM review_events WHERE case_id=?", (case,))
 sHades.db.execute("DELETE FROM review_cases WHERE case_id=?", (case,))
 sHades.db.commit()
@@ -185,6 +198,7 @@ forked["events"][1]["event_hash"] = sHades.store.review_event_hash(
     forked["events"][1]["actor"], forked["events"][1]["payload"],
     forked["events"][1]["prev_hash"])
 forked["head"] = forked["events"][-1]["event_hash"]
+resign(forked)
 before_head = sHades.store.review_case_head(sHades.db, sHades.db_lock, case)
 before_n = len(sHades.store.review_case_events(sHades.db, sHades.db_lock,
                                                case, 100))
