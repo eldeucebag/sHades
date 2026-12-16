@@ -31,7 +31,7 @@ bump and green CI. A property is only claimed when a receipt exists.
 | M6 | Resource-cost budgets (Sybil resistance by cost, not by gate) | SECURITY.md §7.3, §8 | **landed** (v0.36.70) |
 | M7 | Trust constellations (independent sources, trust policies) | MODERATION.md §7, Stage 4 | **landed** (v0.36.71) |
 | M8 | Defensive exclusion (application vs. transport) | MODERATION.md §8-9, SECURITY.md §11 | **landed** (v0.36.72) |
-| M9 | Review interface (client UI) + moderation interface | MODERATION.md §11, Stage 2 | planned |
+| M9 | Review interface (client UI) + moderation interface | MODERATION.md §11, Stage 2 | **landed** (v0.36.73) |
 | M10 | Administrative observatory (console) | MODERATION.md §10 | planned |
 | M11 | Attributed automation in the review flow | MODERATION.md §12, §4.4 | planned |
 
@@ -340,13 +340,38 @@ template; the operator's actual transport-level blackholing lives in
 the RNS/Reticulum node's own configuration, which this hub does not
 manage and must not pretend to.
 
-### M9 — Review interface (client UI) (planned)
+### M9 — Review interface (client UI) (landed, v0.36.73)
 
-The client surface for M1-M3: a case list, the case view (evidence,
-assessments, statements, chain), and the actions. Acceptance: the
-client never shows a case the viewer may not read; the UI is a
-projection of the record, not a second copy of the truth; the client
-CI import law holds (optional imports stay optional).
+**What.** The client surface for the review records: the cases this
+viewer may read, the case itself (evidence, assessments, statements,
+the chain's verdict), and the actions they may take. Two laws:
+  - the client NEVER shows a case the hub did not hand it — the hub
+    decides who may read what, and a refused case is not displayed;
+  - the panel is a PROJECTION of the record, not a second copy of the
+    truth: every action re-reads the case from the hub, and the panel
+    renders what came back.
+
+**Code surface.** `guild_api.py`: the review methods (list, get,
+create, evidence, assessment, statement, close, casebook export/import).
+`app_governance.py` (new): `GovernancePanelMixin` — the state, the
+actions, and the panel (case list + detail + actions). Kivy stays
+optional: the module imports cleanly without it (the client's import
+law) and the panel is built only when a display exists.
+`kivy_client.py`: the mixin is wired into the app (init + teardown).
+
+**Acceptance (receipt: `tests/test_governance_panel.py`, 24/0).** The
+client holds exactly the hub's case list and empties when the hub's
+list does; a refused case is not displayed and the refusal is shown to
+the user; every action (evidence, assessment, statement, close) re-reads
+the case from the hub afterwards; an unknown verdict or outcome never
+reaches the hub; with no case open the actions refuse locally and
+nothing is sent; the module imports without a display; the panel builds
+under a display, renders the hub's cases and the open case, and shows
+no case after a refusal; teardown drops the cached record.
+
+**Not yet.** The panel is not yet mounted in the client's channel view
+(it is built and driven by the app's own UI); the moderation interface
+of MODERATION.md §11 (the operator's view) belongs to M10.
 
 ### M10 — Administrative observatory (planned)
 

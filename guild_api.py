@@ -278,6 +278,55 @@ class GuildAPI:
         return self._request_json("/api/v1/voice/stop",
                                   {"channel": channel, "viewer": viewer})
 
+    # ---- review records (plan_governance.md M1-M2, M9) -------------------
+
+    def review_case_list(self):
+        """The cases this viewer may read. The hub decides that set."""
+        return self._request_json("/api/v1/review/case/list", {})
+
+    def review_case_get(self, case_id):
+        """One case: evidence, assessments, statements, the chain."""
+        return self._request_json("/api/v1/review/case/get",
+                                  {"case_id": case_id})
+
+    def review_case_create(self, title, summary="", subject=""):
+        """Open a review case."""
+        return self._request_json("/api/v1/review/case/create",
+                                  {"title": title, "summary": summary,
+                                   "subject": subject})
+
+    def review_evidence_add(self, case_id, body, kind="statement"):
+        """Attach evidence to a case."""
+        return self._request_json("/api/v1/review/evidence/add",
+                                  {"case_id": case_id, "body": body,
+                                   "kind": kind})
+
+    def review_assessment_add(self, case_id, verdict, rationale=""):
+        """Record this reviewer's assessment (moderators only)."""
+        return self._request_json("/api/v1/review/assessment/add",
+                                  {"case_id": case_id, "verdict": verdict,
+                                   "rationale": rationale})
+
+    def review_statement_add(self, case_id, body):
+        """The participant's response."""
+        return self._request_json("/api/v1/review/statement/add",
+                                  {"case_id": case_id, "body": body})
+
+    def review_case_close(self, case_id, outcome):
+        """Close a case with its outcome (moderators only)."""
+        return self._request_json("/api/v1/review/case/close",
+                                  {"case_id": case_id, "outcome": outcome})
+
+    def review_casebook_export(self, case_id):
+        """Export a case as a portable casebook."""
+        return self._request_json("/api/v1/review/casebook/export",
+                                  {"case_id": case_id})
+
+    def review_casebook_import(self, casebook):
+        """Import a casebook from another community."""
+        return self._request_json("/api/v1/review/casebook/import",
+                                  {"casebook": casebook})
+
     def voice_rooms(self):
         """Roster counts per voice channel, for the rail."""
         return self._request_json("/api/v1/voice/rooms", {})
