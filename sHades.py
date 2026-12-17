@@ -155,7 +155,7 @@ FIELD_ATTACHMENTS = LXMF.FIELD_FILE_ATTACHMENTS  # 0x05 — envelope ours (plan 
 
 # P11 version bridge: the server knows its own version. Lockstep with
 # buildozer.spec and kivy_client.APP_VERSION (tests/test_update_meta.py).
-SERVER_VERSION = "0.36.74"
+SERVER_VERSION = "0.36.75"
 
 # ----------------------------------------------------------------------------------
 # Database
@@ -5523,6 +5523,103 @@ def api_v1_governance_budget(viewer, data, link_id):
     return {"ok": 1, "identity": who, "buckets": buckets}
 
 
+# ---- attributed automation (plan_governance.md M11) ------------------------
+# Automation may ASSIST a review; it never decides one. A request that
+# presents a signed grant IS an automation's action: it may contribute
+# a suggestion, but every place a HUMAN decision is recorded refuses it
+# (MODERATION.md §12, §4.4; SECURITY.md §16 Automation).
+
+AUTOMATION_PAGE = "review"
+AUTOMATION_SUGGEST_CAPABILITY = "review_suggest"
+
+
+def _automation_grant(viewer, data, capability=AUTOMATION_SUGGEST_CAPABILITY):
+    """The grant an automation is acting under, or None.
+
+    The grant is the hub's own signed token (applet_grants): it binds a
+    capability to a page and a viewer. Its fingerprint is recorded with
+    the action, so the record names the automation AND the authority it
+    acted under."""
+    token = (data.get("grant") or "").strip()
+    if not token:
+        return None
+    page = (data.get("page") or AUTOMATION_PAGE).strip()
+    try:
+        secret = applet_grants.ensure_secret(_cfg_get, _cfg_set)
+        key = applet_grants.public_key(secret)
+        ok, caps, reason = applet_grants.verify_grant(
+            key, token, page, viewer, capability)
+    except Exception as e:
+        return {"ok": 0, "error": "grant could not be verified: %s" % (e,),
+                "code": 403}
+    if not ok:
+        return {"ok": 0, "error": "grant refused: %s" % (reason or "invalid"),
+                "code": 403}
+    return {"ok": 1, "capability": capability, "page": page,
+            "grant_fingerprint": applet_grants.public_key(secret)[:16],
+            "capabilities": list(caps or [])}
+
+
+def _refuse_automation(viewer, data, decision):
+    """Refuse an automation where a human decision is recorded."""
+    grant = _automation_grant(viewer, data)
+    if grant is None:
+        return None
+    return {"ok": 0,
+            "error": "an automation may not %s: a human decides that"
+                     % decision,
+            "code": 403, "automation": True}
+
+
+@api_route("/api/v1/review/suggestion/add")
+@wrap_json_api
+def api_v1_review_suggestion_add(viewer, data, link_id):
+    """An automation contributes a suggestion to a case.
+
+    The suggestion names the automation and the grant it acted under,
+    and it is stored apart from the assessments: it is an input to a
+    human review, never a verdict (MODERATION.md §12)."""
+    if not viewer:
+        return {"ok": 0, "error": "authentication required", "code": 401}
+    grant = _automation_grant(viewer, data)
+    if grant is None:
+        return {"ok": 0, "error": "a suggestion requires a valid grant",
+                "code": 403}
+    if grant.get("ok") != 1:
+        return grant          # the grant was refused: say why
+    case_id = (data.get("case_id") or "").strip().lower()
+    row = _review_case_row(case_id)
+    if row is None:
+        return {"ok": 0, "error": "no such case", "code": 404}
+    if not _review_is_party(viewer, row):
+        return {"ok": 0, "error": "not a party to this case", "code": 403}
+    if row["status"] != "open":
+        return {"ok": 0, "error": "case is closed", "code": 409}
+    kind = (data.get("kind") or "observation").strip()[:32]
+    body = (data.get("body") or "").strip()
+    if not body or len(body) > REVIEW_MAX_BODY:
+        return {"ok": 0, "error": "bad body", "code": 400}
+    if store.review_suggestion_count(db, db_lock, case_id) >= \
+            store.REVIEW_MAX_SUGGESTIONS:
+        return {"ok": 0, "error": "too many suggestions", "code": 429}
+    suggestion_id = secrets.token_hex(16)
+    added = store.review_suggestion_add(
+        db, db_lock, suggestion_id, case_id, viewer,
+        (data.get("automation_name") or "automation").strip()[:64],
+        grant["grant_fingerprint"], grant["capability"], kind, body)
+    if added is None:
+        return {"ok": 0, "error": "could not record the suggestion",
+                "code": 409}
+    store.automation_action_record(
+        db, db_lock, suggestion_id, viewer, grant["grant_fingerprint"],
+        grant["capability"], "review.suggestion", case_id, kind)
+    _audit(viewer, "review.suggestion.add", suggestion_id,
+           "case=%s kind=%s grant=%s" % (case_id[:12], kind[:24],
+                                         grant["grant_fingerprint"][:12]))
+    return {"ok": 1, "suggestion_id": suggestion_id, "case_id": case_id,
+            "head": added[1]}
+
+
 @api_route("/api/v1/review/case/create")
 @wrap_json_api
 def api_v1_review_case_create(viewer, data, link_id):
@@ -5530,6 +5627,9 @@ def api_v1_review_case_create(viewer, data, link_id):
     its parties and the moderators; the history is a hash chain."""
     if not viewer:
         return {"ok": 0, "error": "authentication required", "code": 401}
+    refusal = _refuse_automation(viewer, data, "open a case")
+    if refusal is not None:
+        return refusal
     title = (data.get("title") or "").strip()
     summary = (data.get("summary") or "").strip()
     subject = (data.get("subject") or "").strip().lower()
@@ -5601,6 +5701,16 @@ def api_v1_review_case_get(viewer, data, link_id):
                          "rationale": a["rationale"], "ts": a["ts"]}
                         for a in store.review_case_assessments(db, db_lock,
                                                               case_id)],
+        # automation's suggestions are an INPUT to the review, kept
+        # apart from the human assessments (MODERATION.md §12)
+        "suggestions": [{"suggestion_id": s["suggestion_id"],
+                         "automation": s["automation_hash"],
+                         "automation_name": s["automation_name"],
+                         "grant": s["grant_fingerprint"],
+                         "capability": s["capability"], "kind": s["kind"],
+                         "body": s["body"], "ts": s["created_at"]}
+                        for s in store.review_suggestions_for(
+                            db, db_lock, case_id, store.REVIEW_MAX_SUGGESTIONS)],
         "statements": [{"participant": s["participant"], "body": s["body"],
                         "ts": s["ts"]}
                        for s in store.review_case_statements(db, db_lock,
@@ -5651,6 +5761,9 @@ def api_v1_review_assessment_add(viewer, data, link_id):
     remain in the history."""
     if not viewer:
         return {"ok": 0, "error": "authentication required", "code": 401}
+    refusal = _refuse_automation(viewer, data, "assess a case")
+    if refusal is not None:
+        return refusal
     if not is_moderator(viewer):
         return {"ok": 0, "error": "moderator required", "code": 403}
     if not rate_ok(viewer, "_review_assess", 120, 60):
@@ -5708,6 +5821,9 @@ def api_v1_review_case_close(viewer, data, link_id):
     other, and the record stays readable to its parties afterwards."""
     if not viewer:
         return {"ok": 0, "error": "authentication required", "code": 401}
+    refusal = _refuse_automation(viewer, data, "close a case")
+    if refusal is not None:
+        return refusal
     if not is_moderator(viewer):
         return {"ok": 0, "error": "moderator required", "code": 403}
     case_id = (data.get("case_id") or "").strip().lower()

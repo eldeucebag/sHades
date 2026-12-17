@@ -33,7 +33,7 @@ bump and green CI. A property is only claimed when a receipt exists.
 | M8 | Defensive exclusion (application vs. transport) | MODERATION.md §8-9, SECURITY.md §11 | **landed** (v0.36.72) |
 | M9 | Review interface (client UI) + moderation interface | MODERATION.md §11, Stage 2 | **landed** (v0.36.73) |
 | M10 | Administrative observatory (console) | MODERATION.md §10 | **landed** (v0.36.74) |
-| M11 | Attributed automation in the review flow | MODERATION.md §12, §4.4 | planned |
+| M11 | Attributed automation in the review flow | MODERATION.md §12, §4.4 | **landed** (v0.36.75) |
 
 The ordering is deliberate: **primitives before products**. M1's
 hash-chained record is the substrate for M2 (casebooks), M3 (charter
@@ -403,15 +403,42 @@ belongs with it); the console has no write actions at all, so the
 "every write it performs is audited" clause is currently satisfied
 vacuously — any future action must carry that law explicitly.
 
-### M11 — Attributed automation in the review flow (planned)
+### M11 — Attributed automation in the review flow (landed, v0.36.75)
 
-Automation may assist a review — triage, similarity detection, record
-summarisation — but its output is an *input to a human*, never a
-verdict (MODERATION.md §12, §4.4; SECURITY.md §16 Automation).
-Acceptance: every automated contribution names its automation and the
-grant it acted under; automated output cannot close a case or set a
-verdict; the human's assessment is stored separately from the
-automation's suggestion.
+**What.** Automation may ASSIST a review; it never decides one. The
+mechanism is the hub's own signed grant: a request that presents a
+grant IS an automation's action, it may contribute a SUGGESTION, and
+every place a HUMAN decision is recorded refuses it — opening a case,
+setting a verdict, closing a case. A suggestion names both the
+automation and the grant it acted under, and it lives in its own table
+(`review_suggestions`) — never in the assessments table — so it can
+never be mistaken for a verdict; the human's assessment is stored
+separately, with the human as its reviewer.
+
+**Code surface.** `applet_grants.py`: the `review_suggest` capability
+(the registry refuses any unregistered capability). `store.py`:
+`review_suggestions` + `review_suggestion_events` + `automation_actions`
+(the attribution log). `sHades.py`: `_automation_grant` (verifies the
+grant against the hub's signing key, bound to a page and a viewer),
+`_refuse_automation` (the human-decision gate),
+`/api/v1/review/suggestion/add`; the case view now lists
+`suggestions` separately from `assessments`.
+
+**Acceptance (receipt: `tests/test_automation.py`, 17/0).** A suggestion
+without a grant is refused, a forged grant is refused, and a grant
+issued to another viewer is refused; under a valid grant an automation
+contributes a suggestion that names its automation, names the grant it
+acted under, and carries no verdict; the automated action is recorded
+in the attribution log with its grant; **an automation cannot set a
+verdict, close a case, or open a case** — each refused with
+`automation: true`; the human's assessment and the automation's
+suggestion are stored apart; the suggestion is audited.
+
+**Not yet.** The applet-side SDK does not yet offer a suggestion call,
+so an automation reaches the endpoint by hand; the attribution log is
+per-target rather than per-case-view (the observatory does not yet
+show it); a suggestion cannot be withdrawn by the automation that made
+it.
 
 ## Change discipline
 

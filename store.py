@@ -103,6 +103,19 @@ CREATE TABLE IF NOT EXISTS review_assessments (
 CREATE TABLE IF NOT EXISTS review_statements (
     case_id TEXT, participant TEXT, body TEXT, ts REAL, event_hash TEXT,
     PRIMARY KEY (case_id, participant));
+CREATE TABLE IF NOT EXISTS review_suggestions (
+    suggestion_id TEXT PRIMARY KEY, case_id TEXT, automation_hash TEXT,
+    automation_name TEXT, grant_fingerprint TEXT, capability TEXT, kind TEXT,
+    body TEXT, created_at REAL, state TEXT NOT NULL DEFAULT 'active',
+    head_hash TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS review_suggestion_events (
+    suggestion_id TEXT, seq INTEGER, ts REAL, type TEXT, actor TEXT,
+    payload TEXT, prev_hash TEXT, event_hash TEXT,
+    PRIMARY KEY (suggestion_id, seq));
+CREATE TABLE IF NOT EXISTS automation_actions (
+    action_id TEXT PRIMARY KEY, ts REAL, automation_hash TEXT,
+    grant_fingerprint TEXT, capability TEXT, kind TEXT, target TEXT,
+    detail TEXT);
 CREATE TABLE IF NOT EXISTS transport_exclusions (
     exclusion_id TEXT PRIMARY KEY, peer_hash TEXT, scope TEXT, reason TEXT,
     issued_at REAL, issued_by TEXT, state TEXT NOT NULL DEFAULT 'active',
@@ -1259,6 +1272,87 @@ def review_case_import(conn, lock, case_id, case_fields, events, head,
                      (head or "", case_id))
         conn.commit()
         return ("extended", detail)
+
+
+# ---- attributed automation (plan_governance.md M11) ------------------------
+# Automation may ASSIST a review; it never decides one. Its suggestions
+# live in their own table — never in the assessments table — and every
+# automated action is recorded with the automation's identity and the
+# grant it acted under (MODERATION.md §12, §4.4; SECURITY.md §16).
+
+REVIEW_MAX_SUGGESTIONS = 64
+
+
+def review_suggestion_add(conn, lock, suggestion_id, case_id, automation_hash,
+                          automation_name, grant_fingerprint, capability,
+                          kind, body):
+    """Record one automation's suggestion. It is an INPUT to a human
+    review, never a verdict: it lives apart from the assessments."""
+    with lock:
+        row = conn.execute("SELECT suggestion_id FROM review_suggestions"
+                           " WHERE suggestion_id=?", (suggestion_id,)).fetchone()
+        if row is not None:
+            return None
+        ts = time.time()
+        conn.execute(
+            "INSERT INTO review_suggestions (suggestion_id, case_id,"
+            " automation_hash, automation_name, grant_fingerprint, capability,"
+            " kind, body, created_at, state, head_hash)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', '')",
+            (suggestion_id, case_id, automation_hash, automation_name,
+             grant_fingerprint, capability, kind, body, ts))
+        payload = json.dumps({"case": case_id, "kind": kind,
+                              "capability": capability,
+                              "grant": grant_fingerprint}, sort_keys=True)
+        ph = record_event_hash(suggestion_id, 0, ts, "suggestion.added",
+                               automation_hash, payload, "")
+        conn.execute(
+            "INSERT INTO review_suggestion_events (suggestion_id, seq, ts,"
+            " type, actor, payload, prev_hash, event_hash)"
+            " VALUES (?, 0, ?, ?, ?, ?, '', ?)",
+            (suggestion_id, ts, "suggestion.added", automation_hash, payload,
+             ph))
+        conn.execute("UPDATE review_suggestions SET head_hash=? WHERE"
+                     " suggestion_id=?", (ph, suggestion_id))
+        conn.commit()
+    return (0, ph)
+
+
+def review_suggestions_for(conn, lock, case_id, limit):
+    with lock:
+        return conn.execute(
+            "SELECT * FROM review_suggestions WHERE case_id=? AND"
+            " state='active' ORDER BY created_at LIMIT ?",
+            (case_id, limit)).fetchall()
+
+
+def review_suggestion_count(conn, lock, case_id):
+    with lock:
+        return conn.execute("SELECT COUNT(*) c FROM review_suggestions"
+                            " WHERE case_id=? AND state='active'",
+                            (case_id,)).fetchone()["c"]
+
+
+def automation_action_record(conn, lock, action_id, automation_hash,
+                             grant_fingerprint, capability, kind, target,
+                             detail=""):
+    """The attribution log: what the automation did, under which grant."""
+    with lock:
+        conn.execute(
+            "INSERT OR REPLACE INTO automation_actions (action_id, ts,"
+            " automation_hash, grant_fingerprint, capability, kind, target,"
+            " detail) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (action_id, time.time(), automation_hash, grant_fingerprint,
+             capability, kind, target or "", (detail or "")[:400]))
+        conn.commit()
+
+
+def automation_actions_for(conn, lock, case_id, limit):
+    with lock:
+        return conn.execute(
+            "SELECT ts, automation_hash, grant_fingerprint, capability, kind,"
+            " target FROM automation_actions WHERE target=? ORDER BY ts"
+            " LIMIT ?", (case_id, limit)).fetchall()
 
 
 # ---- defensive exclusion (plan_governance.md M8) ---------------------------

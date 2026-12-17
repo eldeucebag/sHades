@@ -44,8 +44,13 @@ SEED_KEY = "applet_signing_key"   # server_config key: Ed25519 private seed hex
 # signing time so the wire format can never carry an unregistered
 # permission. "wasi" covers the whole wasi_snapshot_preview1 surface behind
 # a preopened per-applet root (spec section 12) — one gate for the whole
-# "Linux in wasm" surface, not one per syscall.
-CAPABILITIES = ("get_state", "set_state", "fetch_page", "wasi")
+# "Linux in wasm" surface, not one per syscall. "review_suggest" lets an
+# automation contribute a SUGGESTION to a review case under a grant
+# (plan_governance.md M11) — it never carries the authority to assess,
+# close, or decide: those are human acts and the hub refuses a
+# grant-carrying request where a human decision is recorded.
+CAPABILITIES = ("get_state", "set_state", "fetch_page", "wasi",
+                "review_suggest")
 
 
 def _ed25519():
