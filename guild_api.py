@@ -280,6 +280,12 @@ class GuildAPI:
 
     # ---- review records (plan_governance.md M1-M2, M9) -------------------
 
+    def governance_observatory(self):
+        """The administrative observatory: a read-only view of the
+        community's identity, network, stewardship, review records,
+        trust, cryptographic state and resource economics."""
+        return self._request_json("/api/v1/governance/observatory", {})
+
     def review_case_list(self):
         """The cases this viewer may read. The hub decides that set."""
         return self._request_json("/api/v1/review/case/list", {})

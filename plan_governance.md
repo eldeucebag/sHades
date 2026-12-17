@@ -32,7 +32,7 @@ bump and green CI. A property is only claimed when a receipt exists.
 | M7 | Trust constellations (independent sources, trust policies) | MODERATION.md §7, Stage 4 | **landed** (v0.36.71) |
 | M8 | Defensive exclusion (application vs. transport) | MODERATION.md §8-9, SECURITY.md §11 | **landed** (v0.36.72) |
 | M9 | Review interface (client UI) + moderation interface | MODERATION.md §11, Stage 2 | **landed** (v0.36.73) |
-| M10 | Administrative observatory (console) | MODERATION.md §10 | planned |
+| M10 | Administrative observatory (console) | MODERATION.md §10 | **landed** (v0.36.74) |
 | M11 | Attributed automation in the review flow | MODERATION.md §12, §4.4 | planned |
 
 The ordering is deliberate: **primitives before products**. M1's
@@ -373,13 +373,35 @@ no case after a refusal; teardown drops the cached record.
 (it is built and driven by the app's own UI); the moderation interface
 of MODERATION.md §11 (the operator's view) belongs to M10.
 
-### M10 — Administrative observatory (planned)
+### M10 — Administrative observatory (landed, v0.36.74)
 
-A console that observes: membership, roles, audit and moderation logs,
-resource budgets, chain heads — and does not act as a police station
-(MODERATION.md §10). Acceptance: read-only by default; every write it
-performs is audited and attributable; it exposes no capability the
-operator does not already hold.
+**What.** The console OBSERVES (MODERATION.md §10) and acts as a police
+station for nobody: the seven sections of §10 — community identity,
+network, stewardship, human review, trust, cryptographic state,
+resource economics — plus the logs. It is **read-only by default**: it
+observes the state, it does not create it, and the chain verdicts
+travel with it, so a broken chain is reported as broken rather than
+smoothed over. It exposes **no capability the reader does not already
+hold**: the full audit log is admin-only, the moderation log is public
+(as it already was), and the budget shown is the reader's own.
+
+**Code surface.** `sHades.py`: `/api/v1/governance/observatory`.
+`guild_api.py`: `governance_observatory()`.
+
+**Acceptance (receipt: `tests/test_observatory.py`, 24/0).** Every
+section is present; the community identity names the guild; the
+cryptographic state names the community key and the chain verdicts
+travel with the observation; **calling it changed no row in the guild's
+database and wrote no audit row** — the read-only law, proven by a
+row-count diff over every table; a member sees no audit log and no
+other identity's budget, while an admin sees the audit log; an
+anonymous observer is refused; a broken chain is reported as broken.
+
+**Not yet.** The observatory has no client panel yet (M9's panel is
+built and driven by the app's own UI; the observatory's rendering
+belongs with it); the console has no write actions at all, so the
+"every write it performs is audited" clause is currently satisfied
+vacuously — any future action must carry that law explicitly.
 
 ### M11 — Attributed automation in the review flow (planned)
 

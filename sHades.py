@@ -155,7 +155,7 @@ FIELD_ATTACHMENTS = LXMF.FIELD_FILE_ATTACHMENTS  # 0x05 — envelope ours (plan 
 
 # P11 version bridge: the server knows its own version. Lockstep with
 # buildozer.spec and kivy_client.APP_VERSION (tests/test_update_meta.py).
-SERVER_VERSION = "0.36.73"
+SERVER_VERSION = "0.36.74"
 
 # ----------------------------------------------------------------------------------
 # Database
@@ -5365,6 +5365,133 @@ def api_v1_trust_policy_set(viewer, data, link_id):
     _audit(viewer, "trust.policy.set", TRUST_POLICY_ID,
            "version=%d rules=%d" % (version, len(clean)))
     return {"ok": 1, "version": version, "head": head, "rules": clean}
+
+
+@api_route("/api/v1/governance/observatory")
+@wrap_json_api
+def api_v1_governance_observatory(viewer, data, link_id):
+    """The administrative observatory (MODERATION.md §10).
+
+    It OBSERVES: the community's identity, the network's shape, its
+    stewardship, the human review records, its trust policy, its
+    cryptographic state and its resource economics. It is read-only by
+    default — it acts as a police station for nobody — and the
+    sensitive sections (the full audit log, another identity's budget)
+    are admin-only, so a member sees only what they could already see.
+    """
+    if not viewer:
+        return {"ok": 0, "error": "authentication required", "code": 401}
+    is_admin = has_role_perm(viewer, PERMS["ADMIN"])
+
+    # ---- community identity --------------------------------------------
+    with db_lock:
+        guild = db.execute("SELECT id, name, node_hash, delivery_hash,"
+                           " prop_hash FROM guilds LIMIT 1").fetchone()
+    community = {"guild_id": guild["id"] if guild is not None else "",
+                 "name": guild["name"] if guild is not None else "",
+                 "node_hash": guild["node_hash"] if guild is not None else "",
+                 "delivery_hash": guild["delivery_hash"]
+                 if guild is not None else "",
+                 "prop_hash": guild["prop_hash"] if guild is not None else ""}
+
+    # ---- network ---------------------------------------------------------
+    network = {"interfaces": 0, "active_links": 0, "known_paths": 0,
+               "transport": "unavailable"}
+    try:
+        network["interfaces"] = len(RNS.Transport.interfaces)
+        network["active_links"] = len(RNS.Transport.active_links)
+        network["known_paths"] = len(RNS.Transport.path_table)
+        network["transport"] = "available"
+    except Exception as e:
+        network["transport"] = "unavailable: %s" % (e,)[:80]
+
+    # ---- stewardship -----------------------------------------------------
+    with db_lock:
+        delegations = db.execute(
+            "SELECT COUNT(*) c FROM delegations WHERE state='active'"
+        ).fetchone()["c"]
+        stewards = db.execute(
+            "SELECT COUNT(*) c FROM stewardships WHERE state='active'"
+        ).fetchone()["c"]
+    stewardship = {"active_delegations": delegations,
+                   "active_stewardship_declarations": stewards}
+
+    # ---- human review ----------------------------------------------------
+    with db_lock:
+        cases_open = db.execute(
+            "SELECT COUNT(*) c FROM review_cases WHERE status='open'"
+        ).fetchone()["c"]
+        cases_total = db.execute(
+            "SELECT COUNT(*) c FROM review_cases").fetchone()["c"]
+        claims_total = db.execute(
+            "SELECT COUNT(*) c FROM trust_claims WHERE state='active'"
+        ).fetchone()["c"]
+    human_review = {"open_cases": cases_open, "total_cases": cases_total,
+                    "active_trust_claims": claims_total}
+
+    # ---- trust ------------------------------------------------------------
+    policy_row = store.trust_policy_row(db, db_lock, TRUST_POLICY_ID)
+    policy_ok, policy_broken = store.trust_policy_verify(db, db_lock,
+                                                         TRUST_POLICY_ID)
+    trust = {"policy_version": policy_row["version"] if policy_row is not None
+             else 0,
+             "policy_head": policy_row["head_hash"] if policy_row is not None
+             else "",
+             "policy_chain_ok": 1 if policy_ok else 0,
+             "policy_chain_broken_at": policy_broken,
+             "rules": len(_trust_policy_rules())}
+
+    # ---- cryptographic state ------------------------------------------------
+    active_key = store.community_key_active(db, db_lock)
+    key_ok, key_broken = store.key_transition_verify(db, db_lock, GUILD_ID)
+    cryptographic = {
+        "community_key": active_key["key_id"] if active_key is not None
+        else None,
+        "key_state": active_key["state"] if active_key is not None else None,
+        "transition_chain_ok": 1 if key_ok else 0,
+        "transition_chain_broken_at": key_broken,
+    }
+
+    # ---- resource economics ---------------------------------------------------
+    with db_lock:
+        budgets_used = db.execute(
+            "SELECT COUNT(*) c FROM budget_buckets").fetchone()["c"]
+    resources = {"buckets_in_use": budgets_used,
+                 "policy": {name: {"capacity": cap, "refill_per_s": refill}
+                            for name, (cap, refill) in BUDGETS.items()},
+                 "your_budget": store.budget_state(
+                     db, db_lock, viewer, "review", *BUDGETS["review"])}
+
+    # ---- the logs ---------------------------------------------------------------
+    moderation_log = store.public_moderation_log(
+        db, db_lock, ("mod.banned", "mod.unbanned", "mod.muted", "mod.unmuted",
+                      "review.case.create", "review.case.close",
+                      "exclusion.transport"), 25)
+    logs = {"moderation_log": [
+        {"ts": r["ts"], "actor": r["actor"], "action": r["action"],
+         "target": r["target"]} for r in moderation_log]}
+    if is_admin:
+        logs["audit_log"] = [{"ts": r["ts"], "actor": r["actor"],
+                              "action": r["action"], "target": r["target"],
+                              "detail": r["detail"]}
+                             for r in store.list_audit(db, db_lock, 50)]
+
+    return {
+        "ok": 1,
+        "read_only": True,
+        "admin": is_admin,
+        "community_identity": community,
+        "network": network,
+        "stewardship": stewardship,
+        "human_review": human_review,
+        "trust": trust,
+        "cryptographic_state": cryptographic,
+        "resource_economics": resources,
+        "logs": logs,
+        "sections": ["community_identity", "network", "stewardship",
+                     "human_review", "trust", "cryptographic_state",
+                     "resource_economics", "logs"],
+    }
 
 
 @api_route("/api/v1/governance/budget")
