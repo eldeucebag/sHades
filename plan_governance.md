@@ -440,6 +440,36 @@ per-target rather than per-case-view (the observatory does not yet
 show it); a suggestion cannot be withdrawn by the automation that made
 it.
 
+## Deployment (the VPS guild hub)
+
+The M1-M11 stack is DEPLOYED on the guild hub (root@199.231.189.136,
+/root/sHades) and verified over the wire, not merely over the API
+surface.
+
+**Receipt (2026-12-17, v0.36.75, commit f73d661).** The pre-flight ran
+the new boot path (`store.open_db` — the SCHEMA script plus the
+additive migrations) against a COPY of the production database and
+created all 21 governance tables: MIGRATION OK. The deploy then backed
+the tree up (`/root/sHades.bak.<ts>`) and the storage up
+(`/root/tmp/sHades-storage.bak.<ts>`), fast-forwarded to the release
+commit and restarted the unit. Verification, all four:
+`systemctl is-active` = active; port 29221 listening; LIVE announce
+lines in the journal (the guild announces every 10 s — a silent
+journal would have meant buffering, not a live process); and the live
+database holding 53 tables of which 23 are governance tables.
+
+**Over the wire.** An RNS probe against the RUNNING hub (the node
+destination, identified on the link the way the client identifies
+itself) answered on `/api/v1/governance/observatory` (`read_only:
+true`, the community's own node and delivery hashes),
+`/api/v1/governance/budget`, `/api/v1/trust/policy`,
+`/api/v1/exclusion/boundary` and `/api/v1/review/case/list`.
+
+**What the deployment did NOT do.** It created no governance DATA: the
+trust policy has zero versions, there are no cases, no claims and no
+delegations. The hub now serves the machinery; the community has not
+yet used it.
+
 ## Change discipline
 
 Each milestone lands as: code + battery + version bump (the
