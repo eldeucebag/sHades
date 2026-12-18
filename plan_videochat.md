@@ -388,6 +388,25 @@ law, applied to peer lanes).
     frame), the source is never asked to adapt, and the direct lane is
     untouched.
 
+- **VERIFIED (2026-12-18, v0.36.78): the split holds on the VPS — 76
+  pass, 0 fail.** The same battery, the same box, the deployed hub
+  (v0.36.78) serving the part validation, the bench's 20-chunk frames
+  riding TWO requests each, no truncation (the chunk-limit knob reads
+  0):
+
+      RELAY PUBLISH LATENCY: p50=21.33 ms  p95=22.01 ms  max=23.87 ms
+      PASS  relay ratio >= 0.99
+      PASS  relay frames intact
+      PASS  relay sustained span
+      PASS  relay e2e p95 < 250ms
+      RESULT: 76 pass, 0 fail
+
+  "relay frames intact" is the load-bearing assertion here: the
+  receiver reassembled the parts back into whole frames with no change
+  to its demux, which is what the split promised. A frame that cannot
+  be made small enough now costs several requests instead of a ~380 ms
+  one — and no frame is dropped.
+
 - **VERIFIED (2026-12-18, v0.36.77): the §5 battery is FULLY GREEN on
   the VPS — 76 pass, 0 fail.** The same battery, the same box, the fix
   in place and NO truncation (the chunk-limit knob reads 0, so every
