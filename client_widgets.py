@@ -1129,19 +1129,25 @@ class VoiceRow(BoxLayout):
         self._tx_mode = None
         self._self_speaking = False
         self._my_viewer = ""
+        self._is_mod = False
         self._on_join = self._on_leave = self._on_mute = None
         self._on_mode = self._on_ptt = None
+        self._on_stop = None
         self.bind(on_touch_down=self._tap_dispatch)
 
     def bind_action(self, on_join, on_leave, on_mute, on_mode=None,
-                    on_ptt=None):
+                    on_ptt=None, on_stop=None):
         self._on_join, self._on_leave, self._on_mute = (
             on_join, on_leave, on_mute)
         self._on_mode = on_mode
         self._on_ptt = on_ptt
+        # the moderator's stop-stream (plan_videochat.md M4): fires with
+        # (channel_name, full_viewer_hash) for another member's line
+        self._on_stop = on_stop
 
     def render(self, members, joined=False, muted=False, speaking=None,
-               tx_mode=None, self_speaking=False, my_viewer=""):
+               tx_mode=None, self_speaking=False, my_viewer="",
+               is_mod=False):
         self._members = members or []
         self._joined = joined
         self._muted = muted
@@ -1149,6 +1155,7 @@ class VoiceRow(BoxLayout):
         self._tx_mode = tx_mode
         self._self_speaking = self_speaking
         self._my_viewer = my_viewer or ""
+        self._is_mod = bool(is_mod)
         names = ", ".join(str(m.get("viewer", ""))[:4]
                           for m in self._members[:3])
         count = len(self._members)
@@ -1175,15 +1182,18 @@ class VoiceRow(BoxLayout):
         self._render_members()
 
     def _render_members(self):
-        """One line per connected member; green while transmitting."""
+        """One line per connected member; green while transmitting.
+        Each line is a tappable: a moderator's press on another
+        member's line fires the stop-stream action (plan_videochat.md
+        M4); non-mods' member lines stay inert taps."""
         want = min(len(self._members), 4)
         while len(self._member_lines) < want:
-            lbl = Label(font_size=sp(9), halign="left", valign="middle",
-                        color=self.DIM)
-            lbl.bind(size=lambda inst, s: setattr(
-                inst, "text_size", (s[0], s[1])))
+            lbl = _MiniTap(color=self.DIM,
+                           cb=lambda down, idx=len(self._member_lines):
+                               self._member_tap(idx))
             self.add_widget(lbl)
             self._member_lines.append(lbl)
+        self._prune_member_taps()
         for idx, lbl in enumerate(self._member_lines):
             if idx >= want:
                 lbl.text = ""
@@ -1202,6 +1212,48 @@ class VoiceRow(BoxLayout):
             lbl.color = self.GREEN if hot else self.DIM
         self.height = dp(22) + dp(15) * want \
             + (dp(48) if self._mode_widgets is not None else 0)
+
+    def _prune_member_taps(self):
+        """Remove surplus member-line taps beyond the visible cap so
+        stale widgets never keep firing on a shrunken roster."""
+        want = min(len(self._members), 4)
+        while len(self._member_lines) > max(want, 0):
+            lbl = self._member_lines.pop()
+            try:
+                self.remove_widget(lbl)
+            except Exception:
+                pass
+
+    def _member_is_me(self, viewer):
+        return bool(self._my_viewer) and str(viewer).startswith(
+            self._my_viewer)
+
+    def _member_tap(self, idx):
+        """A member line was pressed: a moderator pressing ANOTHER
+        member's line stops their stream; every other press is inert
+        (the row-level tap still handles join/leave/mute for it)."""
+        if idx >= len(self._members):
+            return
+        viewer = str(self._members[idx].get("viewer", ""))
+        if self._is_mod and self._on_stop is not None \
+                and not self._member_is_me(viewer):
+            self._on_stop(self.channel_name, viewer)
+
+    def _tap_on_member(self, touch):
+        """True when the touch lands on a member line whose press is
+        actionable (a moderator on someone else's line) — the row's
+        own join/leave/mute dispatch must yield to it."""
+        if not self._is_mod or self._on_stop is None:
+            return False
+        for idx, lbl in enumerate(self._member_lines):
+            if idx >= len(self._members):
+                continue
+            viewer = str(self._members[idx].get("viewer", ""))
+            if self._member_is_me(viewer):
+                continue
+            if lbl.collide_point(*lbl.to_widget(*touch.pos)):
+                return True
+        return False
 
     def _build_modes(self):
         row = BoxLayout(orientation="vertical", size_hint_y=None,
@@ -1227,6 +1279,10 @@ class VoiceRow(BoxLayout):
 
     def _tap_dispatch(self, inst, touch):
         if not self.collide_point(*touch.pos):
+            return False
+        # a moderator's press on another member's line is that line's
+        # stop-stream action, not a row-level join/leave/mute
+        if self._tap_on_member(touch):
             return False
         # one-tap CTA: in-call -> leave; not in-call -> join. The mute
         # toggle lives on the in-call panel, not the rail row.

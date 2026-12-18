@@ -267,8 +267,13 @@ law, applied to peer lanes).
   - *Moderator stop-stream*: `/api/v1/voice/stop` (mod-only leave-room
     force; roster push drops the member and peers tear their links
     down), `GuildAPI.voice_stop`, audited (`mod.stop_stream`) and in
-    the public moderation log. Calling it from a client UI is queued
-    behind M5.
+    the public moderation log.
+  - *Stop-stream affordance (v0.36.79)*: a moderator pressing another
+    member's rail line stops their stream — `VoiceRow` member lines
+    are tappable (`bind_action(..., on_stop=...)`, `render(...,
+    is_mod=...)`); the row's own join/leave/mute dispatch yields on an
+    actionable member line; non-mods' lines are inert. The panel calls
+    `voice_stop` off the UI thread and reports the result.
 - **M5 — Android.** MediaProjection (screen) + CameraX (camera) via
   jnius; its own build-order doc when claimed. Android voice already
   ships; Android video is deliberately NOT in v1.

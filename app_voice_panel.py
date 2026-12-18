@@ -35,6 +35,7 @@ class VoicePanelMixin:
         self._voice_room_cid = None
         self._voice_muted = False
         self._voice_rows = {}           # cid -> VoiceRow
+        self._last_voice_result = None  # one-shot worker result handoff
         self._voice_lock = threading.RLock()
         # tay 2026-11-25 (user settings): persisted tx prefs + the ptt
         # key dispatch; the settings screen writes through the same
@@ -141,7 +142,8 @@ class VoicePanelMixin:
                      speaking=speaking if cid_ == room_cid else None,
                      tx_mode=mode if cid_ == room_cid else None,
                      self_speaking=mine,
-                     my_viewer=my_viewer)
+                     my_viewer=my_viewer,
+                     is_mod=bool(getattr(self, "i_am_moderator", False)))
 
     def _voice_speak_tick(self, dt):
         """Live speaking refresh while joined (greens move at 4 Hz)."""
@@ -161,7 +163,8 @@ class VoicePanelMixin:
         row.bind_action(self._voice_tap_join, self._voice_tap_leave,
                         self._voice_tap_toggle_mute,
                         on_mode=self._voice_tap_mode,
-                        on_ptt=self._voice_tap_ptt)
+                        on_ptt=self._voice_tap_ptt,
+                        on_stop=self._voice_tap_stop_stream)
         self._voice_rows[cid] = row
         self._voice_rail_refresh(cid)
         return row
@@ -199,6 +202,39 @@ class VoicePanelMixin:
         def ui(dt):
             self._voice_rail_refresh()
         Clock.schedule_once(ui, 0)
+
+    def _voice_tap_stop_stream(self, name, viewer):
+        """The moderator's stop-stream affordance (plan_videochat.md
+        M4): a press on another member's rail line force-leaves them
+        from the room. The roster push drops them and peers tear their
+        links down (existing engine behavior)."""
+        if not getattr(self, "i_am_moderator", False):
+            return
+        cid = self._channels.get(name)
+        if not cid:
+            self._set_status("cannot resolve #%s on the guild" % name)
+            return
+
+        def work():
+            try:
+                res = self.guild_api.voice_stop(cid, viewer)
+            except Exception as e:
+                res = {"ok": 0, "error": str(e)}
+            self._last_voice_result = res
+
+        def ui(dt):
+            res = getattr(self, "_last_voice_result", None)
+            if res is not None:
+                self._last_voice_result = None
+                if res.get("ok"):
+                    self._set_status("stream stopped (%s)"
+                                     % str(viewer)[:8])
+                else:
+                    self._set_status("stop refused: %s"
+                                     % res.get("error", "?"))
+            self._voice_rail_refresh()
+        threading.Thread(target=work, daemon=True).start()
+        Clock.schedule_once(ui, 1.2)
 
     def _voice_tap_toggle_mute(self, name=None):
         engine = getattr(self, "_voice_engine", None)

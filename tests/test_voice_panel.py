@@ -91,6 +91,10 @@ class FakeApi:
     def voice_leave(self):
         return {"ok": 1}
 
+    def voice_stop(self, channel, viewer):
+        self.stop_seen = (channel, viewer)
+        return {"ok": 1, "channel": channel, "stopped": viewer}
+
 
 def main():
     app, main_screen = build_app()
@@ -206,6 +210,63 @@ def main():
     app._voice_tap_ptt("voicerow-lane", True)
     check("tx-mode pick reaches the engine",
           eng3.voice_mode == "vad" and eng3._ptt_down)
+
+    # ---- the moderator's stop-stream affordance (plan M4) -------------
+    # a mod pressing ANOTHER member's rail line force-leaves them; the
+    # row-level dispatch must yield (no join/leave/mute double-fire)
+    app.i_am_moderator = True
+    app._channels["voicerow-lane"] = "v" * 32
+    other = "abcd1234" + "0" * 56
+    row.render([{"viewer": app.my_user_hash, "dest": "0" * 32},
+                {"viewer": other, "dest": "f" * 32}],
+               joined=True, my_viewer=app.my_user_hash, is_mod=True)
+    row._member_lines[1]._cb(True)   # the other member's line
+    time.sleep(0.3)   # no pump: scheduled rail refreshes would re-render
+    check("mod's member-line tap reaches voice_stop with the full hash",
+          getattr(app.guild_api, "stop_seen", None)
+          == ("v" * 32, other), getattr(app.guild_api, "stop_seen", None))
+    row._member_lines[0]._cb(True)   # the mod's own line: inert
+    time.sleep(0.3)
+    check("a mod's own line never self-stops",
+          getattr(app.guild_api, "stop_seen", None)
+          == ("v" * 32, other), getattr(app.guild_api, "stop_seen", None))
+
+    # a non-mod's member lines are inert taps
+    app.i_am_moderator = False
+    row.render([{"viewer": app.my_user_hash, "dest": "0" * 32},
+                {"viewer": other, "dest": "f" * 32}],
+               joined=True, my_viewer=app.my_user_hash, is_mod=False)
+    row._member_lines[1]._cb(True)
+    time.sleep(0.3)
+    check("a non-mod's member-line tap is inert",
+          getattr(app.guild_api, "stop_seen", None)
+          == ("v" * 32, other), getattr(app.guild_api, "stop_seen", None))
+
+    # the row-level tap yields on an actionable member line: the touch
+    # inside the other member's line must NOT fire the row's leave
+    app.i_am_moderator = True
+    row.render([{"viewer": app.my_user_hash, "dest": "0" * 32},
+                {"viewer": other, "dest": "f" * 32}],
+               joined=True, my_viewer=app.my_user_hash, is_mod=True)
+    row._voice_rail_refresh = lambda *a, **kw: None
+    row._on_leave = lambda *a: stops.append("left")
+
+    class FakeTouch(object):
+        is_double_tap = False
+
+        def __init__(self, x, y):
+            self.pos = (x, y)
+
+        def to_widget(self, x, y):
+            return (x, y)
+
+    stops = []
+    mt = row._member_lines[1]
+    mt.x, mt.y = 0, 0
+    touch = FakeTouch(mt.center_x, mt.center_y)
+    row._tap_dispatch(row, touch)
+    check("the row-level dispatch yields on a mod's member-line tap",
+          stops == [], stops)
 
     # engine teardown is clean in-app: leave clears the room
     app._voice_room_cid = None
