@@ -155,7 +155,7 @@ FIELD_ATTACHMENTS = LXMF.FIELD_FILE_ATTACHMENTS  # 0x05 — envelope ours (plan 
 
 # P11 version bridge: the server knows its own version. Lockstep with
 # buildozer.spec and kivy_client.APP_VERSION (tests/test_update_meta.py).
-SERVER_VERSION = "0.36.77"
+SERVER_VERSION = "0.36.78"
 
 # ----------------------------------------------------------------------------------
 # Database
@@ -4269,6 +4269,10 @@ VIDEO_CHUNK_MAX = 512          # a relay-lane wire packet (400 B payload + heade
 VIDEO_FRAME_CHUNKS_MAX = 255   # the wire's chunk_cnt ceiling
 
 
+VIDEO_FRAME_PARTS_MAX = 32
+VIDEO_FRAME_ID_MAX = 64
+
+
 @api_route("/api/v1/video/publish")
 @wrap_json_api
 def api_v1_video_publish(viewer, data, link_id):
@@ -4290,6 +4294,22 @@ def api_v1_video_publish(viewer, data, link_id):
         chunks = msgpack.unpackb(blob, raw=False)
     except Exception:
         return {"ok": 0, "error": "bad body", "code": 400}
+    # A frame too big for one request rides several (plan_videochat.md
+    # §7): the parts are optional, and each part's body must still fit
+    # the request MDU. The hub forwards the chunks as before -- every
+    # chunk is self-describing, so the receiver's reassembler is
+    # unchanged.
+    frame_id = (data.get("frame_id") or "").strip()[:VIDEO_FRAME_ID_MAX]
+    part = data.get("part")
+    parts = data.get("parts")
+    if frame_id or part is not None or parts is not None:
+        if not frame_id or not isinstance(part, int) or \
+                not isinstance(parts, int):
+            return {"ok": 0, "error": "bad frame part", "code": 400}
+        if parts < 1 or parts > VIDEO_FRAME_PARTS_MAX:
+            return {"ok": 0, "error": "too many parts", "code": 400}
+        if not (0 <= part < parts):
+            return {"ok": 0, "error": "bad part index", "code": 400}
     if not isinstance(chunks, list) or not (1 <= len(chunks)
                                             <= VIDEO_FRAME_CHUNKS_MAX):
         return {"ok": 0, "error": "bad chunk list", "code": 400}

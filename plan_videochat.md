@@ -363,6 +363,31 @@ law, applied to peer lanes).
   client's demux would both change). The budget is the cheap half and
   the one the measured stall needs.
 
+- **IMPLEMENTED (v0.36.78): the frame rides SEVERAL requests (the
+  parts), so no frame is lost and no ladder is needed.** The hub
+  already fans each CHUNK out on its own and every chunk is
+  self-describing (the frame's seq and the chunk's index ride in the
+  chunk header), so the split needed **no wire change and no client
+  demux change**: the publisher sends a frame's chunks as N requests,
+  each within the request MDU, and the receiver's reassembler puts them
+  back together as before.
+  - `app_video.py`: the relay publish splits the chunk list into parts
+    of `RELAY_CHUNK_MAX` (12) chunks and publishes them in order,
+    carrying the frame's id, the part index and the part count. A frame
+    that fits still rides a single part — the same wire shape as
+    before.
+  - `guild_api.py`: `video_publish(..., frame_id, part, parts)` — the
+    part fields are optional, so an older hub face still works.
+  - `sHades.py`: the publish endpoint validates the part fields
+    (`VIDEO_FRAME_PARTS_MAX = 32`, the index within range) and forwards
+    the chunks exactly as before.
+  - Receipt: `tests/test_video_relay_budget.py`, 16/0 — a frame within
+    the budget rides one part; an oversized frame is published IN
+    PARTS, every part within the budget, every frame's parts
+    contiguous and complete, no chunk lost (the parts cover the whole
+    frame), the source is never asked to adapt, and the direct lane is
+    untouched.
+
 - **VERIFIED (2026-12-18, v0.36.77): the §5 battery is FULLY GREEN on
   the VPS — 76 pass, 0 fail.** The same battery, the same box, the fix
   in place and NO truncation (the chunk-limit knob reads 0, so every

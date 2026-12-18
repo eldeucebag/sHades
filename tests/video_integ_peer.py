@@ -388,7 +388,8 @@ class Participant(object):
 
     # ---- relay face (publisher side: MediaEngine.hub) ---------------------
 
-    def video_publish(self, cid, kind, chunks):
+    def video_publish(self, cid, kind, chunks, frame_id="", part=None,
+                      parts=None):
         self.relay_pubs += 1
         if chunks:
             self.max_chunk = max(self.max_chunk,
@@ -400,10 +401,14 @@ class Participant(object):
         if limit > 0:
             chunks = list(chunks)[:limit]
         blob = msgpack.packb([bytes(c) for c in chunks])
+        payload = {"channel": cid, "track": KIND_NAMES.get(kind, "cam"),
+                   "body": base64.b64encode(blob).decode("ascii")}
+        if frame_id and part is not None and parts is not None:
+            payload["frame_id"] = frame_id
+            payload["part"] = part
+            payload["parts"] = parts
         started = time.time()
-        out = self.api("/api/v1/video/publish", {
-            "channel": cid, "track": KIND_NAMES.get(kind, "cam"),
-            "body": base64.b64encode(blob).decode("ascii")})
+        out = self.api("/api/v1/video/publish", payload)
         self.pub_lat_ms.append(round((time.time() - started) * 1000.0, 2))
         return out
 

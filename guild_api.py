@@ -446,19 +446,29 @@ class GuildAPI:
             {"channel": channel,
              "body": base64.b64encode(bytes(raw)).decode("ascii")})
 
-    def video_publish(self, channel, track, chunks):
+    def video_publish(self, channel, track, chunks, frame_id="",
+                      part=None, parts=None):
         """One publisher tick destined for the video relay fallback
         (plan_videochat.md): chunks is the frame's list of wire packets
-        (bytes, <=400-byte-lane sized). They ride b64 msgpack, one
-        request per frame; the hub fans each out as a k:"video" raw
-        push frame tagged with the sender's track destination."""
+        (bytes, <=400-byte-lane sized). They ride b64 msgpack; the hub
+        fans each out as a k:"video" raw push frame tagged with the
+        sender's track destination.
+
+        A frame too big for one request rides SEVERAL requests (the
+        parts): each request's body stays under the RNS request MDU,
+        which is what keeps the publish round-trip flat (plan_videochat.md
+        §7). The parts are optional -- a single-request publish is the
+        same wire shape as before."""
         import base64
         from RNS.vendor import umsgpack as msgpack
         frame = msgpack.packb([bytes(c) for c in (chunks or [])])
-        return self._request_json(
-            "/api/v1/video/publish",
-            {"channel": channel, "track": track,
-             "body": base64.b64encode(frame).decode("ascii")})
+        payload = {"channel": channel, "track": track,
+                   "body": base64.b64encode(frame).decode("ascii")}
+        if frame_id and part is not None and parts is not None:
+            payload["frame_id"] = frame_id
+            payload["part"] = part
+            payload["parts"] = parts
+        return self._request_json("/api/v1/video/publish", payload)
 
     def typing(self, channel, active=True):
         return self._request_json("/api/v1/typing",

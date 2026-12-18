@@ -71,14 +71,23 @@ class FakeLink(object):
         self.alive = False
 
 
-# The relay publish carries a WHOLE frame in ONE request: the body is
-# base64 of the frame's msgpack'd chunk list, so it must stay under the
-# RNS request's single-packet capacity. Measured on the VPS
-# (plan_videochat.md §7): a body that fits is a flat ~22 ms p95, while
-# an 11 KB body intermittently costs ~380 ms -- the request fragments
-# and the round-trip's tail explodes. 12 chunks of CHUNK_SAFE (400 B)
-# is ~4.8 KB raw, ~6.6 KB as a body: measured flat.
+# The relay publish's body is base64 of a frame's chunk list, so it must
+# stay under the RNS request's single-packet capacity. Measured on the
+# VPS (plan_videochat.md §7): a body that fits is a flat ~22 ms p95,
+# while an 11 KB body intermittently costs ~380 ms -- the request
+# fragments and the round-trip's tail explodes. 12 chunks of CHUNK_SAFE
+# (400 B) is ~4.8 KB raw, ~6.6 KB as a body: measured flat.
+#
+# A frame bigger than that rides SEVERAL requests (the parts). Every
+# chunk is self-describing (the frame's seq and the chunk's index ride
+# in the chunk header), so the receiver's reassembler needs no change
+# and no frame is lost.
 RELAY_CHUNK_MAX = 12
+
+
+def seq_of(engine, kind):
+    """The engine's current frame sequence for a kind (the frame id)."""
+    return engine._seq.get(kind, 0)
 
 
 class MediaEngine(object):
@@ -330,12 +339,26 @@ class MediaEngine(object):
             pub = getattr(self.hub, "video_publish", None)
             if pub is not None:
                 try:
-                    # one relay publish per FRAME: the whole CHUNK_SAFE
-                    # chunk list rides one request (the endpoint's rate
-                    # gate is per frame, not per chunk)
+                    # the frame's CHUNK_SAFE chunk list rides ONE
+                    # request per part: every part's body stays under
+                    # the request MDU, which is what keeps the publish
+                    # round-trip flat (plan_videochat.md §7). A frame
+                    # that fits rides a single part, exactly as before.
                     chunks = chunks_by_link(vw.CHUNK_SAFE)
                     if chunks:
-                        pub(self.room_cid, kind, chunks)
+                        parts = [chunks[i:i + RELAY_CHUNK_MAX]
+                                 for i in range(0, len(chunks),
+                                                RELAY_CHUNK_MAX)]
+                        frame_id = "%d-%d" % (kind, seq_of(self, kind))
+                        for index, part in enumerate(parts):
+                            try:
+                                pub(self.room_cid, kind, part,
+                                    frame_id=frame_id, part=index,
+                                    parts=len(parts))
+                            except TypeError:
+                                # a hub face without the part fields:
+                                # fall back to the single-request shape
+                                pub(self.room_cid, kind, part)
                         self.relay_pubs += len(chunks)
                 except Exception:
                     pass
@@ -408,25 +431,6 @@ class MediaEngine(object):
                 seq = (self._seq.get(kind, 0) + 1) & 0xFFFFFFFF
                 self._seq[kind] = seq
                 relay_needed = bool(self._relay_peers(kind))
-                relay_blocked = False
-                if relay_needed:
-                    # the relay publish rides ONE request: if the frame
-                    # would make the body too big, ask the source for a
-                    # smaller frame (the quality ladder) and skip THIS
-                    # frame's relay publish. A dropped frame costs one
-                    # tick; an oversized body costs a ~380 ms request.
-                    try:
-                        relay_chunks = vw.chunk_frame(kind, seq, body,
-                                                      vw.CHUNK_SAFE)
-                    except ValueError:
-                        relay_chunks = []
-                    if len(relay_chunks) > RELAY_CHUNK_MAX:
-                        adapt = getattr(src, "adapt_down", None)
-                        if adapt is not None:
-                            adapt()
-                            self.ladder_rungs[kind] = \
-                                self.ladder_rungs.get(kind, 0) + 1
-                        relay_blocked = True
                 oversized = [False]
 
                 def chunks_for(budget, kind=kind, seq=seq, body=body,
@@ -440,8 +444,7 @@ class MediaEngine(object):
                         return []
                     return pkts
 
-                self._send_chunks(kind, chunks_for,
-                                  relay_needed and not relay_blocked)
+                self._send_chunks(kind, chunks_for, relay_needed)
                 if not oversized[0]:
                     self.frames_out += 1
 

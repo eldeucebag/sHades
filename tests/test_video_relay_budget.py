@@ -40,8 +40,10 @@ class FakeHub(object):
     def __init__(self):
         self.published = []
 
-    def video_publish(self, cid, kind, chunks):
-        self.published.append((cid, kind, list(chunks)))
+    def video_publish(self, cid, kind, chunks, frame_id="", part=None,
+                      parts=None):
+        self.published.append((cid, kind, list(chunks), frame_id, part,
+                               parts))
         return {"ok": 1}
 
 
@@ -105,17 +107,42 @@ def main():
     check("the published frame is whole",
           hub.published and len(hub.published[0][2]) <= av.RELAY_CHUNK_MAX,
           hub.published and len(hub.published[0][2]))
+    check("a frame within the budget rides one part",
+          hub.published and hub.published[0][5] == 1,
+          hub.published and hub.published[0][5])
     check("the source was not asked to adapt",
           src.rungs == 0, src.rungs)
 
     # ---- an oversized frame is NOT published, and the source adapts ---------
     engine, hub, src = build(20000)
     run(engine)
-    check("an oversized frame is not published", len(hub.published) == 0,
-          len(hub.published))
-    check("the source was asked to adapt down", src.rungs >= 1, src.rungs)
-    check("the ladder rung is counted",
-          engine.ladder_rungs.get(0, 0) >= 1, engine.ladder_rungs)
+    check("an oversized frame IS published, in parts",
+          len(hub.published) >= 2, len(hub.published))
+    check("every part is within the budget",
+          all(len(p[2]) <= av.RELAY_CHUNK_MAX for p in hub.published),
+          [len(p[2]) for p in hub.published])
+    # the pacer ticks several times: group the parts by frame id
+    frames = {}
+    for _cid, _kind, chunks, frame_id, part, parts in hub.published:
+        frames.setdefault(frame_id, []).append((part, parts, chunks))
+    check("every frame's parts are contiguous and complete",
+          all(sorted(part for part, _n, _c in group)
+              == list(range(len(group)))
+              and all(n == len(group) for _part, n, _c in group)
+              for group in frames.values()),
+          {k: [p for p, _n, _c in v] for k, v in frames.items()})
+    check("every frame's chunks are all published",
+          all(len(group[0][2]) <= av.RELAY_CHUNK_MAX
+              for group in frames.values()),
+          [len(group[0][2]) for group in frames.values()])
+    expected_chunks = -(-src.size // av.vw.CHUNK_SAFE)
+    check("no chunk is lost: the parts cover the whole frame",
+          all(sum(len(c) for _p, _n, c in group) == expected_chunks
+              for group in frames.values()),
+          (expected_chunks, [sum(len(c) for _p, _n, c in g)
+                             for g in frames.values()]))
+    check("the source was NOT asked to adapt (the split handles it)",
+          src.rungs == 0, src.rungs)
 
     # ---- the direct lane is not affected -------------------------------------
     engine, hub, src = build(20000)
@@ -124,22 +151,22 @@ def main():
     run(engine)
     check("the direct link still receives the oversized frame",
           len(link.sent) > 0, len(link.sent))
-    check("but the relay publish was skipped", len(hub.published) == 0,
-          hub.published)
+    check("and the relay publish still happened, in parts",
+          len(hub.published) >= 1, len(hub.published))
 
-    # ---- once the source has adapted, frames flow again ----------------------
+    # ---- the split needs no ladder: every frame's chunks are published ------
     engine, hub, src = build(20000)
     run(engine, 2.0)
-    check("the adapted source is smaller", src.size < 20000, src.size)
-    check("the ladder converges under the budget",
-          src.size <= av.RELAY_CHUNK_MAX * av.vw.CHUNK_SAFE, src.size)
-    check("the relay publish resumes once the frame fits",
+    check("the source was never asked to adapt (the split handles it)",
+          src.rungs == 0, src.rungs)
+    check("the frame keeps its full size",
+          src.size == 20000, src.size)
+    check("the relay publish carries every frame's chunks",
           len(hub.published) > 0, (len(hub.published), src.size))
     if hub.published:
-        check("every published frame is within the budget",
-              all(len(chunks) <= av.RELAY_CHUNK_MAX
-                  for _cid, _kind, chunks in hub.published),
-              [len(c) for _c, _k, c in hub.published])
+        check("every published part is within the budget",
+              all(len(p[2]) <= av.RELAY_CHUNK_MAX for p in hub.published),
+              [len(p[2]) for p in hub.published])
 
     print("RESULT: %d pass, %d fail" % (len(PASS), len(FAIL)))
     sys.exit(1 if FAIL else 0)
