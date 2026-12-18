@@ -440,6 +440,48 @@ per-target rather than per-case-view (the observatory does not yet
 show it); a suggestion cannot be withdrawn by the automation that made
 it.
 
+## The UI layer (M12 — the governance console)
+
+The machinery existed in the hub and was unreachable from the app. The
+console is ONE sheet with ONE rail and NINE sections: cases, charter,
+delegation, keys, budget, trust, exclusion, observatory, automation —
+every governance surface M1-M11 exposes.
+
+**Code surface.** `guild_api.py`: the client methods for every
+governance endpoint. `app_governance.py`: `GovernanceConsoleMixin` —
+the section specs (how each section is fetched, what its input line
+does), the fetch/render loop, and the sheet (a horizontal rail so nine
+sections fit a phone, a scrolling body, and one input line whose
+meaning follows the section). `app_menus.py`: the `/governance` verb, so
+the console is listed in the slash palette. `kv_md.kv`: a `Governance`
+strip in the channel drawer — a fixed-height row in a vertical stack,
+so it adds no width pressure on a phone.
+
+**The laws it keeps.** The console renders what the hub answered and
+nothing else; a REFUSED call shows the refusal, never an empty list
+that reads like "there is nothing here"; an action re-reads its section
+afterwards; an impossible input is refused LOCALLY and never reaches
+the hub; Kivy stays optional (the module imports without a display and
+the sheet is built only when one exists); the fetches run off the UI
+thread and render through the Clock.
+
+**Receipt (tests/test_governance_ui.py, 31/0).** All nine sections
+render rows from the hub's answer; the cases, keys, observatory and
+exclusion sections show what the hub actually said; a refused fetch is
+reported as an error and renders no rows; an unreachable hub is
+reported, not swallowed; rotating the key calls the hub and re-reads
+the section; four malformed inputs are refused locally with nothing
+sent; two well-formed inputs reach the hub; the slash palette lists
+the verb, the verb opens the console, the drawer carries the button
+and the button is wired; the sheet opens under a display and its rail
+carries a button per section.
+
+**Not yet.** The console reads and writes through the JSON API only —
+there is no hub-side micron page for the observatory, so the console is
+the client surface; the casebook export/import is reachable from the
+client API but has no console button; an applet cannot yet obtain the
+grant it needs to contribute a suggestion from inside a page.
+
 ## Deployment (the VPS guild hub)
 
 The M1-M11 stack is DEPLOYED on the guild hub (root@199.231.189.136,

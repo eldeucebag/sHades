@@ -1079,6 +1079,19 @@
                                     MDButtonText:
                                         text: '+'
                                         shorten: True
+                            Button:
+                                id: governance_strip
+                                size_hint_y: None
+                                height: dp(34)
+                                background_normal: ''
+                                background_color: (0, 0, 0, 0)
+                                on_press: app.open_governance_sheet()
+                                text: 'Governance'
+                                font_size: sp(12)
+                                color: app.theme_colors['primary']
+                                halign: 'left'
+                                valign: 'middle'
+                                text_size: self.width, None
                             ScrollView:
                                 do_scroll_x: False
                                 GridLayout:

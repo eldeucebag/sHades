@@ -280,6 +280,103 @@ class GuildAPI:
 
     # ---- review records (plan_governance.md M1-M2, M9) -------------------
 
+    # ---- the governance console (plan_governance.md M3-M11) -------------
+    # Every surface the hub exposes, so the UI can reach all of it.
+
+    def charter_get(self):
+        """The community's charter: the current version and its accepts."""
+        return self._request_json("/api/v1/charter/get", {})
+
+    def charter_list(self):
+        return self._request_json("/api/v1/charter/list", {})
+
+    def charter_publish(self, title, body):
+        return self._request_json("/api/v1/charter/publish",
+                                  {"title": title, "body": body})
+
+    def charter_amend(self, body):
+        return self._request_json("/api/v1/charter/amend", {"body": body})
+
+    def charter_accept(self, version):
+        return self._request_json("/api/v1/charter/accept",
+                                  {"version": version})
+
+    def delegation_list(self):
+        return self._request_json("/api/v1/delegation/list", {})
+
+    def delegation_issue(self, delegate, perms, scope="*", ttl_s=86400):
+        """Delegate capabilities you hold. The delegate confers nothing
+        beyond what you still hold."""
+        return self._request_json("/api/v1/delegation/issue",
+                                  {"delegate": delegate, "perms": perms,
+                                   "scope": scope, "ttl_s": ttl_s})
+
+    def delegation_revoke(self, delegation_id):
+        return self._request_json("/api/v1/delegation/revoke",
+                                  {"delegation_id": delegation_id})
+
+    def stewardship_list(self):
+        return self._request_json("/api/v1/stewardship/list", {})
+
+    def key_status(self):
+        """The community's cryptographic state."""
+        return self._request_json("/api/v1/governance/key/status", {})
+
+    def key_rotate(self):
+        """Rotate the community key: the cryptographic alternative to
+        excluding anyone."""
+        return self._request_json("/api/v1/governance/key/rotate", {})
+
+    def governance_budget(self):
+        """This identity's resource budget."""
+        return self._request_json("/api/v1/governance/budget", {})
+
+    def trust_claims(self, subject):
+        return self._request_json("/api/v1/trust/claims",
+                                  {"subject": subject})
+
+    def trust_policy(self):
+        return self._request_json("/api/v1/trust/policy", {})
+
+    def trust_claim(self, subject, kind, statement, source_community=""):
+        """Record a trust claim about a participant."""
+        return self._request_json("/api/v1/trust/claim",
+                                  {"subject": subject, "kind": kind,
+                                   "statement": statement,
+                                   "source_community": source_community})
+
+    def trust_withdraw(self, claim_id, reason=""):
+        return self._request_json("/api/v1/trust/withdraw",
+                                  {"claim_id": claim_id, "reason": reason})
+
+    def exclusion_boundary(self):
+        """The application/transport exclusion boundary."""
+        return self._request_json("/api/v1/exclusion/boundary", {})
+
+    def transport_exclusions(self):
+        return self._request_json("/api/v1/exclusion/transport/list", {})
+
+    def transport_exclusion_issue(self, peer, scope="transport", reason=""):
+        """This OPERATOR's transport-level exclusion of a peer."""
+        return self._request_json("/api/v1/exclusion/transport",
+                                  {"peer": peer, "scope": scope,
+                                   "reason": reason})
+
+    def transport_exclusion_revoke(self, exclusion_id, reason=""):
+        return self._request_json("/api/v1/exclusion/transport/revoke",
+                                  {"exclusion_id": exclusion_id,
+                                   "reason": reason})
+
+    def review_suggestion_add(self, case_id, body, kind="observation",
+                              grant="", page="review",
+                              automation_name=""):
+        """Contribute a SUGGESTION to a case under a grant -- an input to
+        a human review, never a verdict."""
+        return self._request_json("/api/v1/review/suggestion/add",
+                                  {"case_id": case_id, "body": body,
+                                   "kind": kind, "grant": grant, "page": page,
+                                   "automation_name": automation_name})
+
     def governance_observatory(self):
         """The administrative observatory: a read-only view of the
         community's identity, network, stewardship, review records,

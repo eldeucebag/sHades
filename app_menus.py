@@ -585,7 +585,8 @@ class MenusMixin:
         return [("/me", "emote an action line"),
                 ("/join", "switch to a channel"),
                 ("/search", "search channel history"),
-                ("/invite", "copy this guild's invite")]
+                ("/invite", "copy this guild's invite"),
+                ("/governance", "open the governance console")]
 
     def _handle_slash(self, text, current_channel):
         """Client-local commands first; everything else goes to the guild's
@@ -604,6 +605,11 @@ class MenusMixin:
             return
         if cmd == "invite":
             self._copy_invite()
+            return
+        if cmd == "governance":
+            # the governance console: cases, charter, delegation, keys,
+            # budget, trust, exclusion, observatory, automation
+            self.open_governance_sheet()
             return
         if cmd == "commands":
             # tay's palette correction: /commands opens the slash-command
