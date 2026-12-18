@@ -362,6 +362,24 @@ law, applied to peer lanes).
   with a batch semantic on the wire (the hub's `_push_video` and the
   client's demux would both change). The budget is the cheap half and
   the one the measured stall needs.
+
+- **VERIFIED (2026-12-18, v0.36.77): the §5 battery is FULLY GREEN on
+  the VPS — 76 pass, 0 fail.** The same battery, the same box, the fix
+  in place and NO truncation (the chunk-limit knob reads 0, so every
+  frame is whole):
+
+      RELAY PUBLISH LATENCY: p50=21.67 ms  p95=22.31 ms  max=23.24 ms
+      PASS  relay ratio >= 0.99
+      PASS  relay frames intact
+      PASS  relay sustained span
+      PASS  relay e2e p95 < 250ms
+      RESULT: 76 pass, 0 fail
+
+  The publish round-trip's p95 went from **386 ms to 22.31 ms** (the
+  same measurement that was 22 ms for a small body) and the e2e p95
+  now clears the 250 ms threshold. This is the first fully passing §5
+  battery on the VPS: every earlier run failed exactly one assertion,
+  the relay lane's e2e p95.
 - MJPEG bitrate on noisy screen content: the ladder trades to 240p/q30
   before dropping below 2 fps; a future VP8 track (libvpx ctypes)
   cuts bitrate ~5–10× if MJPEG proves too fat for relay-heavy guilds.
