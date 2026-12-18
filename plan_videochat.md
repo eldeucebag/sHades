@@ -307,14 +307,41 @@ law, applied to peer lanes).
     (11 KB request body: base64 of the frame's msgpack'd chunk list),
     intermittently, on VPS hardware — while the same battery on the
     desktop passes the 250 ms threshold.
-  Next step (not yet claimed): profile the request round-trip on the
-  VPS by publishing 1 chunk vs. 20 per request — if the stall scales
-  with the request body, it is RNS request fragmentation/flow-control
-  on the link, and the fix is to shrink or split the published body
-  (e.g. coalesce the hub's per-chunk raw frames into ONE raw frame
-  per published frame, and/or keep the publisher's request off the
-  pacer's critical path). The direct lane is unaffected — it is one
-  8 KB packet per frame.
+  **MEASURED (2026-12-18): the stall is the request BODY crossing the
+  single-packet limit.** The queued experiment was run on the VPS
+  (scratch copy of the repo at /root/tmp/bench-repo, the battery's own
+  hub on port 42451 — the live hub was never involved). The bench now
+  measures the publish request's OWN round-trip and can cap the chunks
+  per request (`SHADES_PUB_CHUNKS`):
+
+  | chunks/request | body | publish p50 | publish p95 | publish max |
+  |---|---|---|---|---|
+  | 1 | ~0.5 KB | 21.44 ms | **22.01 ms** | 22.79 ms |
+  | 8 | ~4.4 KB | 21.47 ms | **22.36 ms** | 25.36 ms |
+  | 12 | ~6.6 KB | 21.48 ms | **22.39 ms** | 29.85 ms |
+  | 20 | ~11 KB | 23.04 ms | **386.32 ms** | 389.39 ms |
+
+  The MEDIAN is flat (21.4-23.0 ms) across every body size; only the
+  TAIL explodes, and it does so between 12 and 20 chunks — i.e. exactly
+  where the base64 body crosses the RNS request's single-packet
+  capacity (~8 KB). A body that fits is a flat ~22 ms; an 11 KB body
+  intermittently costs ~380 ms. That is RNS request fragmentation on
+  the link, not the hub: the hub's fan-out was measured at 7-16 ms per
+  20-chunk frame, and the truncated-body runs relay strictly fewer
+  bytes, so the fan-out cannot account for a 17x tail.
+
+  Caveat, stated plainly: the 1/8/12-chunk runs publish INCOMPLETE
+  frames (the cap truncates the frame), so their end-to-end checks
+  fail by construction — they are valid measurements of the publish
+  request's round-trip, which is the quantity under test, and nothing
+  more.
+
+  **The fix, now concrete:** keep the published body under the request
+  MDU — cap a relay-published frame at ~12 chunks of 400 B (~6.6 KB
+  body), which means the publisher must choose a frame that fits
+  (a tighter JPEG budget on the relay path, or splitting the publish
+  across requests with a batch semantic on the wire). The direct lane
+  is unaffected — it is one 8 KB packet per frame.
 - MJPEG bitrate on noisy screen content: the ladder trades to 240p/q30
   before dropping below 2 fps; a future VP8 track (libvpx ctypes)
   cuts bitrate ~5–10× if MJPEG proves too fat for relay-heavy guilds.
