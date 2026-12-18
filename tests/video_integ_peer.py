@@ -238,6 +238,7 @@ class Participant(object):
         self.kind = vw.KIND_NAMES.get(kind) if kind else None
         self.fps = fps
         self.relay_pubs = 0
+        self.pub_lat_ms = []    # the PUBLISH request's own round-trip
         self.max_chunk = 0
         self.out_max = 0
         self.ready = False
@@ -378,10 +379,19 @@ class Participant(object):
         if chunks:
             self.max_chunk = max(self.max_chunk,
                                  max(len(c) for c in chunks))
+        # body-size knob (plan_videochat.md §7): the queued experiment
+        # publishes N chunks per request to see whether the relay
+        # latency scales with the request body
+        limit = int(os.environ.get("SHADES_PUB_CHUNKS", "0") or 0)
+        if limit > 0:
+            chunks = list(chunks)[:limit]
         blob = msgpack.packb([bytes(c) for c in chunks])
-        return self.api("/api/v1/video/publish", {
+        started = time.time()
+        out = self.api("/api/v1/video/publish", {
             "channel": cid, "track": KIND_NAMES.get(kind, "cam"),
             "body": base64.b64encode(blob).decode("ascii")})
+        self.pub_lat_ms.append(round((time.time() - started) * 1000.0, 2))
+        return out
 
     # ---- frames + roster ---------------------------------------------------
 
@@ -584,6 +594,13 @@ def main():
             "pinned": {KIND_NAMES.get(k): [d[:8] for d in v]
                        for k, v in p.engine._pinned.items()},
             "relay_pubs": p.relay_pubs,
+            "pub_lat_p50_ms": (sorted(p.pub_lat_ms)[len(p.pub_lat_ms) // 2]
+                               if p.pub_lat_ms else None),
+            "pub_lat_p95_ms": (sorted(p.pub_lat_ms)[
+                int(len(p.pub_lat_ms) * 0.95)] if p.pub_lat_ms else None),
+            "pub_lat_max_ms": (max(p.pub_lat_ms) if p.pub_lat_ms else None),
+            "pub_chunks_limit": int(os.environ.get("SHADES_PUB_CHUNKS", "0")
+                                    or 0),
             "max_chunk": p.max_chunk,
             "rx": rx_stats,
             "pkt_sent": {d[:8]: n for d, n in p.engine.pkt_out.items()},

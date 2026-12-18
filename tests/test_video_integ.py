@@ -279,6 +279,13 @@ def main():
             return
         check("relay publisher rode the hub lane", rpub["relay_pubs"] >= 60,
               rpub["relay_pubs"])
+        # the publish request's OWN round-trip (plan_videochat.md §7: does
+        # the relay latency scale with the request body?)
+        print("RELAY PUBLISH LATENCY: p50=%s ms  p95=%s ms  max=%s ms"
+              "  (chunks per request limit=%s)"
+              % (rpub.get("pub_lat_p50_ms"), rpub.get("pub_lat_p95_ms"),
+                 rpub.get("pub_lat_max_ms"),
+                 rpub.get("pub_chunks_limit")))
         check("relay chunks stayed on the 400 B lane",
               0 < rpub["max_chunk"] <= 400 + 17, rpub["max_chunk"])
         check("relay publisher held no direct links",
