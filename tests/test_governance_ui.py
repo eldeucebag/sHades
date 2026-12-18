@@ -138,6 +138,25 @@ class FakeApi(object):
             "community_identity": {"guild_id": "main_guild"},
             "network": {"interfaces": 1}, "stewardship": {"active": 0}})
 
+    def review_evidence_add(self, case_id, body, kind="statement"):
+        return self._call("review_evidence_add", {"ok": 1})
+
+    def review_statement_add(self, case_id, body):
+        return self._call("review_statement_add", {"ok": 1})
+
+    def review_assessment_add(self, case_id, verdict, rationale=""):
+        return self._call("review_assessment_add", {"ok": 1})
+
+    def review_case_close(self, case_id, outcome):
+        return self._call("review_case_close", {"ok": 1})
+
+    def review_casebook_export(self, case_id):
+        return self._call("review_casebook_export",
+                          {"ok": 1, "casebook": {"format": "v1"}})
+
+    def review_casebook_import(self, casebook):
+        return self._call("review_casebook_import", {"ok": 1})
+
     def review_suggestion_add(self, case_id, body, kind="observation",
                               grant="", page="review", automation_name=""):
         return self._call("review_suggestion_add", {"ok": 1})
@@ -235,6 +254,46 @@ def main():
     app._governance_exclude("%s abuse" % ("b" * 32))
     check("a well-formed exclusion reaches the hub",
           "transport_exclusion_issue" in api.calls, api.calls)
+
+    # ---- the case workflow, with a case open ------------------------------------
+    app._governance_open("c1")
+    app._governance_refresh_console("cases")
+    case_rows = app._governance_section_rows("cases")
+    labels = [str(text) for text, _a in case_rows]
+    check("the open case is shown with its chain state",
+          any("open case" in label for label in labels), labels)
+    check("the console offers the case workflow",
+          any("add evidence" in label for label in labels)
+          and any("assess" in label for label in labels)
+          and any("close" in label for label in labels)
+          and any("casebook" in label for label in labels), labels)
+    api.calls = []
+    app._governance_evidence("three identical posts")
+    check("adding evidence reaches the hub",
+          "review_evidence_add" in api.calls, api.calls)
+    api.calls = []
+    app._governance_respond("it was me")
+    check("responding reaches the hub",
+          "review_statement_add" in api.calls, api.calls)
+    api.calls = []
+    app._governance_assess_text("uphold the pattern is established")
+    check("assessing reaches the hub",
+          "review_assessment_add" in api.calls, api.calls)
+    api.calls = []
+    app._governance_close_text("upheld")
+    check("closing reaches the hub", "review_case_close" in api.calls, api.calls)
+    api.calls = []
+    app._governance_export_text()
+    check("exporting the casebook reaches the hub",
+          "review_casebook_export" in api.calls, api.calls)
+    api.calls = []
+    bad = app._governance_import_text("not json at all")
+    check("a malformed casebook is refused locally",
+          bad.get("ok") == 0 and api.calls == [], (bad, api.calls))
+    api.calls = []
+    app._governance_import_text('{"format": "sHades-casebook-v1"}')
+    check("a well-formed casebook reaches the hub",
+          "review_casebook_import" in api.calls, api.calls)
 
     # ---- the console is reachable ---------------------------------------------
     repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

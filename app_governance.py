@@ -286,6 +286,36 @@ class GovernanceConsoleMixin(object):
                              (lambda c=cid: self._governance_open(c))))
             if not rows:
                 rows.append(("no cases you may read", None))
+            # the open case: its parts, and what can be done to it
+            case = self._governance_case()
+            if case:
+                rows.append(("-- open case: %s [%s] chain: %s" % (
+                    case.get("title") or "", case.get("status") or "?",
+                    "ok" if case.get("chain_ok") else "BROKEN"), None))
+                for ev in case.get("evidence") or []:
+                    rows.append(("evidence: %s" % str(ev.get("body")
+                                                      or "")[:70], None))
+                for a in case.get("assessments") or []:
+                    rows.append(("assessment by %s: %s" % (
+                        str(a.get("reviewer") or "")[:12],
+                        a.get("verdict") or "?"), None))
+                for s in case.get("statements") or []:
+                    rows.append(("response: %s" % str(s.get("body")
+                                                      or "")[:70], None))
+                for s in case.get("suggestions") or []:
+                    rows.append(("suggestion (automation, not a verdict): %s"
+                                 % str(s.get("body") or "")[:60], None))
+                rows.append(("add evidence (input)", self._governance_evidence))
+                rows.append(("respond to the case (input)",
+                             self._governance_respond))
+                rows.append(("assess: <verdict> [rationale]",
+                             self._governance_assess_text))
+                rows.append(("close: <outcome>",
+                             self._governance_close_text))
+                rows.append(("export the casebook",
+                             self._governance_export_text))
+            rows.append(("import a casebook (paste the JSON in the input)",
+                         self._governance_import_text))
             return rows, answer
 
         def charter():
@@ -450,6 +480,57 @@ class GovernanceConsoleMixin(object):
 
     # ---- the actions -------------------------------------------------------
 
+    def _governance_evidence(self, text):
+        body = (text or "").strip()
+        if not body:
+            return {"ok": 0, "error": "nothing to add"}
+        out = self._governance_add_evidence(body)
+        self._governance_refresh_console("cases")
+        return out
+
+    def _governance_respond(self, text):
+        body = (text or "").strip()
+        if not body:
+            return {"ok": 0, "error": "nothing to say"}
+        out = self._governance_add_statement(body)
+        self._governance_refresh_console("cases")
+        return out
+
+    def _governance_assess_text(self, text):
+        parts = (text or "").split(None, 1)
+        if not parts:
+            return {"ok": 0, "error": "a verdict is needed"}
+        rationale = parts[1] if len(parts) > 1 else ""
+        out = self._governance_assess(parts[0], rationale)
+        self._governance_refresh_console("cases")
+        return out
+
+    def _governance_close_text(self, text):
+        outcome = (text or "").strip()
+        if not outcome:
+            return {"ok": 0, "error": "an outcome is needed"}
+        out = self._governance_close(outcome)
+        self._governance_refresh_console("cases")
+        return out
+
+    def _governance_export_text(self, _text=""):
+        out = self._governance_export()
+        self._governance_refresh_console("cases")
+        return out
+
+    def _governance_import_text(self, text):
+        body = (text or "").strip()
+        if not body:
+            return {"ok": 0, "error": "paste the casebook JSON"}
+        try:
+            import json as _json
+            casebook = _json.loads(body)
+        except Exception as e:
+            return {"ok": 0, "error": "not JSON: %s" % (e,)}
+        out = self._governance_import(casebook)
+        self._governance_refresh_console("cases")
+        return out
+
     def _governance_charter_accept(self, version):
         out = self.guild_api.charter_accept(version)
         self._governance_refresh_console("charter")
@@ -575,9 +656,16 @@ class GovernanceConsoleMixin(object):
 
     def _governance_run(self, action):
         """Run an action off the UI thread and show what came back."""
+        text = ""
+        try:
+            if self._gov_input is not None:
+                text = self._gov_input.text or ""
+        except Exception:
+            text = ""
+
         def work():
             try:
-                out = action("")
+                out = action(text)
             except Exception as e:
                 out = {"ok": 0, "error": repr(e)}
             try:
