@@ -342,6 +342,26 @@ law, applied to peer lanes).
   (a tighter JPEG budget on the relay path, or splitting the publish
   across requests with a batch semantic on the wire). The direct lane
   is unaffected — it is one 8 KB packet per frame.
+
+- **IMPLEMENTED (v0.36.77): the relay publish has a body budget.**
+  `app_video.py`: `RELAY_CHUNK_MAX = 12`. When the relay is engaged
+  and the frame would need more chunks than the budget, the engine
+  asks the SOURCE for a smaller frame (the existing quality ladder's
+  `adapt_down()`) and skips THIS frame's relay publish — a dropped
+  frame costs one tick, an oversized body costs a ~380 ms request.
+  The DIRECT lane is untouched: the frame still goes to its direct
+  links at full size. Receipt: `tests/test_video_relay_budget.py`,
+  12/0 — a frame within the budget is published whole; an oversized
+  frame is not published and the source is asked to adapt; the ladder
+  rung is counted; the direct link still receives the oversized frame
+  while the relay publish is skipped; the ladder converges under the
+  budget and the relay publish resumes.
+
+  **Still open:** a frame that cannot be made small enough (a 4K screen
+  share) needs the other fix — splitting the publish across requests
+  with a batch semantic on the wire (the hub's `_push_video` and the
+  client's demux would both change). The budget is the cheap half and
+  the one the measured stall needs.
 - MJPEG bitrate on noisy screen content: the ladder trades to 240p/q30
   before dropping below 2 fps; a future VP8 track (libvpx ctypes)
   cuts bitrate ~5–10× if MJPEG proves too fat for relay-heavy guilds.

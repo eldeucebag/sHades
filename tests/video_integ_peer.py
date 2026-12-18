@@ -89,23 +89,37 @@ def parse_args(argv):
     return args
 
 
-def frame_source(size, stalls=None):
+class FrameSource(object):
     """Seq-tagged deterministic frame: u32 seq + filler where the byte
     at pos is (pos*7 + seq) % 256 — verifiable after reassembly. Gaps
-    between successive calls > 0.5 s are recorded (pacer starvation)."""
-    state = {"seq": 0, "last": time.time()}
+    between successive calls > 0.5 s are recorded (pacer starvation).
 
-    def src():
+    adapt_down() is the ladder rung: a smaller frame, so the relay
+    publish's body fits the request MDU (plan_videochat.md §7)."""
+
+    def __init__(self, size, stalls=None):
+        self.size = int(size)
+        self.stalls = stalls
+        self.seq = 0
+        self.last = time.time()
+
+    def __call__(self):
         now = time.time()
-        if stalls is not None and now - state["last"] > 0.5:
-            stalls.append((round(now - _T0, 1),
-                           round(now - state["last"], 2)))
-        state["last"] = now
-        state["seq"] += 1
-        seq = state["seq"]
+        if self.stalls is not None and now - self.last > 0.5:
+            self.stalls.append((round(now - _T0, 1),
+                                round(now - self.last, 2)))
+        self.last = now
+        self.seq += 1
+        seq = self.seq
         return struct.pack(">I", seq) + bytes(
-            (pos * 7 + seq) % 256 for pos in range(size - 4))
-    return src
+            (pos * 7 + seq) % 256 for pos in range(self.size - 4))
+
+    def adapt_down(self):
+        self.size = max(512, int(self.size * 0.7))
+
+
+def frame_source(size, stalls=None):
+    return FrameSource(size, stalls=stalls)
 
 
 class Recorder(object):

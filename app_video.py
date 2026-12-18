@@ -71,6 +71,16 @@ class FakeLink(object):
         self.alive = False
 
 
+# The relay publish carries a WHOLE frame in ONE request: the body is
+# base64 of the frame's msgpack'd chunk list, so it must stay under the
+# RNS request's single-packet capacity. Measured on the VPS
+# (plan_videochat.md §7): a body that fits is a flat ~22 ms p95, while
+# an 11 KB body intermittently costs ~380 ms -- the request fragments
+# and the round-trip's tail explodes. 12 chunks of CHUNK_SAFE (400 B)
+# is ~4.8 KB raw, ~6.6 KB as a body: measured flat.
+RELAY_CHUNK_MAX = 12
+
+
 class MediaEngine(object):
     """One client's video stack in one voice room.
 
@@ -398,6 +408,25 @@ class MediaEngine(object):
                 seq = (self._seq.get(kind, 0) + 1) & 0xFFFFFFFF
                 self._seq[kind] = seq
                 relay_needed = bool(self._relay_peers(kind))
+                relay_blocked = False
+                if relay_needed:
+                    # the relay publish rides ONE request: if the frame
+                    # would make the body too big, ask the source for a
+                    # smaller frame (the quality ladder) and skip THIS
+                    # frame's relay publish. A dropped frame costs one
+                    # tick; an oversized body costs a ~380 ms request.
+                    try:
+                        relay_chunks = vw.chunk_frame(kind, seq, body,
+                                                      vw.CHUNK_SAFE)
+                    except ValueError:
+                        relay_chunks = []
+                    if len(relay_chunks) > RELAY_CHUNK_MAX:
+                        adapt = getattr(src, "adapt_down", None)
+                        if adapt is not None:
+                            adapt()
+                            self.ladder_rungs[kind] = \
+                                self.ladder_rungs.get(kind, 0) + 1
+                        relay_blocked = True
                 oversized = [False]
 
                 def chunks_for(budget, kind=kind, seq=seq, body=body,
@@ -411,7 +440,8 @@ class MediaEngine(object):
                         return []
                     return pkts
 
-                self._send_chunks(kind, chunks_for, relay_needed)
+                self._send_chunks(kind, chunks_for,
+                                  relay_needed and not relay_blocked)
                 if not oversized[0]:
                     self.frames_out += 1
 
