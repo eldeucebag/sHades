@@ -102,6 +102,7 @@ class VoiceEngine(object):
         self.hub = hub
         self.room_cid = None
         self.muted = False
+        self.deafened = False   # incoming-audio mute (set_deafened)
         self._dest_hex = None
         self._source = None       # cb -> 960-sample pcm bytes (or None)
         self._sink = None         # cb(pcm bytes)
@@ -192,7 +193,14 @@ class VoiceEngine(object):
 
     def set_muted(self, muted):
         self.muted = muted
-        return muted
+
+    def set_deafened(self, deaf):
+        """Mute INCOMING audio only (the tx mute is set_muted): the
+        player loop keeps draining the jitter buffers so nothing backs
+        up, it just decodes and writes nothing. Speaking indicators
+        stay live — deafened is not disconnected."""
+        self.deafened = bool(deaf)
+        return self.deafened
 
     # ---- tx shaping (tay 2026-11-25) ------------------------------------
 
@@ -433,11 +441,15 @@ class VoiceEngine(object):
             now = time.time()
             for dest, j in list(self._jitter.items()):
                 buf = j["buf"]
+                deaf = getattr(self, "deafened", False)
                 if buf:
                     seq, at, frames = buf[0]
                     if now - at < 0.06:
                         continue   # holdback window stays a window
                     buf.pop(0)
+                    if deaf:
+                        j["last"] = now
+                        continue   # deafened: drain, decode nothing
                     for frame in frames:
                         try:
                             self._sink(self.codec.decode(frame))
@@ -446,11 +458,12 @@ class VoiceEngine(object):
                 # gap: the speaker had no fresh packet -> PLC frame
                 if not buf and self._speakers_pinned and \
                         now - j["last"] > 0.12:
-                    try:
-                        self._sink(self.codec.decode(None))
-                        self.plc_frames += 1
-                    except Exception:
-                        pass
+                    if not deaf:
+                        try:
+                            self._sink(self.codec.decode(None))
+                            self.plc_frames += 1
+                        except Exception:
+                            pass
                     j["last"] = now
                 elif buf:
                     j["last"] = now

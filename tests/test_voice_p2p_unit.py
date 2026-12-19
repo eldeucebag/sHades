@@ -140,6 +140,21 @@ def main():
     check("gap heals with PLC", b.plc_frames > 0,
           "plc=%d" % b.plc_frames)
 
+    # deafen: INCOMING audio mutes, the link and the tx stay live
+    b.set_deafened(True)
+    check("deafened reports back", b.deafened is True)
+    played_before = len(played_b)
+    time.sleep(0.6)
+    check("deafened hears nothing", len(played_b) == played_before,
+          "sink calls delta=%d" % (len(played_b) - played_before))
+    check("deafened keeps sending", a.frames_out > 8, a.frames_out)
+    b.set_deafened(False)
+    deadline = time.time() + 2.0
+    while len(played_b) == played_before and time.time() < deadline:
+        time.sleep(0.05)
+    check("undeafened hears again", len(played_b) > played_before,
+          "sink calls=%d" % len(played_b))
+
     # roster removal: the peer link dies, no further sends to b
     b.on_roster("room-1", [])       # empty room on b's side
     time.sleep(0.5)

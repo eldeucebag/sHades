@@ -143,7 +143,8 @@ class VoicePanelMixin:
                      tx_mode=mode if cid_ == room_cid else None,
                      self_speaking=mine,
                      my_viewer=my_viewer,
-                     is_mod=bool(getattr(self, "i_am_moderator", False)))
+                     is_mod=bool(getattr(self, "i_am_moderator", False)),
+                     deafened=bool(getattr(engine, "deafened", False)))
 
     def _voice_speak_tick(self, dt):
         """Live speaking refresh while joined (greens move at 4 Hz)."""
@@ -164,7 +165,8 @@ class VoicePanelMixin:
                         self._voice_tap_toggle_mute,
                         on_mode=self._voice_tap_mode,
                         on_ptt=self._voice_tap_ptt,
-                        on_stop=self._voice_tap_stop_stream)
+                        on_stop=self._voice_tap_stop_stream,
+                        on_deaf=self._voice_tap_toggle_deaf)
         self._voice_rows[cid] = row
         self._voice_rail_refresh(cid)
         return row
@@ -244,6 +246,20 @@ class VoicePanelMixin:
         engine.set_muted(self._voice_muted)
         self._set_status("microphone %s" %
                          ("muted" if self._voice_muted else "open"))
+        Clock.schedule_once(lambda dt: self._voice_rail_refresh(), 0)
+
+    def _voice_tap_toggle_deaf(self, name=None):
+        """Deafen: mute INCOMING audio only (the tx mute is separate).
+        Speaking indicators stay live — deafened is not disconnected."""
+        engine = getattr(self, "_voice_engine", None)
+        if engine is None:
+            return
+        fn = getattr(engine, "set_deafened", None)
+        if fn is None:
+            return
+        deaf = fn(not getattr(engine, "deafened", False))
+        self._set_status("audio %s" %
+                         ("deafened" if deaf else "hearing"))
         Clock.schedule_once(lambda dt: self._voice_rail_refresh(), 0)
 
     # ---- engine + lane lifecycle ---------------------------------------

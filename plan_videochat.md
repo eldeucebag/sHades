@@ -274,6 +274,14 @@ law, applied to peer lanes).
     is_mod=...)`); the row's own join/leave/mute dispatch yields on an
     actionable member line; non-mods' lines are inert. The panel calls
     `voice_stop` off the UI thread and reports the result.
+    - *Control-surface audit (v0.36.81)*: two gaps found and filled.
+      *Deafen*: `VoiceEngine.set_deafened` mutes INCOMING audio only
+      (the player loop keeps draining the jitter buffers so nothing
+      backs up; speaking indicators stay live); the in-call mini row
+      gains a hear/deaf tap. *Per-stream stop*: `MediaEngine.deny_dest /
+      allow_dest / denied` — a viewer stops receiving one peer's video
+      track (the link tears down and roster syncs never re-dial) and
+      resumes it; every peer tile carries an x/get tap.
 - **M5 — Android.** CLAIMED — build order in `plan_android_video.md`.
   Ground floor landed (v0.36.80): `video_source.yuv420_to_rgb` (the
   CameraX YUV_420_888 -> RGB converter, pure Python, exact >>8 BT.601

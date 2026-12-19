@@ -130,6 +130,7 @@ class MediaEngine(object):
         self.late_ticks = {}     # kind -> lifetime late tick count
         self.ladder_drops = {}   # kind -> ticks skipped for lateness
         self.ladder_rungs = {}   # kind -> adapt_down() calls (the receipt)
+        self._deny = set()       # (kind, dest) the viewer stopped
         self._last_link_ka = 0.0
 
     # ---- wiring -------------------------------------------------------
@@ -255,6 +256,7 @@ class MediaEngine(object):
         self._in_links.clear()
         self._rx.clear()
         self._pinned.clear()
+        self._deny.clear()      # a fresh room starts with a fresh set
         if self._pacer is not None:
             self._pacing.set()
             self._pacer = None
@@ -283,6 +285,8 @@ class MediaEngine(object):
                 alive.add((kind, dest))
                 self._pinned.setdefault(kind, {})[dest] = m["viewer"]
                 key = (kind, dest)
+                if key in self._deny:
+                    continue     # the viewer stopped this stream
                 if key not in self._out_links and key not in self._dial_q:
                     if self._link_factory is not None:
                         self._dial_q.append(key)
@@ -313,6 +317,48 @@ class MediaEngine(object):
         mdu = getattr(link, "mdu", None)
         budget = vw.chunk_size_for(mdu) if mdu else 0
         return budget or vw.CHUNK_SAFE
+
+    # ---- per-stream stop/resume (the viewer's sovereignty) ---------------
+
+    def denied(self, dest):
+        """Whether the viewer stopped receiving this track dest."""
+        return any(k2 == dest for _k, k2 in self._deny)
+
+    def deny_dest(self, dest):
+        """Stop receiving one peer's video track (plan M4 sovereignty):
+        tear its link and mark it denied so roster syncs never re-dial.
+        A pending dial is dropped on its turn. Returns the kind."""
+        for kind in list(self._pinned):
+            if dest in self._pinned[kind]:
+                self._deny.add((kind, dest))
+                link = self._out_links.pop((kind, dest), None)
+                self._rx.pop((dest, kind), None)
+                if link is not None:
+                    try:
+                        link.teardown()
+                    except Exception:
+                        pass
+                return kind
+        return None
+
+    def allow_dest(self, dest):
+        """Resume a stopped stream: clear the deny and dial again
+        immediately (the bench lane re-seats its FakeLink directly, the
+        same way on_roster does)."""
+        for key in list(self._deny):
+            if key[1] == dest:
+                self._deny.discard(key)
+                if self.room_cid is None or key in self._out_links \
+                        or key in self._dial_q:
+                    return True
+                if self._link_factory is not None:
+                    self._dial_q.append(key)
+                else:
+                    self._out_links[key] = FakeLink(self, key[1])
+                    self._rx.setdefault((key[1], key[0]),
+                                        vw.FrameReassembler())
+                return True
+        return False
 
     def _send_chunks(self, kind, chunks_by_link, relay_needed):
         """Push one frame's packets to every linked viewer of the track,
@@ -457,6 +503,8 @@ class MediaEngine(object):
             kind, dest = self._dial_q.pop(0)
             if self.room_cid is None or self._link_factory is None:
                 continue
+            if (kind, dest) in self._deny:
+                continue     # the viewer stopped this stream
             try:
                 link = self._link_factory(kind, dest)
             except Exception as e:

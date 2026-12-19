@@ -1130,13 +1130,15 @@ class VoiceRow(BoxLayout):
         self._self_speaking = False
         self._my_viewer = ""
         self._is_mod = False
+        self._deafened = False
         self._on_join = self._on_leave = self._on_mute = None
         self._on_mode = self._on_ptt = None
         self._on_stop = None
+        self._on_deaf = None
         self.bind(on_touch_down=self._tap_dispatch)
 
     def bind_action(self, on_join, on_leave, on_mute, on_mode=None,
-                    on_ptt=None, on_stop=None):
+                    on_ptt=None, on_stop=None, on_deaf=None):
         self._on_join, self._on_leave, self._on_mute = (
             on_join, on_leave, on_mute)
         self._on_mode = on_mode
@@ -1144,10 +1146,12 @@ class VoiceRow(BoxLayout):
         # the moderator's stop-stream (plan_videochat.md M4): fires with
         # (channel_name, full_viewer_hash) for another member's line
         self._on_stop = on_stop
+        # deafen (incoming-audio mute): fires with channel_name
+        self._on_deaf = on_deaf
 
     def render(self, members, joined=False, muted=False, speaking=None,
                tx_mode=None, self_speaking=False, my_viewer="",
-               is_mod=False):
+               is_mod=False, deafened=False):
         self._members = members or []
         self._joined = joined
         self._muted = muted
@@ -1156,6 +1160,7 @@ class VoiceRow(BoxLayout):
         self._self_speaking = self_speaking
         self._my_viewer = my_viewer or ""
         self._is_mod = bool(is_mod)
+        self._deafened = bool(deafened)
         names = ", ".join(str(m.get("viewer", ""))[:4]
                           for m in self._members[:3])
         count = len(self._members)
@@ -1179,6 +1184,10 @@ class VoiceRow(BoxLayout):
             for label, m in VOICE_MODE_CHOICES:
                 self._mode_widgets["btns"][label].color = \
                     self.GREEN if m == mode else self.DIM
+            deaf = self._mode_widgets.get("deaf")
+            if deaf is not None:
+                deaf.text = "deaf" if self._deafened else "hear"
+                deaf.color = self.GREEN if self._deafened else self.DIM
         self._render_members()
 
     def _render_members(self):
@@ -1272,10 +1281,19 @@ class VoiceRow(BoxLayout):
                         size_hint_x=None, width=dp(74), hold=True,
                         cb=lambda down: self._on_ptt(self.channel_name,
                                                      down))
+        deaf = None
+        if self._on_deaf is not None:
+            deaf = _MiniTap(text="deaf" if self._deafened else "hear",
+                            color=self.GREEN if self._deafened else self.DIM,
+                            size_hint_x=None, width=dp(38),
+                            cb=lambda down: self._on_deaf(
+                                self.channel_name))
+            picks.add_widget(deaf)
         row.add_widget(picks)
         row.add_widget(hold)
         self.add_widget(row)
-        self._mode_widgets = {"row": row, "btns": btns, "hold": hold}
+        self._mode_widgets = {"row": row, "btns": btns, "hold": hold,
+                              "deaf": deaf}
 
     def _tap_dispatch(self, inst, touch):
         if not self.collide_point(*touch.pos):

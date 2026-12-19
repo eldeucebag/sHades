@@ -211,6 +211,22 @@ def main():
     check("tx-mode pick reaches the engine",
           eng3.voice_mode == "vad" and eng3._ptt_down)
 
+    # ---- deafen: the hear/deaf tap mutes INCOMING audio only ----------
+    app._voice_tap_toggle_deaf("voicerow-lane")
+    check("the deaf tap reached the engine", eng3.deafened is True)
+    app._voice_tap_toggle_deaf("voicerow-lane")
+    check("the hear tap un-deafened", eng3.deafened is False)
+    row_d = app._voice_row_for("deaf-lane", "d" * 32)
+    row_d.render([], joined=True, deafened=True)
+    check("the deafened row shows the deaf tap",
+          row_d._mode_widgets["deaf"].text == "deaf"
+          and row_d._mode_widgets["deaf"].color == row_d.GREEN,
+          row_d._mode_widgets["deaf"].text)
+    row_d.render([], joined=True, deafened=False)
+    check("the hearing row shows the hear tap",
+          row_d._mode_widgets["deaf"].text == "hear",
+          row_d._mode_widgets["deaf"].text)
+
     # ---- the moderator's stop-stream affordance (plan M4) -------------
     # a mod pressing ANOTHER member's rail line force-leaves them; the
     # row-level dispatch must yield (no join/leave/mute double-fire)

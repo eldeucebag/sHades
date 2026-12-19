@@ -156,6 +156,36 @@ def main():
           tile.image.texture is not None and tile._frames == 1,
           (tile.image.texture, tile._frames))
 
+    # ---- the tile's stop/get tap: per-stream sovereignty ---------------
+    app._video_tap_stream_stop(BOB_CAM)
+    for _ in range(4):
+        Clock.tick()
+    tile = app._video_tiles[BOB_CAM]
+    check("the stop tap denied the stream",
+          engine.denied(BOB_CAM) and tile.stopped
+          and tile.stop_tap.text == "get",
+          (engine.denied(BOB_CAM), tile.stop_tap.text))
+    check("the deny tore the link down",
+          (vw.KIND_CAM, BOB_CAM) not in engine._out_links,
+          list(engine._out_links))
+    app._video_on_roster(CID, roster)
+    engine.on_roster(CID, roster)     # a roster push must not resurrect
+    for _ in range(4):
+        Clock.tick()
+    check("a roster push keeps the denied stream down",
+          engine.denied(BOB_CAM)
+          and (vw.KIND_CAM, BOB_CAM) not in engine._out_links,
+          list(engine._out_links))
+    app._video_tap_stream_stop(BOB_CAM)
+    for _ in range(4):
+        Clock.tick()
+    check("the get tap resumed the stream",
+          not engine.denied(BOB_CAM)
+          and tile.stop_tap.text == "x"
+          and (vw.KIND_CAM, BOB_CAM) in engine._out_links,
+          (engine.denied(BOB_CAM), tile.stop_tap.text,
+           list(engine._out_links)))
+
     # ---- relay demux through the real StreamMixin ----------------------
     # (a fresh frame seq, and the bench-lane link that on_roster created
     # for bob is cleared: an undialable pair is what the relay seam is

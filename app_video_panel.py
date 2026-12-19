@@ -68,9 +68,12 @@ class VideoRelayFace(object):
 class VideoTile(object):
     """One peer's video tile: decodes jpeg bytes into a Kivy texture on
     the UI thread, rendering the LATEST frame and dropping older
-    pending ones (video wants freshness, not completeness)."""
+    pending ones (video wants freshness, not completeness). The label
+    row carries a stop tap: a press stops RECEIVING this stream
+    (engine.deny_dest); a stopped stream's tile offers "get" to
+    resume (engine.allow_dest)."""
 
-    def __init__(self, sender_dest, label=""):
+    def __init__(self, sender_dest, label="", on_stop=None):
         from kivy.uix.image import Image
         from kivy.uix.boxlayout import BoxLayout
         from kivy.uix.label import Label
@@ -80,6 +83,8 @@ class VideoTile(object):
         self._pending = None
         self._scheduled = False
         self._frames = 0
+        self._on_stop = on_stop
+        self.stopped = False
 
         self.box = BoxLayout(orientation="vertical", size_hint=(None, None),
                              size=(160, 132), padding=[2, 2, 2, 2])
@@ -90,9 +95,24 @@ class VideoTile(object):
         self.box.bind(pos=self._sync_bg, size=self._sync_bg)
         self.image = Image(allow_stretch=True, keep_ratio=False)
         self.box.add_widget(self.image)
+        row = BoxLayout(orientation="horizontal", size_hint_y=None,
+                        height=14)
         self.label = Label(text=label[:18], font_size="10sp",
-                           size_hint_y=None, height=14, color=(1, 1, 1, 0.9))
-        self.box.add_widget(self.label)
+                           size_hint_x=1, color=(1, 1, 1, 0.9))
+        row.add_widget(self.label)
+        self.stop_tap = None
+        if on_stop is not None:
+            try:
+                from client_widgets import _MiniTap
+                self.stop_tap = _MiniTap(
+                    text="x", color=(1, 1, 1, 0.55),
+                    size_hint_x=None, width=18,
+                    cb=lambda down: self._on_stop(self.sender_dest)
+                    if self._on_stop else None)
+                row.add_widget(self.stop_tap)
+            except Exception:
+                self.stop_tap = None
+        self.box.add_widget(row)
 
     def _sync_bg(self, w, _value):
         self._bg_rect.pos = w.pos
@@ -306,12 +326,19 @@ class VideoPanelMixin:
             for dest, name in want.items():
                 tile = self._video_tiles.get(dest)
                 if tile is None:
-                    tile = VideoTile(dest, label=name)
+                    tile = VideoTile(dest, label=name,
+                                     on_stop=self._video_tap_stream_stop)
                     self._video_tiles[dest] = tile
                     if self._video_strip is not None:
                         self._video_strip.add_widget(tile.box)
                 elif tile.label.text != name[:18]:
                     tile.label.text = name[:18]
+                stopped = bool(engine is not None and engine.denied(dest))
+                tile.stopped = stopped
+                if tile.stop_tap is not None:
+                    tile.stop_tap.text = "get" if stopped else "x"
+                    tile.stop_tap.color = GREEN if stopped \
+                        else (1, 1, 1, 0.55)
 
     def _video_strip_clear(self):
         with self._video_lock:
@@ -468,6 +495,23 @@ class VideoPanelMixin:
         """Share-screen toggle (the M2 entry; the scr arm of the
         generalized per-kind toggle)."""
         self._video_toggle_track(vw.KIND_SCR)
+
+    def _video_tap_stream_stop(self, dest):
+        """A tile's stop/get tap: stop RECEIVING one peer's stream (the
+        link tears down and roster syncs never re-dial) or resume it."""
+        engine = getattr(self, "_video_engine", None)
+        if engine is None:
+            return
+        if engine.denied(dest):
+            engine.allow_dest(dest)
+            self._set_status("video: receiving again (%s)" % dest[:8])
+        else:
+            engine.deny_dest(dest)
+            self._set_status("video: stream stopped (%s)" % dest[:8])
+        try:
+            Clock.schedule_once(lambda dt: self._video_strip_sync(), 0)
+        except Exception:
+            pass
 
     def _video_toggle_mute(self, kind):
         """Mute/unmute one published track: frames stop, the roster

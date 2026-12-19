@@ -335,6 +335,57 @@ def main():
           (i.fps(vw.KIND_CAM), i.frames_out))
     i.leave()
 
+    # ---- 10 (UI audit): the viewer stops/resumes one peer's stream ----
+    j = app_video.MediaEngine(viewer="J" * 64)
+    k_eng = app_video.MediaEngine(viewer="K" * 64)
+    for eng, dest in ((j, "j-cam-dest"), (k_eng, "k-cam-dest")):
+        eng.publish_track(vw.KIND_CAM, fps=10, w=320, h=240)
+        eng.set_track_dest(vw.KIND_CAM, dest)
+        eng.set_room("room-10")
+    j.set_link_factory(bench_factory(j, k_eng, "k-cam-dest", "j-cam-dest"))
+    j.start()
+    k_eng.start()
+    j.on_roster("room-10", [roster_entry("K" * 64, "k-cam-dest")])
+    deadline = time.time() + 2.0
+    while (vw.KIND_CAM, "k-cam-dest") not in j._out_links \
+            and time.time() < deadline:
+        time.sleep(0.05)
+    live_link = j._out_links.get((vw.KIND_CAM, "k-cam-dest"))
+    check("the dialer linked the peer before the stop",
+          live_link is not None, list(j._out_links))
+
+    check("deny tears the link and marks it denied",
+          j.deny_dest("k-cam-dest") == vw.KIND_CAM
+          and (vw.KIND_CAM, "k-cam-dest") not in j._out_links
+          and not live_link.alive and j.denied("k-cam-dest"),
+          (j.denied("k-cam-dest"), list(j._out_links)))
+    j.on_roster("room-10", [roster_entry("K" * 64, "k-cam-dest")])
+    time.sleep(0.3)
+    check("roster syncs never re-dial a denied stream",
+          (vw.KIND_CAM, "k-cam-dest") not in j._out_links
+          and j.denied("k-cam-dest"), list(j._out_links))
+
+    check("deny of an unknown dest refuses", j.deny_dest("nope") is None)
+    check("allow of an un-denied dest refuses",
+          j.allow_dest("nope") is False)
+
+    check("allow clears the deny and queues the re-dial",
+          j.allow_dest("k-cam-dest") is True
+          and not j.denied("k-cam-dest")
+          and (vw.KIND_CAM, "k-cam-dest") in j._dial_q,
+          (j.denied("k-cam-dest"), list(j._dial_q)))
+    deadline = time.time() + 2.0
+    while (vw.KIND_CAM, "k-cam-dest") not in j._out_links \
+            and time.time() < deadline:
+        time.sleep(0.05)
+    check("frames flow again after the resume",
+          j._out_links[(vw.KIND_CAM, "k-cam-dest")].alive,
+          list(j._out_links))
+
+    j.leave()
+    k_eng.leave()
+    check("leave clears the deny set", j._deny == set(), j._deny)
+
     print("RESULT: %d pass, %d fail" % (len(PASS), len(FAIL)))
     sys.exit(1 if FAIL else 0)
 
