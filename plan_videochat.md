@@ -274,9 +274,12 @@ law, applied to peer lanes).
     is_mod=...)`); the row's own join/leave/mute dispatch yields on an
     actionable member line; non-mods' lines are inert. The panel calls
     `voice_stop` off the UI thread and reports the result.
-- **M5 — Android.** MediaProjection (screen) + CameraX (camera) via
-  jnius; its own build-order doc when claimed. Android voice already
-  ships; Android video is deliberately NOT in v1.
+- **M5 — Android.** CLAIMED — build order in `plan_android_video.md`.
+  Ground floor landed (v0.36.80): `video_source.yuv420_to_rgb` (the
+  CameraX YUV_420_888 -> RGB converter, pure Python, exact >>8 BT.601
+  limited-range form, stride-aware) with `tests/test_video_android.py`
+  10/0. The CameraX/MediaProjection choreography needs an on-device
+  receipt before anything is claimed working on a phone.
 
 ## 7. Risks / open questions
 

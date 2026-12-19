@@ -234,6 +234,54 @@ class _Cv2Grabber(object):
                 pass
 
 
+def yuv420_to_rgb(width, height, y_plane, u_plane, v_plane,
+                  y_stride=None, u_stride=None, v_stride=None,
+                  u_pixstride=1, v_pixstride=1):
+    """One CameraX YUV_420_888 frame -> RGB bytes (w*h*3, row-major).
+
+    Pure Python: the p4a lane has no numpy. Handles the strides
+    CameraX actually hands out (row strides >= width, pixel strides 1
+    or 2 — semi-planar and planar both). 4:2:0: one U/V sample per 2x2
+    block, BT.601 limited-range (the camera's default).
+
+    Correctness lives in tests/test_video_android.py; the on-device
+    COST is a plan_android_video.md open item.
+    """
+    w = int(width)
+    h = int(height)
+    if w <= 0 or h <= 0:
+        return None
+    ys = w if y_stride is None else int(y_stride)
+    us = (w // 2) if u_stride is None else int(u_stride)
+    vs = (w // 2) if v_stride is None else int(v_stride)
+    out = bytearray(w * h * 3)
+    for row in range(h):
+        yrow = row * ys
+        crow = (row // 2)  # the chroma row this luma row shares
+        urow = crow * us
+        vrow = crow * vs
+        orow = row * w * 3
+        for col in range(w):
+            yv = y_plane[yrow + col] - 16
+            cidx = urow + (col // 2) * u_pixstride
+            cb = u_plane[cidx] - 128
+            cidx2 = vrow + (col // 2) * v_pixstride
+            cr = v_plane[cidx2] - 128
+            # BT.601 limited range, the >>8 integer form (libyuv-style,
+            # rounded): 298/256 = 1.164, 409/256 = 1.598, 516/256 =
+            # 2.016. Pure red (81, 90, 240) -> (255, 0, 0) exactly.
+            o = orow + col * 3
+            out[o] = _clamp8((298 * yv + 409 * cr + 128) >> 8)
+            out[o + 1] = _clamp8((298 * yv - 100 * cb - 208 * cr
+                                  + 128) >> 8)
+            out[o + 2] = _clamp8((298 * yv + 516 * cb + 128) >> 8)
+    return bytes(out)
+
+
+def _clamp8(v):
+    return 0 if v < 0 else (255 if v > 255 else v)
+
+
 class CameraSource(ScreenSource):
     """One camera track's capture loop body (plan_videochat.md M3).
 
