@@ -465,14 +465,20 @@ class VideoPanelMixin:
             self._video_stop_kind(kind)
             self._set_status("%s stopped" % p["label"])
         else:
-            if kind == vw.KIND_SCR and not vs.mss_available():
-                self._set_status("screen share unavailable: mss missing")
+            if kind == vw.KIND_SCR and not vs.mss_available() \
+                    and not vs.grim_available():
+                self._set_status("screen share unavailable: mss missing "
+                                 "(X11) and grim missing (Wayland)")
                 return
             if kind == vw.KIND_CAM and not vs.cam_available():
                 self._set_status("camera unavailable: opencv missing")
                 return
             if kind == vw.KIND_SCR:
-                src = vs.ScreenSource(grab=vs.mss_grab)
+                # X11/Windows: mss. wlroots Wayland (river/sway/hyprland):
+                # grim (~0.2 s/frame; the fps ladder trades to its floor)
+                src = vs.ScreenSource(
+                    grab=vs.mss_grab if vs.mss_available()
+                    else vs.grim_grab)
             else:
                 src = vs.CameraSource()
             engine.publish_track(kind, fps=p["fps"], w=p["w"], h=p["h"])

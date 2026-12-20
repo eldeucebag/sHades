@@ -232,11 +232,26 @@ def main():
     voice = FakeVoiceEngine()
     app._voice_engine = voice
     vs.mss_available = lambda: False
+    vs.grim_available = lambda: False
     app._video_toggle_share()
-    check("mss missing refuses cleanly",
+    check("mss+grim missing refuses cleanly",
           "unavailable" in app.statuses[-1] and not app._video_sharing,
           app.statuses[-1:])
+    # the Wayland arm: mss missing but grim present -> the share
+    # publishes with grim's grab (the fps ladder absorbs its ~0.2 s)
+    vs.grim_available = lambda: True
+    vs.grim_grab = lambda monitor_index=1: jpeg_bytes(960, 600, seed=11)
+    app._video_toggle_share()
+    check("grim fallback publishes the scr track on Wayland",
+          app._video_sharing and engine.fps(vw.KIND_SCR) == 8
+          and app._video_active[vw.KIND_SCR].grab is vs.grim_grab,
+          (app._video_sharing,
+           getattr(app._video_active.get(vw.KIND_SCR), "grab", None)))
+    app._video_toggle_track(vw.KIND_SCR)   # stop the grim share
+    check("the grim share stopped cleanly",
+          vw.KIND_SCR not in app._video_active and not app._video_sharing)
     vs.mss_available = lambda: True
+    vs.grim_available = lambda: False
     vs.mss_grab = lambda monitor_index=1: jpeg_bytes(960, 600, seed=3)
     app._video_toggle_share()
     check("sharing publishes the scr track",

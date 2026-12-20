@@ -20,6 +20,9 @@ never a crash: the stream degrades, the app does not.
 
 import hashlib
 import io
+import os
+import shutil
+import subprocess
 import time
 
 from PIL import Image
@@ -63,6 +66,38 @@ def mss_grab(monitor_index=1):
             return Image.frombytes("RGB", shot.size, shot.rgb)
     except Exception as e:
         raise ScreenCaptureUnavailable("grab failed: %r" % e)
+
+
+def grim_available():
+    """wlroots-family Wayland screen capture via the grim tool (river,
+    sway, hyprland...). Optional EXTERNAL tool, resolved at call time:
+    no Wayland session or no grim binary -> False (the client hides the
+    control with a named refusal; the import-cleanliness law)."""
+    if os.environ.get("WAYLAND_DISPLAY") is None:
+        return False
+    return shutil.which("grim") is not None
+
+
+def grim_grab(monitor_index=1):
+    """One full-screen grab via grim (all outputs composited) as a PIL
+    Image (RGB), or raise ScreenCaptureUnavailable. monitor_index is
+    accepted for grab-signature compatibility and ignored: grim without
+    -o composites every output. Measured ~0.2 s/frame on river — the
+    engine's fps ladder trades to its floor, which is exactly the
+    contract slow sources already satisfy."""
+    try:
+        raw = subprocess.run(["grim", "-"], capture_output=True,
+                             timeout=5)
+    except Exception as e:
+        raise ScreenCaptureUnavailable("grim failed: %r" % e)
+    if raw.returncode != 0 or not raw.stdout:
+        raise ScreenCaptureUnavailable(
+            "grim capture failed: %s"
+            % raw.stderr.decode("utf-8", "replace")[:120])
+    try:
+        return Image.open(io.BytesIO(raw.stdout)).convert("RGB")
+    except Exception as e:
+        raise ScreenCaptureUnavailable("grim frame undecodable: %r" % e)
 
 
 def downscale(img, max_w=MAX_W, max_h=MAX_H):

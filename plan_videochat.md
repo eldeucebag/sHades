@@ -443,9 +443,14 @@ law, applied to peer lanes).
 - MJPEG bitrate on noisy screen content: the ladder trades to 240p/q30
   before dropping below 2 fps; a future VP8 track (libvpx ctypes)
   cuts bitrate ~5–10× if MJPEG proves too fat for relay-heavy guilds.
-- Wayland screen capture needs the desktop portal, not mss — v1 is
-  X11 + Windows; Wayland users get "share unavailable" (named reason),
-  portal support queued behind M5.
+- Wayland screen capture: LANDED for the wlroots family (v0.36.83) —
+  the scr arm falls back to `grim` when mss is absent (river/sway/
+  hyprland; measured ~0.2 s/frame on river, which the fps ladder
+  trades to its floor; `tests/test_video_grim.py` runs REAL captures
+  when a Wayland session with grim exists and skips by name on CI).
+  The portal/PipeWire path (GNOME/KDE, per-output capture, window-only
+  capture) is still future work; v1 is X11 + Windows + wlroots-Wayland,
+  and everyone else gets "share unavailable" (named reason).
 - Two destination aspects (`vcam`/`vscr`) per publishing member double
   the dial count per viewer (≤ 8 links for 4 peers) — RNS handles
   concurrent links per identity, and the dialer paces them; if link
