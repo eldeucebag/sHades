@@ -77,13 +77,16 @@ def is_backdrop(w, screen):
 
 
 def make_in_drawer(screen):
-    """True if the widget is a drawer or lives inside one (drawers slide
-    over the chat by design, so drawer content overlapping the chat is
-    not a collision). KV ids live in the screen's ids dict -- widgets
+    """True if the widget is a drawer (or the drawer scrim) or lives
+    inside one. Drawers slide over the chat by design, and since v0.32
+    the scrim lives in the chat body as a deliberate modal overlay (it
+    dims the chat and eats taps while a drawer is open — narrow widths
+    only), so its overlap with the chat content is designed behavior,
+    not a collision. KV ids live in the screen's ids dict -- widgets
     do not carry an .id attribute themselves -- and the ids dict holds
     WeakProxies, so drawers are compared with ==, never with id()/is."""
     drawers = []
-    for key in DRAWER_IDS:
+    for key in DRAWER_IDS + ("drawer_scrim",):
         w = screen.ids.get(key)
         if w is not None:
             drawers.append(w)
@@ -128,6 +131,7 @@ class OverflowProbe(sHadesClientApp):
     def scan(self, screen):
         over, lap = [], []
         in_drawer = make_in_drawer(screen)
+
         def walk(w, parent):
             if w is not screen and invisible(w):
                 return
@@ -147,6 +151,7 @@ class OverflowProbe(sHadesClientApp):
             kids = [c for c in w.children
                     if c.width > 0 and c.height > 0
                     and not has_zero_ancestor(c)]
+            scrim = screen.ids.get("drawer_scrim")
             for i in range(len(kids)):
                 for j in range(i + 1, len(kids)):
                     a, b = kids[i], kids[j]
@@ -154,6 +159,13 @@ class OverflowProbe(sHadesClientApp):
                             or invisible(a) or invisible(b)
                             or is_backdrop(a, screen)
                             or is_backdrop(b, screen)):
+                        continue
+                    # the scrim is a deliberate modal dimmer: it covers
+                    # the chat (and sits under the open drawer) while a
+                    # drawer is open — its overlap with anything is
+                    # designed behavior, never a collision
+                    if (scrim is not None
+                            and (a == scrim or b == scrim)):
                         continue
                     ax, ay, ax2, ay2 = wrect(a)
                     bx, by, bx2, by2 = wrect(b)
@@ -250,6 +262,46 @@ class OverflowProbe(sHadesClientApp):
         self.check(not lap, "main (reply draft shown): no two siblings "
                    "overlap (%d) %r" % (len(lap), lap[:3]))
         self.reply_draft = ""
+        # the narrow pass: the same main states at a phone-like width,
+        # where the drawers become overlays and the scrim arms (a real
+        # tiling WM can hand the app this geometry, and Android M5
+        # will). Window.size sticks under xvfb; a WM may resize, and
+        # the checks measure whatever geometry actually resulted.
+        Window.size = (342, 384)
+        Clock.schedule_once(self.main_narrow, 0.9)
+
+    def main_narrow(self, dt):
+        over, lap = self.scan(self.root.get_screen("main"))
+        self.check(not over, "main (narrow): no child extends past its "
+                   "parent (%d) %r" % (len(over), over[:3]))
+        self.check(not lap, "main (narrow): no two siblings overlap "
+                   "(%d) %r" % (len(lap), lap[:3]))
+        main = self.root.get_screen("main")
+        main.toggle_left()
+        Clock.schedule_once(self.main_narrow_left, 0.7)
+
+    def main_narrow_left(self, dt):
+        over, lap = self.scan(self.root.get_screen("main"))
+        self.check(not over, "main (narrow, channels open): no child "
+                   "extends past its parent (%d) %r"
+                   % (len(over), over[:3]))
+        self.check(not lap, "main (narrow, channels open): no two "
+                   "siblings overlap (%d) %r" % (len(lap), lap[:3]))
+        main = self.root.get_screen("main")
+        main.toggle_left()
+        main.toggle_right()
+        Clock.schedule_once(self.main_narrow_right, 0.7)
+
+    def main_narrow_right(self, dt):
+        over, lap = self.scan(self.root.get_screen("main"))
+        self.check(not over, "main (narrow, members open): no child "
+                   "extends past its parent (%d) %r"
+                   % (len(over), over[:3]))
+        self.check(not lap, "main (narrow, members open): no two "
+                   "siblings overlap (%d) %r" % (len(lap), lap[:3]))
+        main = self.root.get_screen("main")
+        main.toggle_right()
+        Window.size = (1280, 720)
         print("PASS: %d  FAIL: %d" % (self.passes, len(self.failures)),
               flush=True)
         self.stop()

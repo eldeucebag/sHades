@@ -1,5 +1,6 @@
 #:import dp kivy.metrics.dp
 #:import sp kivy.metrics.sp
+#:import StackLayout kivy.uix.stacklayout.StackLayout
 #:import get_color_from_hex kivy.utils.get_color_from_hex
 #:import MDApp kivymd.app.MDApp
 #:import scaled ui_scale.scaled
@@ -471,10 +472,11 @@
                 MDButtonText:
                     text: 'Slash commands'
                     text_color: app.theme_colors['text']
-            BoxLayout:
+            StackLayout:
                 size_hint_y: None
-                height: dp(50)
+                height: self.minimum_height
                 spacing: dp(10)
+                padding: [0, dp(6)]
                 FancyMDButton:
                     variant: 'primary'
                     size_hint_x: None

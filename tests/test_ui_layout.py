@@ -3,6 +3,7 @@
 
 import os
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
@@ -15,12 +16,12 @@ from kivy_client import sHadesClientApp  # noqa: E402
 class LayoutProbe(sHadesClientApp):
     def on_start(self):
         self.failures = []
-        # 2.2s, not 1.2s: the fork-merge boot adds one screen + four real
-        # font loads, and KivyMD textfields width-settle ~1s after the
-        # first frame (probed at 52 -> 420 at dt=1.0). The check samples
-        # the SETTLED geometry either way; it still fails on real width
-        # regressions.
-        Clock.schedule_once(self.check_connect, 2.2)
+        # KivyMD textfields width-settle ~1s after the first frame on a
+        # fast machine (probed at 52 -> 420 at dt=1.0) and later on slow
+        # ones (software GL). Poll until settled or the deadline passes;
+        # a real width regression still fails the check at the deadline.
+        self._settle_deadline = time.time() + 12
+        Clock.schedule_once(self.check_connect, 1.2)
 
     def check(self, condition, message):
         print(("PASS " if condition else "FAIL ") + message, flush=True)
@@ -31,6 +32,10 @@ class LayoutProbe(sHadesClientApp):
         screen = self.root.get_screen("connect")
         fields = [screen.ids[k] for k in
                   ("hub_address", "username", "advanced_toggle")]
+        if (time.time() < self._settle_deadline
+                and any(w.width < dp(220) for w in fields)):
+            Clock.schedule_once(self.check_connect, 0.4)
+            return
         self.check(all(w.width >= dp(220) for w in fields),
                    "connection controls retain a readable width on mobile")
         self.check(all(0 <= w.to_window(*w.pos)[0]
@@ -154,6 +159,13 @@ class LayoutProbe(sHadesClientApp):
 
     def check_wide_chat(self, dt):
         main = self.root.get_screen("main")
+        if main.width < dp(720):
+            # a tiling WM may refuse the resize: the desktop-mode
+            # assertions need the wide geometry they are named for
+            print("SKIP  desktop drawer/scrim checks (window is %dx%d)"
+                  % (main.width, main.height), flush=True)
+            self.stop()
+            return
         drawer = main.ids.left_sidebar
         chat = main.ids.chat_screen
         self.check(chat.x >= drawer.right - 1 and chat.width + drawer.width <= main.width + 1,
