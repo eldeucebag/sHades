@@ -441,8 +441,18 @@ law, applied to peer lanes).
   battery on the VPS: every earlier run failed exactly one assertion,
   the relay lane's e2e p95.
 - MJPEG bitrate on noisy screen content: the ladder trades to 240p/q30
-  before dropping below 2 fps; a future VP8 track (libvpx ctypes)
-  cuts bitrate ~5–10× if MJPEG proves too fat for relay-heavy guilds.
+  before dropping below 2 fps. **VP8 ground floor LANDED (v0.36.84):**
+  `video_codec.py` — libvpx via ctypes (encoder/decoder, RGB↔I420 in
+  the exact >>8 BT.601 pair, keyframe forcing), `tests/test_video_
+  codec.py` 9/0 with the measured receipt: the same noisy 320×240
+  sequence costs **26× less in VP8 at 300 kbps than MJPEG q65** (1274
+  vs 33548 B/frame). The ctypes structs are transcribed from the
+  installed 1.16 headers (the _ver ABI constants: encoder 39, decoder
+  12) and every step fail-fasts on the library's own error codes.
+  NOT integrated yet — the next stage changes semantics: the wire
+  flags byte, and the reassembler must become keyframe-aware (a
+  complete non-key frame after a gap is undecodable; render-only-
+  keyframes-after-gap), plus the tile's non-JPEG decode path.
 - Wayland screen capture: LANDED for the wlroots family (v0.36.83) —
   the scr arm falls back to `grim` when mss is absent (river/sway/
   hyprland; measured ~0.2 s/frame on river, which the fps ladder
