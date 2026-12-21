@@ -49,8 +49,11 @@ def jpeg_size(rgb, w, h, quality=65):
 
 def main():
     if not vc.vpx_available():
-        check("libvpx present", False, "vpx_available() is False — the "
-              "optional library is missing on this machine")
+        # libvpx is an OPTIONAL library: a machine without it skips the
+        # whole battery by name (CI has no libvpx; the import-cleanliness
+        # law says a missing wheel is a named refusal, never a failure)
+        print("SKIP  all VP8 checks (libvpx missing on this machine)",
+              flush=True)
         print("RESULT: %d pass, %d fail" % (len(PASS), len(FAIL)))
         sys.exit(1 if FAIL else 0)
     check("libvpx present", True)
