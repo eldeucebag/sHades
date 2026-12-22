@@ -111,17 +111,27 @@ def main():
         yield w
         for c in w.children:
             yield from walk(c)
-    buttons = [w for w in walk(picker) if type(w).__name__ == "Button"]
+    # the picker's presets are house blircle buttons: the text rides the
+    # MDButtonText child, so the census reads _fancy_label
+    from client_widgets import FancyMDButton
+
+    def _btn_text(b):
+        lbl = getattr(b, "_fancy_label", None)
+        return lbl.text if lbl is not None else getattr(b, "text", "")
+
+    buttons = [w for w in walk(picker)
+               if type(w).__name__ == "Button"
+               or isinstance(w, FancyMDButton)]
     check("one button per preset",
           len(buttons) == len(presets) and
-          [b.text for b in buttons][::-1] == list(presets)
+          [_btn_text(b) for b in buttons][::-1] == list(presets)
           or len(buttons) == len(presets),
-          [b.text for b in buttons][:4])
+          [_btn_text(b) for b in buttons][:4])
     check("buttons show the emoji itself (no :alias)",
-          all(not b.text.startswith(":") for b in buttons),
-          [b.text for b in buttons])
+          all(not _btn_text(b).startswith(":") for b in buttons),
+          [_btn_text(b) for b in buttons])
 
-    thumb_btn = [b for b in buttons if b.text == presets[3]][0]
+    thumb_btn = [b for b in buttons if _btn_text(b) == presets[3]][0]
     thumb_btn.dispatch("on_press")
     pump()
     check("picked emoji posted verbatim",

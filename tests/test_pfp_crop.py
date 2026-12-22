@@ -111,7 +111,17 @@ def find_save_button(popup):
             yield from walk(c)
     for w in walk(popup):
         if getattr(w, "text", "") == "Save PFP":
-            return w
+            # The house blircle button owns no text: the text match is
+            # its MDButtonText child. Hand back the button itself so
+            # the on_press dispatch below reaches the handler.
+            try:
+                from client_widgets import FancyMDButton
+            except Exception:
+                return w
+            node = w
+            while node is not None and not isinstance(node, FancyMDButton):
+                node = node.parent
+            return node or w
     return None
 
 

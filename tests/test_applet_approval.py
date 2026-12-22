@@ -116,28 +116,51 @@ def main():
           approver.decide("get_state", "/page/x.mu") is False)
 
     # ---- 6. the real modal ------------------------------------------------
-    from ui_applet_approval import default_prompt
-    answered = {}
-    modal = default_prompt("get_state", "/page/guild/panel.mu",
-                           lambda v: answered.setdefault("v", v))
-    pump(0.2)
-    from kivy.uix.button import Button
-    widgets = list(modal.walk())
-    labels = [w.text for w in widgets if hasattr(w, "text")]
-    check("6a the modal opens and names the capability",
-          modal is not None and any("get_state" in t for t in labels),
-          labels)
-    btn_texts = [w.text for w in widgets if isinstance(w, Button)]
-    check("6b the modal offers allow / always / deny",
-          set(["Allow once", "Always", "Deny"]).issubset(set(btn_texts)),
-          btn_texts)
-    # press "Allow once"
-    for w in widgets:
-        if isinstance(w, Button) and getattr(w, "text", "") == "Allow once":
-            w.dispatch("on_release")
-    pump(0.2)
-    check("6c pressing Allow once answers the request",
-          answered.get("v") == ALLOW_ONCE, answered)
+    # The modal's buttons are the house blircle widgets (KivyMD), so the
+    # real prompt must be driven under a minimal MDApp (house probe
+    # pattern); sections 1-5b use fake prompts and need no app.
+    from kivymd.app import MDApp
+    from client_widgets import FancyMDButton
+
+    class _PromptProbe(MDApp):
+        def build(self):
+            from kivy.uix.boxlayout import BoxLayout
+            Clock.schedule_once(self._run, 0.2)
+            return BoxLayout()
+
+        def _run(self, dt):
+            try:
+                from ui_applet_approval import default_prompt
+                answered = {}
+                modal = default_prompt("get_state", "/page/guild/panel.mu",
+                                       lambda v: answered.setdefault("v", v))
+                pump(0.2)
+                widgets = list(modal.walk())
+                labels = [w.text for w in widgets if hasattr(w, "text")]
+                check("6a the modal opens and names the capability",
+                      modal is not None
+                      and any("get_state" in t for t in labels), labels)
+                btn_texts = [w._fancy_label.text for w in widgets
+                             if isinstance(w, FancyMDButton)]
+                check("6b the modal offers allow / always / deny",
+                      set(["Allow once", "Always", "Deny"])
+                      .issubset(set(btn_texts)), btn_texts)
+                # press "Allow once"
+                for w in widgets:
+                    if isinstance(w, FancyMDButton) and \
+                            w._fancy_label.text == "Allow once":
+                        w.dispatch("on_release")
+                pump(0.2)
+                check("6c pressing Allow once answers the request",
+                      answered.get("v") == ALLOW_ONCE, answered)
+            except Exception as e:
+                import traceback
+                traceback.print_exc()
+                check("6 the real modal runs", False, repr(e))
+            finally:
+                self.stop()
+
+    _PromptProbe().run()
 
     print("applet approval: %d checks, %d failed" % (len(PASS) + len(FAIL),
                                                      len(FAIL)))

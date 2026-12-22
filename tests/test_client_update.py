@@ -336,7 +336,7 @@ def span(fn):
 
 upd = span("_open_update_prompt")
 check("consent popup offers the kit before the install",
-      'Button(text="Save kit first")' in upd
+      '_fancy_button("secondary", "Save kit first"' in upd
       and "open_recovery_sheet" in upd
       and upd.index("Save kit first") < upd.index(
           "Download and install"))

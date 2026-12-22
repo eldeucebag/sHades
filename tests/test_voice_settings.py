@@ -248,11 +248,16 @@ def main():
 
         # mode re-picks rebuild their row in place; the old rowsite
         # must not stack duplicates every tap
+        # the mode picks are house blircle buttons: their text rides the
+        # MDButtonText child (_fancy_label), the button itself is textless
+        def _btn_txt(b):
+            lbl = getattr(b, "_fancy_label", None)
+            return lbl.text if lbl is not None else getattr(b, "text", "")
+
         def _mode_rows(pginst):
             return [ch for ch in pginst.children
                     if isinstance(ch, _BL) and len(ch.children) == 4
-                    and any(getattr(b, "text", "") in ("always", "ptt",
-                                                       "voc")
+                    and any(_btn_txt(b) in ("always", "ptt", "voc")
                             for b in ch.children)]
         n0 = len(_mode_rows(pg))
         pg._pick_mode("ptt")
