@@ -18,6 +18,7 @@ available.
 import threading
 
 from client_util import dlog
+from client_widgets import _fancy_button
 
 GOVERNANCE_VERDICTS = ("uphold", "reject", "escalate", "abstain")
 GOVERNANCE_OUTCOMES = ("upheld", "rejected", "escalated", "withdrawn")
@@ -157,7 +158,6 @@ class GovernancePanelMixin(object):
             return self._gov_panel
         try:
             from kivy.uix.boxlayout import BoxLayout
-            from kivy.uix.button import Button
             from kivy.uix.label import Label
             from kivy.uix.scrollview import ScrollView
         except Exception as e:
@@ -177,7 +177,8 @@ class GovernancePanelMixin(object):
                             height=dp(32))
         for label, handler in (("Refresh", self._governance_panel_refresh),
                                ("Export", self._governance_export)):
-            button = Button(text=label, size_hint_x=None, width=dp(90))
+            button = _fancy_button("secondary", label, size_hint_x=None,
+                                   width=dp(90))
             button.bind(on_release=lambda *_a, h=handler: h())
             actions.add_widget(button)
         panel.add_widget(head)
@@ -194,10 +195,6 @@ class GovernancePanelMixin(object):
         """Render what the hub gave us — and nothing else."""
         if self._gov_case_box is None or self._gov_detail is None:
             return
-        try:
-            from kivy.uix.button import Button
-        except Exception:
-            return
         box, detail = self._gov_case_box, self._gov_detail
         with self._gov_lock:
             cases = list(self._gov_cases)
@@ -207,7 +204,8 @@ class GovernancePanelMixin(object):
         for row in cases:
             label = "%s  [%s]" % (row.get("title") or "(untitled)",
                                   row.get("status") or "?")
-            button = Button(text=label, size_hint_y=None, height=dp(28))
+            button = _fancy_button("secondary", label, size_hint_y=None,
+                                   height=dp(28))
             cid = row.get("case_id")
             button.bind(on_release=lambda *_a, c=cid: self._governance_open(c))
             box.add_widget(button)
@@ -626,7 +624,6 @@ class GovernanceConsoleMixin(object):
         if self._gov_content is None:
             return
         try:
-            from kivy.uix.button import Button
             from kivy.uix.label import Label
         except Exception:
             return
@@ -648,8 +645,8 @@ class GovernanceConsoleMixin(object):
                 box.add_widget(Label(text=str(text)[:120], size_hint_y=None,
                                      height=dp(24), color=bright))
                 continue
-            button = Button(text=str(text)[:120], size_hint_y=None,
-                            height=dp(30))
+            button = _fancy_button("secondary", str(text)[:120],
+                                   size_hint_y=None, height=dp(30))
             button.bind(on_release=lambda *_a, h=action: self._governance_run(
                 h))
             box.add_widget(button)
@@ -700,7 +697,6 @@ class GovernanceConsoleMixin(object):
         try:
             from kivy.clock import Clock
             from kivy.uix.boxlayout import BoxLayout
-            from kivy.uix.button import Button
             from kivy.uix.label import Label
             from kivy.uix.modalview import ModalView
             from kivy.uix.scrollview import ScrollView
@@ -717,7 +713,8 @@ class GovernanceConsoleMixin(object):
                          height=dp(36), spacing=dp(6))
         head.add_widget(Label(text="Governance", bold=True,
                               color=self.theme_colors.get("primary", "#88c0d0")))
-        close = Button(text="Close", size_hint_x=None, width=dp(80))
+        close = _fancy_button("secondary", "Close", size_hint_x=None,
+                              width=dp(80))
         head.add_widget(close)
         root.add_widget(head)
 
@@ -729,8 +726,9 @@ class GovernanceConsoleMixin(object):
         rail_box.bind(width=lambda _w, _v: setattr(
             rail_box, "size_hint_x", None))
         for key, label in GOVERNANCE_SECTIONS:
-            button = Button(text=label, size_hint=(None, None),
-                            size=(dp(96), dp(34)))
+            button = _fancy_button("secondary", label,
+                                   size_hint=(None, None),
+                                   size=(dp(96), dp(34)))
             button.bind(on_release=lambda *_a, k=key:
                         self._governance_select(k))
             rail_box.add_widget(button)
@@ -750,7 +748,8 @@ class GovernanceConsoleMixin(object):
                          height=dp(38), spacing=dp(4))
         entry = TextInput(multiline=False, hint_text="input for this section")
         foot.add_widget(entry)
-        act = Button(text="Apply", size_hint_x=None, width=dp(80))
+        act = _fancy_button("primary", "Apply", size_hint_x=None,
+                            width=dp(80))
         foot.add_widget(act)
         root.add_widget(foot)
         self._gov_input = entry

@@ -39,7 +39,7 @@ import client_util
 # ---------------------------------------------------------------------------
 # P11 version bridge: the running build knows its own version.
 # ---------------------------------------------------------------------------
-APP_VERSION = "0.36.84"
+APP_VERSION = "0.36.85"
 
 # buildozer.spec, kivy_client.APP_VERSION and sHades.SERVER_VERSION must all
 # match (tests/test_update_meta.py keeps them in lockstep). On-device the
@@ -96,7 +96,6 @@ try:
     from kivy.uix.behaviors import ButtonBehavior
     from kivy.uix.filechooser import FileChooserListView
     from kivy.uix.popup import Popup
-    from kivy.uix.button import Button
     from kivy.uix.textinput import TextInput
     from kivy.uix.widget import Widget
     from kivy.graphics import Color, Ellipse, Line, Rectangle, RoundedRectangle
@@ -259,6 +258,7 @@ from client_widgets import (  # noqa: E402, F401
     _AudioAttachRow, ImageCache, ContextMenuMixin, ContextMenuOverlay,
     MeshPulse, MeshConstellation, SkeletonRow, FancyMDButton,
     ClickableLabel, ChannelButton, _app_data_dir, cache_dir,
+    _fancy_button,
 )  # noqa: E402, F401
 from app_channels import ChannelsMixin  # noqa: E402
 from app_settings import SettingsMixin  # noqa: E402
@@ -2451,12 +2451,11 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
         status.bind(width=lambda w, v: setattr(w, "text_size", (v, None)))
         box.add_widget(status)
         actions = BoxLayout(size_hint_y=None, height=dp(48), spacing=dp(8))
-        save = Button(text="Save kit", background_normal="",
-                      background_color=self.theme_colors["primary"],
-                      color=self.theme_colors["btn_text"])
-        later = Button(text="Skip for now" if onboarding_name is not None else "Close",
-                       background_normal="", background_color=self.theme_colors["sidebar_ctrl"],
-                       color=self.theme_colors["text"])
+        save = _fancy_button("primary", "Save kit", size_hint=(1, 1))
+        later = _fancy_button(
+            "secondary",
+            "Skip for now" if onboarding_name is not None else "Close",
+            size_hint=(1, 1))
         actions.add_widget(save)
         actions.add_widget(later)
         box.add_widget(actions)
@@ -2538,7 +2537,8 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
         phrase = TextInput(password=True, multiline=False, hint_text="Transfer phrase",
                            size_hint_y=None, height=dp(44))
         box.add_widget(phrase)
-        show = Button(text="Show transfer QR", size_hint_y=None, height=dp(46))
+        show = _fancy_button("primary", "Show transfer QR",
+                             size_hint_y=None, height=dp(46))
         box.add_widget(show)
         sheet = Popup(title="Transfer identity", content=box, size_hint=(0.86, 0.4))
 
@@ -2710,12 +2710,11 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
                 chooser.path = os.path.expanduser("~")
             box.add_widget(chooser)
         actions = BoxLayout(size_hint_y=None, height=dp(46), spacing=dp(8))
-        restore_btn = Button(text="Choose kit" if self._android_platform() else "Restore selected",
-                             background_normal="", background_color=self.theme_colors["primary"],
-                             color=self.theme_colors["btn_text"])
-        cancel = Button(text="Cancel", background_normal="",
-                        background_color=self.theme_colors["sidebar_ctrl"],
-                        color=self.theme_colors["text"])
+        restore_btn = _fancy_button(
+            "primary",
+            "Choose kit" if self._android_platform() else "Restore selected",
+            size_hint=(1, 1))
+        cancel = _fancy_button("secondary", "Cancel", size_hint=(1, 1))
         actions.add_widget(restore_btn)
         actions.add_widget(cancel)
         box.add_widget(actions)
@@ -2751,8 +2750,8 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
             else:
                 status.text = "Select a kit file first."
 
-        scan_btn = Button(text="Scan transfer QR",
-                          size_hint_y=None, height=dp(44))
+        scan_btn = _fancy_button("primary", "Scan transfer QR",
+                                 size_hint_y=None, height=dp(44))
 
         def accept_qr(value):
             try:
@@ -5053,9 +5052,11 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
         # (recovery.open_recovery_sheet) exports identity + username +
         # friends + servers outside the app sandbox BEFORE the install
         # intent is offered
-        kit = Button(text="Save kit first")
-        go = Button(text="Download and install")
-        cancel = Button(text="Not now")
+        kit = _fancy_button("secondary", "Save kit first",
+                            size_hint=(1, 1))
+        go = _fancy_button("primary", "Download and install",
+                           size_hint=(1, 1))
+        cancel = _fancy_button("secondary", "Not now", size_hint=(1, 1))
         row.add_widget(kit)
         row.add_widget(go)
         row.add_widget(cancel)
@@ -5179,12 +5180,13 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
                             foreground_color=self.theme_colors['text'],
                             cursor_color=self.theme_colors['text'])
         row.add_widget(text_in)
-        send = Button(text="send", size_hint_x=None, width=70,
-                      size_hint_y=None, height=scaled(40),
-                      font_size=sp(14), pos_hint={"center_y": 0.5})
+        send = _fancy_button("primary", "send", size_hint_x=None, width=70,
+                             size_hint_y=None, height=scaled(40),
+                             font_size=sp(14), pos_hint={"center_y": 0.5})
         row.add_widget(send)
         box.add_widget(row)
-        close = Button(text="close", size_hint_y=None, height=scaled(40))
+        close = _fancy_button("secondary", "close",
+                              size_hint_y=None, height=scaled(40))
         box.add_widget(close)
         popup = Popup(title="dm", content=box, size_hint=(0.7, 0.7))
         self._dm_popup = popup
@@ -6505,7 +6507,6 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
         """
         from kivy.uix.popup import Popup
         from kivy.uix.boxlayout import BoxLayout
-        from kivy.uix.button import Button
 
         editor = PFPEditorWidget(source=path)
 
@@ -6514,16 +6515,12 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
             height=dp(44),
             spacing=dp(10),
         )
-        save_btn = Button(text="Save PFP",
-                          size_hint_y=None, height=scaled(dp(44)),
-                          pos_hint={"center_y": 0.5},
-                          background_color=self.theme_colors['primary'],
-                          color=self.theme_colors['btn_text'])
-        cancel_btn = Button(text="Cancel",
-                            size_hint_y=None, height=scaled(dp(44)),
-                            pos_hint={"center_y": 0.5},
-                            background_color=self.theme_colors['sidebar_ctrl'],
-                            color=self.theme_colors['text_muted'])
+        save_btn = _fancy_button("primary", "Save PFP",
+                                 size_hint_y=None, height=scaled(dp(44)),
+                                 pos_hint={"center_y": 0.5})
+        cancel_btn = _fancy_button("secondary", "Cancel",
+                                   size_hint_y=None, height=scaled(dp(44)),
+                                   pos_hint={"center_y": 0.5})
         btn_box.add_widget(save_btn)
         btn_box.add_widget(cancel_btn)
 

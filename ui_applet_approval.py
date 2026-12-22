@@ -24,12 +24,15 @@ from kivy.clock import Clock
 try:
     from kivy.metrics import dp
     from kivy.uix.boxlayout import BoxLayout
-    from kivy.uix.button import Button
     from kivy.uix.label import Label
     from kivy.uix.modalview import ModalView
     KIVY = True
 except Exception:  # pragma: no cover
     KIVY = False
+
+# The house blircle buttons (client_widgets imports Kivy guarded itself,
+# so this is safe with or without a display).
+from client_widgets import _fancy_button  # noqa: E402
 
 ALLOW_ONCE = "allow_once"
 ALLOW_ALWAYS = "allow_always"
@@ -57,10 +60,10 @@ def default_prompt(capability, page, respond):
             pass
         respond(answer)
 
-    for label, answer in (("Allow once", ALLOW_ONCE),
-                          ("Always", ALLOW_ALWAYS),
-                          ("Deny", DENY)):
-        btn = Button(text=label, size_hint_x=1)
+    for label, answer, variant in (("Allow once", ALLOW_ONCE, "primary"),
+                                   ("Always", ALLOW_ALWAYS, "accent"),
+                                   ("Deny", DENY, "danger")):
+        btn = _fancy_button(variant, label, size_hint=(1, 1))
         btn.bind(on_release=lambda _i, a=answer: finish(a))
         buttons.add_widget(btn)
     content.add_widget(buttons)

@@ -13,12 +13,12 @@ from ui_scale import scaled
 import threading
 import time
 from client_util import md_to_kivy
+from client_widgets import _fancy_button
 
 # Kivy (guarded so the module can be imported for linting without Kivy present)
 try:
     from kivy.app import App
     from kivy.uix.boxlayout import BoxLayout
-    from kivy.uix.button import Button
     from kivy.clock import Clock
     from kivy.uix.gridlayout import GridLayout
     from kivy.uix.label import Label
@@ -83,16 +83,20 @@ class MenusMixin:
             return pick
 
         for label, k in self.CHANNEL_KIND_LABELS:
-            btn = Button(text=label, font_size=sp(13),
-                         background_color=((0.2, 0.35, 0.2, 1) if k == "chat"
-                                           else (0.2, 0.2, 0.25, 1)))
+            btn = _fancy_button(
+                "secondary", label, font_size=sp(13),
+                fill_rgba=((0.2, 0.35, 0.2, 1) if k == "chat"
+                           else (0.2, 0.2, 0.25, 1)),
+                size_hint=(1, 1))
             kind_btns[k] = btn
             btn.bind(on_press=make_pick(k))
             kind_box.add_widget(btn)
-        create_btn = Button(text="create", size_hint_y=None, height=scaled(40),
-                            font_size=sp(14))
+        create_btn = _fancy_button("primary", "create",
+                                   size_hint_y=None, height=scaled(40),
+                                   font_size=sp(14))
         box.add_widget(create_btn)
-        close = Button(text="close", size_hint_y=None, height=scaled(40))
+        close = _fancy_button("secondary", "close",
+                              size_hint_y=None, height=scaled(40))
         box.add_widget(close)
         popup = Popup(title="create channel", content=box,
                       size_hint=(0.7, 0.5))
@@ -148,12 +152,14 @@ class MenusMixin:
                             foreground_color=self.theme_colors['text'],
                             cursor_color=self.theme_colors['text'])
         row.add_widget(name_in)
-        create_btn = Button(text="create", size_hint_x=None, width=70,
-                            size_hint_y=None, height=scaled(40),
-                            font_size=sp(14), pos_hint={"center_y": 0.5})
+        create_btn = _fancy_button("primary", "create", size_hint_x=None,
+                                   width=70, size_hint_y=None,
+                                   height=scaled(40), font_size=sp(14),
+                                   pos_hint={"center_y": 0.5})
         row.add_widget(create_btn)
         box.add_widget(row)
-        close = Button(text="close", size_hint_y=None, height=scaled(40))
+        close = _fancy_button("secondary", "close",
+                              size_hint_y=None, height=scaled(40))
         box.add_widget(close)
         popup = Popup(title="roles", content=box, size_hint=(0.7, 0.6))
         self._popup = popup
@@ -200,9 +206,10 @@ class MenusMixin:
                                     "roles: %s" % res.get("error", "failed")), 0)
                     threading.Thread(target=work, daemon=True).start()
                 mark = "[x] " if member else "[  ] "
-                btn = Button(text=mark + r["name"], size_hint_y=None,
-                             height=scaled(24), font_size=sp(13),
-                             background_color=(0.2, 0.2, 0.25, 1))
+                btn = _fancy_button("secondary", mark + r["name"],
+                                    font_size=sp(13), size_hint_y=None,
+                                    height=scaled(24),
+                                    fill_rgba=(0.2, 0.2, 0.25, 1))
                 btn.bind(on_press=toggle)
                 grid.add_widget(btn)
 
@@ -283,11 +290,13 @@ class MenusMixin:
                     print("edit failed:", repr(e))
             threading.Thread(target=work, daemon=True).start()
             popup_holder["p"].dismiss()
-        save_btn = Button(text="save", size_hint_y=None, height=scaled(dp(40)),
-                          pos_hint={"center_y": 0.5})
+        save_btn = _fancy_button("primary", "save", size_hint_y=None,
+                                 height=scaled(dp(40)),
+                                 pos_hint={"center_y": 0.5})
         save_btn.bind(on_press=save)
-        cancel_btn = Button(text="cancel", size_hint_y=None,
-                            height=scaled(dp(40)), pos_hint={"center_y": 0.5})
+        cancel_btn = _fancy_button("secondary", "cancel", size_hint_y=None,
+                                   height=scaled(dp(40)),
+                                   pos_hint={"center_y": 0.5})
         cancel_btn.bind(on_press=lambda *a: popup_holder["p"].dismiss())
         row.add_widget(save_btn)
         row.add_widget(cancel_btn)
@@ -310,8 +319,8 @@ class MenusMixin:
                           padding=[dp(2)] * 2)
         grid.bind(minimum_height=grid.setter("height"))
         for emoji in self.REACTION_PRESETS:
-            btn = Button(text=emoji, font_size=sp(18),
-                         size_hint_y=None, height=scaled(dp(44)))
+            btn = _fancy_button("secondary", emoji, font_size=sp(18),
+                                size_hint_y=None, height=scaled(dp(44)))
             btn.bind(on_press=lambda inst, m=msg_id, em=emoji:
                      (self._toggle_reaction(m, em), popup.dismiss()))
             grid.add_widget(btn)
@@ -371,7 +380,8 @@ class MenusMixin:
                 Clock.schedule_once(apply, 0)
             threading.Thread(target=work, daemon=True).start()
         query.bind(on_text_validate=run_search)
-        btn = Button(text="search", size_hint_y=None, height=scaled(dp(40)))
+        btn = _fancy_button("primary", "search",
+                            size_hint_y=None, height=scaled(dp(40)))
         btn.bind(on_press=run_search)
         box.add_widget(query)
         box.add_widget(btn)
@@ -399,7 +409,8 @@ class MenusMixin:
         full.bind(texture_size=full.setter("size"))
         scroll_box.add_widget(full)
         box.add_widget(scroll_box)
-        close = Button(text="Close", size_hint_y=None, height=dp(40))
+        close = _fancy_button("secondary", "Close",
+                              size_hint_y=None, height=dp(40))
         box.add_widget(close)
         popup = Popup(title="Server message", content=box,
                       size_hint=(0.8, 0.5), auto_dismiss=True)
@@ -423,11 +434,11 @@ class MenusMixin:
                           cursor_color=self.theme_colors['text'])
         box.add_widget(entry)
         row = BoxLayout(size_hint_y=None, height=40, spacing=4)
-        submit = Button(text="join", size_hint_y=None, height=scaled(40),
-                        pos_hint={"center_y": 0.5})
+        submit = _fancy_button("primary", "join", size_hint_y=None,
+                               height=scaled(40), pos_hint={"center_y": 0.5})
         row.add_widget(submit)
-        cancel = Button(text="cancel", size_hint_y=None, height=scaled(40),
-                        pos_hint={"center_y": 0.5})
+        cancel = _fancy_button("secondary", "cancel", size_hint_y=None,
+                               height=scaled(40), pos_hint={"center_y": 0.5})
         row.add_widget(cancel)
         box.add_widget(row)
         status = Label(
@@ -555,9 +566,8 @@ class MenusMixin:
         scroll.add_widget(label)
         content.add_widget(scroll)
 
-        close_btn = Button(text="Close", size_hint_y=None, height=scaled(dp(40)),
-                           background_color=self.theme_colors['sidebar_ctrl'],
-                           color=self.theme_colors['text'])
+        close_btn = _fancy_button("secondary", "Close", size_hint_y=None,
+                                  height=scaled(dp(40)))
         content.add_widget(close_btn)
 
         popup = Popup(title="Profile: %s" % (username or target_hash[:12]),
@@ -642,7 +652,6 @@ class MenusMixin:
         from kivy.uix.boxlayout import BoxLayout
         from kivy.uix.textinput import TextInput
         from kivy.uix.label import Label
-        from kivy.uix.button import Button
         from kivy.metrics import dp, sp
 
         box = BoxLayout(orientation="vertical", spacing=dp(8), padding=dp(12))
@@ -715,21 +724,13 @@ class MenusMixin:
             # Connect to the new server
             self.connect_to_guild(hub, user, node, delivery)
 
-        add_btn = Button(
-            text="Add & Connect",
-            size_hint_y=None,
-            height=scaled(dp(44)),
-            pos_hint={"center_y": 0.5},
-            background_color=self.theme_colors['primary'],
-            color=self.theme_colors['btn_text'])
+        add_btn = _fancy_button("primary", "Add & Connect",
+                                size_hint_y=None, height=scaled(dp(44)),
+                                pos_hint={"center_y": 0.5})
         add_btn.bind(on_press=do_add)
-        cancel_btn = Button(
-            text="Cancel",
-            size_hint_y=None,
-            height=scaled(dp(44)),
-            pos_hint={"center_y": 0.5},
-            background_color=self.theme_colors['sidebar_ctrl'],
-            color=self.theme_colors['text'])
+        cancel_btn = _fancy_button("secondary", "Cancel",
+                                   size_hint_y=None, height=scaled(dp(44)),
+                                   pos_hint={"center_y": 0.5})
         cancel_btn.bind(on_press=lambda *_: popup.dismiss())
         btn_row.add_widget(add_btn)
         btn_row.add_widget(cancel_btn)

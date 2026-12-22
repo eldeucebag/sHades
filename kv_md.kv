@@ -830,13 +830,15 @@
                             background_color: (0, 0, 0, 0)
                             disabled: app.composer_readonly or root.channel_mode == 'term'
                             on_release: app.open_attach_dialog()
+                            # Blircle: the drawn fill keeps a pill radius
+                            # (half the widget height), not a fixed dp.
                             canvas.before:
                                 Color:
                                     rgba: app.theme_colors['input_bg_focus'] if self.state == 'down' else app.theme_colors['input_bg']
                                 RoundedRectangle:
                                     pos: self.pos
                                     size: self.size
-                                    radius: [dp(14)]
+                                    radius: [self.height / 2]
                     MDTextField:
                         id: msg_input
                         disabled: app.composer_readonly

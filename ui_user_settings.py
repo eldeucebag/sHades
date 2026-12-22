@@ -28,9 +28,10 @@ import client_voice_prefs as prefs_mod
 from kivy.app import App
 from kivy.metrics import dp, sp
 from kivy.uix.boxlayout import BoxLayout
-from kivy.uix.button import Button
 from kivy.uix.label import Label
 from kivy.uix.slider import Slider
+
+from client_widgets import _fancy_button
 
 ACTIVE_BG = (0.25, 0.55, 0.90, 1)
 IDLE_BG = (0.13, 0.15, 0.18, 1)
@@ -45,9 +46,12 @@ def _row_label(text, w=0.42, h=30):
 
 
 def _btn(text, width=96, h=36):
-    return Button(text=text, size_hint_x=None, width=dp(width),
-                  size_hint_y=None, height=dp(h),
-                  background_normal="", background_color=IDLE_BG)
+    # Blircle house button; the fill starts at IDLE_BG and callers
+    # re-tint the active state through the background_color proxy
+    # (fill_rgba), which survives the FancyMDButton state machine.
+    return _fancy_button("secondary", text, size_hint_x=None,
+                         width=dp(width), size_hint_y=None, height=dp(h),
+                         fill_rgba=IDLE_BG)
 
 
 def _value_label(text, w=0.24):

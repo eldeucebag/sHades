@@ -51,11 +51,10 @@ try:
     from kivy.graphics import Color, Ellipse, Line, RoundedRectangle
     from kivy.metrics import dp, sp
     from kivy.properties import (
-        BooleanProperty, NumericProperty, StringProperty,
+        BooleanProperty, NumericProperty, ObjectProperty, StringProperty,
     )
     from kivy.uix.behaviors import ButtonBehavior
     from kivy.uix.boxlayout import BoxLayout
-    from kivy.uix.button import Button
     from kivy.uix.floatlayout import FloatLayout
     from kivy.uix.label import Label
     from kivy.uix.slider import Slider
@@ -82,7 +81,7 @@ except Exception as _e:  # pragma: no cover - Kivy missing at import time
     def _stub_property(*args, **kwargs):
         return None
 
-    StringProperty = NumericProperty = _stub_property
+    StringProperty = NumericProperty = ObjectProperty = _stub_property
     BooleanProperty = _stub_property
 
 
@@ -111,8 +110,15 @@ def _fancy_button(variant, text, font_size=None, **kw):
     re-text it -- MDButton carries no text itself. An explicit
     ``font_size`` also sets ``theme_font_size="Custom"``: MDLabel's
     KV rule drives font_size from the theme font style otherwise,
-    and an assigned size is overwritten with the 14sp default."""
+    and an assigned size is overwritten with the 14sp default.
+
+    The MDButton KV rule forces height to 40dp while theme_height is
+    "Primary"; when the caller passes an explicit height (directly or
+    through a size hint) theme_height goes "Custom" so the given
+    geometry wins instead of being clamped to 40dp."""
     from kivymd.uix.button import MDButtonText
+    if any(k in kw for k in ("height", "size_hint", "size_hint_y")):
+        kw.setdefault("theme_height", "Custom")
     btn = FancyMDButton(variant=variant, theme_width="Custom", **kw)
     label_kw = {"theme_text_color": "Custom",
                 "text_color": _fancy_fg(variant)}
@@ -520,6 +526,18 @@ class FancyMDButton(MDButton, HoverBehavior):
       used instead, and every step is guarded so a half-built button
       still renders.
 
+    Blircle contract (plan_blircles.md): the fill is drawn with
+    ``radius = min(width, height) / 2`` -- a pill at any height, a
+    circle when square -- re-derived on every size change. The
+    KivyMD ``[dp(20)]`` default only matched this at 40dp; the
+    contract here is explicit and does not depend on it.
+
+    A caller that owns the fill (segmented toggles that repaint the
+    active state) sets ``fill_rgba`` (or assigns the Button-compatible
+    ``background_color`` proxy, which routes here): it becomes the base
+    AND hover colour, so state repaints respect it instead of fighting
+    the variant machine.
+
     The button re-tints live when the running app reassigns
     ``theme_colors`` (the same DictProperty rebinding the KV buttons
     use). Text colour is not owned here: KV sets it on the
@@ -527,6 +545,10 @@ class FancyMDButton(MDButton, HoverBehavior):
     """
 
     variant = StringProperty("primary")
+
+    #: Per-instance fill override (RGBA sequence or None). When set it
+    #: wins over the variant tokens for both base and hover.
+    fill_rgba = ObjectProperty(None)
 
     def __init__(self, **kw):
         self._hovered = False
@@ -540,8 +562,13 @@ class FancyMDButton(MDButton, HoverBehavior):
             self.bind(on_press=self._on_press_feedback)
         except Exception:
             pass
+        try:
+            self.bind(size=self._apply_blircle_radius)
+        except Exception:
+            pass
         self._apply_variant()
         self._apply_state()
+        self._apply_blircle_radius()
 
     # -- theme ---------------------------------------------------------
     def _theme_rgba(self, key, fallback_hex=None):
@@ -598,7 +625,25 @@ class FancyMDButton(MDButton, HoverBehavior):
         except Exception:
             pass
 
+    # -- blircle ---------------------------------------------------------
+    def _apply_blircle_radius(self, *args):
+        """Blircle contract: radius = min(w, h) / 2 -- a pill at any
+        height, a circle when square. Bound to size so every height
+        stays a perfect pill. Zero-size (unplaced) widgets are left
+        alone; a missing property never raises."""
+        try:
+            r = min(self.width, self.height) / 2.0
+            if r > 0:
+                self.radius = [r, r, r, r]
+        except Exception:
+            pass
+
     def _base_bg(self):
+        # A caller-owned fill (segmented toggles) wins over every
+        # variant token, for base and hover alike.
+        fill = self.fill_rgba
+        if fill is not None:
+            return list(fill)
         # A per-button base-key override (set as _base_key): the
         # site-editor bar's secondary buttons keep the sidebar_ctrl
         # fill the sitenav tests pin, instead of the secondary
@@ -612,6 +657,8 @@ class FancyMDButton(MDButton, HoverBehavior):
                                 _FANCY_FALLBACKS.get(base_key, "#FFFFFF"))
 
     def _hover_bg(self):
+        if self.fill_rgba is not None:
+            return self._base_bg()
         _base_key, hover_key, _style = self._variant_spec()
         if hover_key is None:
             return self._base_bg()
@@ -701,6 +748,10 @@ class FancyMDButton(MDButton, HoverBehavior):
     @background_color.setter
     def background_color(self, value):
         try:
+            # Route through fill_rgba so the assigned fill SURVIVES the
+            # next state repaint (hover leave, disable cycle) instead of
+            # being overwritten by the variant tokens.
+            self.fill_rgba = value
             self.md_bg_color = value
         except Exception:
             pass
@@ -817,7 +868,10 @@ class ContextMenuMixin:
 class ContextMenuOverlay(FloatLayout):
     """Full-screen overlay hosting one context menu; a tap anywhere outside
     the menu dismisses it, a tap on an item acts then dismisses. Parented to
-    Window by the app."""
+    Window by the app. The menu itself is a blircle surface (rounded
+    container, plan_blircles.md) built on the house outlined buttons so it
+    carries the same hover/press/disabled language as every other control;
+    the item rows stay rows inside the rounded container."""
 
     def __init__(self, actions, window_pos, **kw):
         super().__init__(**kw)
@@ -828,13 +882,13 @@ class ContextMenuOverlay(FloatLayout):
                                    Window.width - menu.width - dp(4))),
                     max(dp(4), min(window_pos[1] - menu.height,
                                    Window.height - menu.height - dp(4))))
+        menu.bind(size=self._paint_menu)
+        menu.bind(pos=self._paint_menu)
+        self._menu_bg = menu
         for label, enabled, cb in actions:
-            btn = Button(text=label, size_hint_y=None, height=scaled(dp(34)),
-                         background_color=(0.18, 0.2, 0.24, 1) if enabled
-                         else (0.12, 0.13, 0.15, 1),
-                         color=(0.9, 0.92, 0.95, 1) if enabled
-                         else (0.4, 0.42, 0.46, 1),
-                         font_size=sp(13))
+            btn = _fancy_button(
+                "outlined", label, font_size=sp(13),
+                size_hint=(1, None), height=scaled(dp(34)))
             if enabled:
                 btn.bind(on_press=lambda inst, cb=cb: self._run(cb))
             else:
@@ -842,6 +896,33 @@ class ContextMenuOverlay(FloatLayout):
             menu.add_widget(btn)
         self.add_widget(menu)
         self.menu = menu
+        self._paint_menu()
+
+    def _paint_menu(self, *args):
+        """The rounded panel behind the rows (theme panel fill, pill
+        corners on a 230dp-wide surface)."""
+        menu = getattr(self, "_menu_bg", None)
+        if menu is None:
+            return
+        rgba = None
+        try:
+            app = App.get_running_app()
+            if app is not None:
+                rgba = app.theme_colors.get("panel")
+        except Exception:
+            rgba = None
+        if rgba is None:
+            rgba = (0.18, 0.2, 0.24, 1)  # legacy menu grey fallback
+        try:
+            from kivy.graphics import Color as _Color
+            from kivy.graphics import RoundedRectangle as _RRect
+            menu.canvas.before.clear()
+            with menu.canvas.before:
+                _Color(*rgba)
+                _RRect(pos=menu.pos, size=menu.size,
+                       radius=[dp(12), dp(12), dp(12), dp(12)])
+        except Exception:
+            pass
 
     def on_touch_down(self, touch):
         # overlay covers the window, so window coords are local coords
