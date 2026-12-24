@@ -2124,6 +2124,12 @@ class sHadesClientApp(IdentityNamesMixin, NotificationsMixin,
             Clock.schedule_interval(self._softinput_tick, 0.25)
         except Exception as e:
             _boot_file("softinput meter not scheduled: %s" % e)
+        # Audit hook (read-only): when SHADES_AUDIT_DUMP is set, watch for
+        # /tmp/sHades_dump_request and write a JSON snapshot of the current
+        # screen + widget geometry to /tmp/sHades_ui_dump.json. Used by the
+        # live UI sweep; a no-op in normal runs.
+        if os.environ.get("SHADES_AUDIT_DUMP"):
+            Clock.schedule_interval(self._audit_dump_watch, 1.0)
         # tay (2026-11): '/' pops the command palette for live selections.
         # The channel input watches its own text: a bare '/' opens the
         # palette with the filter seeded from the input, everything else
@@ -4474,8 +4480,16 @@ class sHadesClientApp(IdentityNamesMixin, NotificationsMixin,
             return
         misses = getattr(self, "_ka_fail", 0) + 1
         self._ka_fail = misses
-        print("[link] keepalive miss %d/2" % misses)
-        if misses >= 2:
+        # Tolerance is configurable: jittery transports (VM NAT, weak RF
+        # links) miss keepalives without the link actually being dead.
+        # Default stays 2; set SHADES_KA_TOLERANCE to raise it.
+        try:
+            tol = int(os.environ.get("SHADES_KA_TOLERANCE", "2"))
+        except ValueError:
+            tol = 2
+        tol = max(1, tol)
+        print("[link] keepalive miss %d/%d" % (misses, tol))
+        if misses >= tol:
             self._ka_fail = 0
             self._unresponsive_link = getattr(self, "link", None)
             Clock.schedule_once(self._do_reestablish, 0)
@@ -5638,6 +5652,108 @@ class sHadesClientApp(IdentityNamesMixin, NotificationsMixin,
         self.cancel_reply()
         self.composer_feedback = ""
 
+    def _audit_dump_watch(self, dt):
+        """Read-only UI-state snapshot for the live audit sweep."""
+        req = "/tmp/sHades_dump_request"
+        if not os.path.exists(req):
+            return
+        try:
+            os.remove(req)
+        except OSError:
+            pass
+        try:
+            import json as _json
+            out = {"screens": []}
+            root = self.root
+            cur = getattr(root, "current", None)
+            out["current"] = getattr(cur, "name", "")
+            out["cur_repr"] = repr(cur)[:60]
+            main = root.get_screen("main") if hasattr(root, "get_screen") else None
+            if main is not None:
+                out["channel"] = getattr(main, "_current_channel", "")
+                out["left_open"] = getattr(main, "left_open", None)
+                out["right_open"] = getattr(main, "right_open", None)
+            out["personal_unread_count"] = getattr(self, "personal_unread_count", 0)
+            out["server_mentions_unread"] = getattr(self, "_server_mentions_unread", 0)
+            for screen in root.screens:
+                entry = {"name": getattr(screen, "name", ""), "widgets": {},
+                         "screen_opacity": round(getattr(screen, "opacity", 1.0), 2),
+                         "screen_size": [round(screen.size[0], 1), round(screen.size[1], 1)]}
+                for wid, w in getattr(screen, "ids", {}).items():
+                    try:
+                        wx, wy = w.to_window(w.x, w.y)
+                    except Exception:
+                        wx = wy = -1
+                    rec = {
+                        "class": type(w).__name__,
+                        "pos": [round(wx, 1), round(wy, 1)],
+                        "size": [round(w.size[0], 1), round(w.size[1], 1)],
+                        "opacity": round(w.opacity, 2),
+                    }
+                    t = getattr(w, "text", None)
+                    if isinstance(t, str):
+                        rec["text"] = t[:80]
+                    if hasattr(w, "channel_name"):
+                        rec["channel"] = getattr(w, "channel_name")
+                        rec["selected"] = bool(getattr(w, "selected", False))
+                    entry["widgets"][wid] = rec
+                for gid in ("channel_grid", "member_grid", "server_grid"):
+                    gw = screen.ids.get(gid)
+                    if gw is None:
+                        continue
+                    for ch in getattr(gw, "children", []):
+                        cname = getattr(ch, "channel_name", None)
+                        key = ("grid:%s" % cname) if cname else ("grid:%s" % type(ch).__name__)
+                        try:
+                            wx, wy = ch.to_window(ch.x, ch.y)
+                        except Exception:
+                            wx = wy = -1
+                        entry["widgets"][key] = {
+                            "class": type(ch).__name__,
+                            "pos": [round(wx, 1), round(wy, 1)],
+                            "size": [round(ch.size[0], 1), round(ch.size[1], 1)],
+                            "opacity": round(ch.opacity, 2),
+                            "channel": cname,
+                            "selected": bool(getattr(ch, "selected", False)),
+                            "badge": int(getattr(ch, "badge", 0) or 0),
+                        }
+                out["screens"].append(entry)
+            try:
+                from kivy.core.window import Window
+                pops = []
+                for w in Window.children:
+                    tn = type(w).__name__
+                    if not any(k in tn for k in ("Popup", "Modal")):
+                        continue
+                    try:
+                        wx, wy = w.to_window(w.x, w.y)
+                    except Exception:
+                        wx = wy = -1
+                    rec = {"class": tn, "pos": [round(wx, 1), round(wy, 1)],
+                           "size": [round(w.size[0], 1), round(w.size[1], 1)],
+                           "buttons": []}
+                    for bw in w.walk():
+                        t = getattr(bw, "text", None)
+                        if not isinstance(t, str) or not t.strip():
+                            continue
+                        try:
+                            bx, by = bw.to_window(bw.x, bw.y)
+                        except Exception:
+                            bx = by = -1
+                        rec["buttons"].append({
+                            "text": t[:60],
+                            "pos": [round(bx, 1), round(by, 1)],
+                            "size": [round(bw.size[0], 1), round(bw.size[1], 1)],
+                        })
+                    pops.append(rec)
+                out["popups"] = pops
+            except Exception:
+                out["popups"] = []
+            with open("/tmp/sHades_ui_dump.json", "w") as f:
+                _json.dump(out, f)
+        except Exception as e:
+            print("audit dump failed:", repr(e))
+
     def _poll_mentions(self):
         """Fetch the server-side mention inbox (unread count + rows)."""
         api = self.guild_api
@@ -5651,7 +5767,7 @@ class sHadesClientApp(IdentityNamesMixin, NotificationsMixin,
                 return
             rows = res.get("mentions") or []
             unread = int(res.get("unread") or 0)
-            def apply():
+            def apply(dt):
                 self._mentions_rows = rows
                 self._server_mentions_unread = unread
                 self._schedule_notification_badges()
