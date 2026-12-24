@@ -69,6 +69,16 @@ CREATE TABLE IF NOT EXISTS receipts (
 CREATE TABLE IF NOT EXISTS reactions (
     msg_id TEXT, user_hash TEXT, emoji TEXT, ts REAL,
     PRIMARY KEY (msg_id, user_hash, emoji));
+CREATE TABLE IF NOT EXISTS mentions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    msg_id TEXT NOT NULL,
+    channel_id TEXT NOT NULL,
+    mentioned_hash TEXT NOT NULL,
+    author_hash TEXT NOT NULL,
+    ts REAL NOT NULL,
+    read_at REAL);
+CREATE INDEX IF NOT EXISTS idx_mentions_user ON mentions(mentioned_hash, read_at);
+CREATE INDEX IF NOT EXISTS idx_mentions_msg ON mentions(msg_id);
 CREATE TABLE IF NOT EXISTS roles (
     role_id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT UNIQUE COLLATE NOCASE, color TEXT, position INTEGER DEFAULT 0,
@@ -476,6 +486,65 @@ def message_reactions(conn, lock, msg_id):
     with lock:
         return conn.execute("SELECT emoji, user_hash FROM reactions "
                             "WHERE msg_id=? ORDER BY ts", (msg_id,)).fetchall()
+
+
+def get_user_by_username(conn, lock, username):
+    """Return dest_hash for username, or None."""
+    with lock:
+        row = conn.execute("SELECT dest_hash FROM users "
+                           "WHERE username=? COLLATE NOCASE", (username,)).fetchone()
+    return row["dest_hash"] if row else None
+
+
+def insert_mentions(conn, lock, msg_id, channel_id, author_hash, mentioned_hashes, ts):
+    """Record mentions for a message. mentioned_hashes is a list of dest_hash."""
+    if not mentioned_hashes:
+        return
+    with lock:
+        for mh in mentioned_hashes:
+            conn.execute(
+                "INSERT INTO mentions (msg_id, channel_id, mentioned_hash, author_hash, ts) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (msg_id, channel_id, mh, author_hash, ts))
+        conn.commit()
+
+
+def fetch_mentions(conn, lock, user_hash, limit=50, unread_only=False):
+    """Return list of mention rows for user, newest first."""
+    with lock:
+        sql = ("SELECT m.id, m.msg_id, m.channel_id, m.author_hash, m.ts, m.read_at, "
+               "msg.content, msg.author_hash AS msg_author "
+               "FROM mentions m "
+               "JOIN messages msg ON msg.msg_id = m.msg_id "
+               "WHERE m.mentioned_hash = ?")
+        params = [user_hash]
+        if unread_only:
+            sql += " AND m.read_at IS NULL"
+        sql += " ORDER BY m.ts DESC LIMIT ?"
+        params.append(limit)
+        return conn.execute(sql, params).fetchall()
+
+
+def mark_mentions_read(conn, lock, user_hash, mention_ids):
+    """Mark specific mention IDs as read."""
+    if not mention_ids:
+        return
+    with lock:
+        placeholders = ",".join("?" for _ in mention_ids)
+        conn.execute(
+            f"UPDATE mentions SET read_at = ? WHERE mentioned_hash = ? AND id IN ({placeholders})",
+            [time.time(), user_hash] + mention_ids)
+        conn.commit()
+
+
+def unread_mention_count(conn, lock, user_hash):
+    """Count unread mentions for a user."""
+    with lock:
+        row = conn.execute(
+            "SELECT COUNT(*) AS n FROM mentions "
+            "WHERE mentioned_hash = ? AND read_at IS NULL", (user_hash,)).fetchone()
+    return row["n"] if row else 0
+
 
 # ----------------------------------------------------------------------------------
 # Audit log, server config, guild joins

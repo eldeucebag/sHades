@@ -840,6 +840,23 @@ def ingest(channel_id, author_hash, content, ts=None, attachments=None):
     if not store.ingest_insert(db, db_lock, msg_id, channel_id, ts, author_hash,
                                content, att_rows):
         return None  # duplicate raced in
+    # Parse and record @mentions
+    mentioned_hashes = []
+    for m in re.finditer(r"(?<![a-zA-Z0-9_.\-])@([a-zA-Z0-9_.\-]{2,32})(?![a-zA-Z0-9_.\-])", content):
+        uname = m.group(1)
+        mh = store.get_user_by_username(db, db_lock, uname)
+        if mh and mh != author_hash:  # don't mention yourself
+            mentioned_hashes.append(mh)
+    if mentioned_hashes:
+        store.insert_mentions(db, db_lock, msg_id, channel_id, author_hash,
+                              mentioned_hashes, ts)
+        # Emit mention events to each mentioned user's private stream
+        for mh in mentioned_hashes:
+            _emit_event(f"mentions:{mh}", "mention", {
+                "msg_id": msg_id, "channel_id": channel_id, "ts": ts,
+                "author_hash": author_hash, "username": get_username(author_hash),
+                "content": content,
+            })
     RNS.log(f"ingest #{channel_name(channel_id)} msg {msg_id[:12]} from {author_hash[:12]}",
             RNS.LOG_DEBUG)
     # Stream event: subscribers of this channel get the full message row.
@@ -7363,6 +7380,44 @@ def api_v1_whoami(viewer, data, link_id):
                       "app_version": SERVER_VERSION,
                       "update_channel": _cfg_get(
                           "update_channel", "off")}}
+
+# ---- mentions ---------------------------------------------------------------
+
+@api_route("/api/v1/mentions")
+@wrap_json_api
+def api_v1_mentions(viewer, data, link_id):
+    """Fetch mentions for the requesting user. Query params:
+    limit (default 50), unread_only (bool), mark_read (list of mention IDs)."""
+    limit = int(data.get("limit", 50))
+    unread_only = data.get("unread_only", False)
+    mark_read = data.get("mark_read") or []
+    if mark_read:
+        store.mark_mentions_read(db, db_lock, viewer, mark_read)
+    rows = store.fetch_mentions(db, db_lock, viewer, limit=limit, unread_only=unread_only)
+    out = []
+    for r in rows:
+        out.append({
+            "id": r["id"],
+            "msg_id": r["msg_id"],
+            "channel_id": r["channel_id"],
+            "author_hash": r["author_hash"],
+            "author_name": get_username(r["author_hash"]),
+            "ts": r["ts"],
+            "read_at": r["read_at"],
+            "content": r["content"][:200],
+        })
+    unread = store.unread_mention_count(db, db_lock, viewer)
+    return {"ok": 1, "mentions": out, "unread": unread}
+
+@api_route("/api/v1/mentions/read")
+@wrap_json_api
+def api_v1_mentions_read(viewer, data, link_id):
+    """Mark mention IDs as read."""
+    ids = data.get("ids") or []
+    if not ids:
+        return {"ok": 0, "error": "ids required", "code": 400}
+    store.mark_mentions_read(db, db_lock, viewer, ids)
+    return {"ok": 1}
 
 def _register_mod_endpoint(path, verb, apply_fn):
     """Register one moderator-gated JSON endpoint. `apply_fn(viewer, target,

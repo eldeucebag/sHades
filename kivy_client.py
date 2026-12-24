@@ -3847,6 +3847,12 @@ class sHadesClientApp(IdentityNamesMixin, NotificationsMixin,
             self.reticulum, link,
             on_dead=lambda state: self._on_guild_link_dead(state, link=link),
             log=dlog)
+        # Server-side mention inbox: poll for unread @mentions and fold the
+        # count into the personal-unread badge on the hub button.
+        self._server_mentions_unread = 0
+        self._mentions_rows = []
+        Clock.schedule_once(lambda dt: self._poll_mentions(), 5)
+        Clock.schedule_interval(lambda dt: self._poll_mentions(), 30)
 
         def on_packet(plaintext, packet):
             if self.link is link:
@@ -5632,11 +5638,53 @@ class sHadesClientApp(IdentityNamesMixin, NotificationsMixin,
         self.cancel_reply()
         self.composer_feedback = ""
 
+    def _poll_mentions(self):
+        """Fetch the server-side mention inbox (unread count + rows)."""
+        api = self.guild_api
+        if api is None:
+            return
+        def work():
+            try:
+                res = api.mentions(limit=50)
+            except Exception as e:
+                dlog("mentions poll failed: %r" % (e,))
+                return
+            rows = res.get("mentions") or []
+            unread = int(res.get("unread") or 0)
+            def apply():
+                self._mentions_rows = rows
+                self._server_mentions_unread = unread
+                self._schedule_notification_badges()
+            Clock.schedule_once(apply, 0)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _mark_mentions_for_channel(self, cid):
+        """Mark this channel's fetched mentions read on the server."""
+        if not cid:
+            return
+        ids = [m["id"] for m in getattr(self, "_mentions_rows", [])
+               if m.get("channel_id") == cid]
+        if not ids:
+            return
+        api = self.guild_api
+        if api is None:
+            return
+        def work():
+            try:
+                api.mentions(mark_read=ids)
+            except Exception as e:
+                dlog("mentions mark-read failed: %r" % (e,))
+        threading.Thread(target=work, daemon=True).start()
+
     def _switch_channel(self, name):
         main = self.root.get_screen("main")
         self._timeline_view = object()
         previous = main._current_channel
         main._current_channel = name
+        try:
+            self._mark_mentions_for_channel(self._channel_cid(name))
+        except Exception:
+            pass
         guild = getattr(self, "guild_node_hash", None)
         sHadesClientApp._activate_composer_draft(self, main, (guild, previous), (guild, name))
         if getattr(main, "width", dp(720)) < dp(720):

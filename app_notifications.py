@@ -60,7 +60,8 @@ class NotificationsMixin:
             if not isinstance(exc, FileNotFoundError):
                 print("notification state load failed:", repr(exc))
         self.notification_enabled = self._notification_state["enabled"]
-        self.personal_unread_count = self._unread_dm_notifications()
+        self.personal_unread_count = (self._unread_dm_notifications()
+                                      + getattr(self, "_server_mentions_unread", 0))
 
     def _save_notifications(self):
         with self._notification_lock:
@@ -221,7 +222,8 @@ class NotificationsMixin:
 
     def _refresh_notification_badges(self):
         self._update_channel_badges()
-        self.personal_unread_count = self._unread_dm_notifications()
+        self.personal_unread_count = (self._unread_dm_notifications()
+                                      + getattr(self, "_server_mentions_unread", 0))
         root = getattr(self, "root", None)
         if root is None:
             return

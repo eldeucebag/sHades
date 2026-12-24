@@ -229,6 +229,13 @@ class GuildAPI:
     def channels_list(self):
         return self._request_json("/api/v1/channels/list", {})
 
+    def mentions(self, limit=50, unread_only=False, mark_read=None):
+        """Server-side @mention inbox for the requesting user."""
+        data = {"limit": limit, "unread_only": bool(unread_only)}
+        if mark_read:
+            data["mark_read"] = list(mark_read)
+        return self._request_json("/api/v1/mentions", data)
+
     def channels_create(self, name, kind="chat", manifest=None):
         data = {"name": name, "kind": kind}
         if manifest is not None:
