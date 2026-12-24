@@ -184,6 +184,21 @@ Findings from sweep:
 - **F-LIVE-4** Unread badges render per channel (ai-harness 3, VoicrChat 1, DevOps 1) ✅.
 - **F-LIVE-5** Site channel hides composer + shows nav path ✅.
 
+### Status update (2026-12-24, end of session)
+
+- **F-LIVE-1 / F-LIVE-7 adjudication: BLOCKED.** A VM input-delivery regression emerged mid-session:
+  from client12 onward, xdotool (XTEST) clicks no longer reach SDL2 regardless of window focus, window
+  choice, client count, audit-hook presence, or VM reboot. Earlier clients (8-11) accepted clicks.
+  Evidence so far points at F-LIVE-1/F-LIVE-7 being harness artifacts (a modal Popup or the members
+  scrim swallowing outside taps when the UI is in those states), but a clean adjudication run needs a
+  working input session. Harnesses `~/vm/sweep{1..6}.py` are ready to re-run verbatim.
+- **Link stabilization: DONE.** `SHADES_KA_TOLERANCE` (default 2 unchanged) raises the keepalive-miss
+  threshold before re-establish; VM runs with 4. Observed 0 keepalive misses / 0 re-establish over 3+
+  minutes (client15). Commit 12d3d5e.
+- **Pushed:** ab057b5..12d3d5e (mentions 7c3cf5e, audit docs d4dd7ba, hook+ka 12d3d5e).
+- Dual-client contamination found and fixed: two clients were briefly running and both wrote
+  /tmp/sHades_ui_dump.json; all dumps after client12 should be re-validated in a single-client session.
+
 ### Remaining ground-truth problem
 Per-screen/per-button verification (profile, settings, admin panel, voice, site, DMs, popups) needs to know
 *which widget is where*. Kivy exposes no AT-SPI tree; luma ASCII maps identify regions but not widget
