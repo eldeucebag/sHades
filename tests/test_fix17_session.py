@@ -29,7 +29,7 @@ PASS, FAIL = [], []
 TMP = tempfile.mkdtemp(prefix="shades-fix17-")
 
 EXPECTED_KEYS = {"node_hash", "delivery_hash", "username",
-                 "hub_address", "hub_host", "hub_port"}
+                 "hub_address", "hub_host", "hub_port", "identity_hash"}
 
 
 def check(name, cond, extra=""):
