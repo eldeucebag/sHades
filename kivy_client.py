@@ -35,6 +35,9 @@ from client_util import (  # noqa: F401  (rgba_to_hex: kc.* tests)
     md_to_kivy, now, parse_slash_help, rgba_to_hex,
 )
 import client_util
+from app_notifications import NotificationsMixin
+from app_identity import IdentityNamesMixin
+from app_diagnostics import DiagnosticsMixin
 
 # ---------------------------------------------------------------------------
 # P11 version bridge: the running build knows its own version.
@@ -835,32 +838,45 @@ if KIVY:
 
         def build_context_menu(self):
             app = App.get_running_app()
+            author = (self.author_hash or "").lower()
+            message_id = self.msg_id or ""
+            is_own = bool(
+                self.is_own or (app and author and
+                                author == (getattr(app, "my_hash", "")
+                                           or "").lower()))
+            has_content = bool((self.content or "").strip())
             actions = [
-                ("copy text", bool(self.content),
+                ("copy text", has_content,
                  lambda: app and app._copy_text(self.content or "")),
-                ("reply", True,
+                ("reply", bool(message_id and has_content),
                  lambda: app and app._reply_quote(self.username,
                                                   self.content or "")),
-                ("react", True,
-                 lambda: app and app._open_reaction_popup(self.msg_id)),
+                ("react", bool(message_id and app
+                               and getattr(app, "guild_api", None)),
+                 lambda: app and app._open_reaction_popup(message_id)),
             ]
-            if self.is_own and self.msg_id:
+            if is_own and message_id and app \
+                    and getattr(app, "guild_api", None):
                 actions.append(("edit", True,
                                 lambda: app and app._open_edit_popup(
-                                    self.msg_id, self.content or "")))
-                actions.append(("delete", True,
-                                lambda: app and app._delete_message(self.msg_id)))
-            uh = self.author_hash or ""
-            if app and uh and uh != app.my_hash and hasattr(app, "_friends"):
-                actions.append(("message", app.lxmf_router is not None,
+                                    message_id, self.content or "")))
+            if (message_id and app and getattr(app, "guild_api", None)
+                    and (is_own or getattr(app, "i_am_moderator", False))):
+                actions.append(("delete message", True,
+                                lambda: app and app._delete_message(message_id)))
+            if app and dms.is_user_hash(author) and author != app.my_hash:
+                dm_ready = bool(
+                    getattr(app, "lxmf_router", None)
+                    and getattr(app, "lxmf_delivery", None))
+                actions.append(("direct message", dm_ready,
                                 lambda: app and app._open_dm_popup(
-                                    uh, self.username or "")))
-                label = ("remove friend" if app._friends
-                         and dms.is_friend(app._friends, uh)
-                         else "add friend")
-                actions.append((label, True,
-                                lambda: app and app._toggle_friend(
-                                    uh, self.username or "")))
+                                    author, self.username or "")))
+                if hasattr(app, "_friends"):
+                    label = ("remove friend" if dms.is_friend(
+                        app._friends, author) else "add friend")
+                    actions.append((label, True,
+                                    lambda: app and app._toggle_friend(
+                                        author, self.username or "")))
             return actions
 
         def __init__(self, **kwargs):
@@ -915,6 +931,7 @@ if KIVY:
         icon_path = StringProperty("")
         active = BooleanProperty(False)
         index = NumericProperty(0)
+        badge = NumericProperty(0)
 
         def __init__(self, **kw):
             super().__init__(**kw)
@@ -930,15 +947,35 @@ if KIVY:
             self.icon_widget = Image(size_hint=(None, None), size=(dp(36), dp(36)),
                                      fit_mode="contain", pos_hint=centered)
             self.letter_tile = Label(font_name="MeshDisplay", font_size=sp(17), bold=True)
+            self.badge_label = Label(
+                text="", size_hint=(None, None), size=(dp(22), dp(18)),
+                pos_hint={"right": 0.98, "top": 0.98},
+                color=(1, 1, 1, 1), bold=True, font_size=sp(10))
+            with self.badge_label.canvas.before:
+                self._badge_color = Color(0.85, 0.18, 0.22, 1)
+                self._badge_rect = RoundedRectangle(
+                    size=self.badge_label.size, pos=self.badge_label.pos,
+                    radius=[dp(9)])
+            self.badge_label.bind(
+                pos=lambda w, p: setattr(self._badge_rect, "pos", p),
+                size=lambda w, s: setattr(self._badge_rect, "size", s))
             inner.add_widget(self.icon_widget)
             inner.add_widget(self.letter_tile)
+            inner.add_widget(self.badge_label)
             self.add_widget(inner)
             self.bind(icon_path=self._apply_visual, active=self._apply_visual,
-                      display_name=self._apply_visual, state=self._apply_visual)
+                      display_name=self._apply_visual, state=self._apply_visual,
+                      badge=self._apply_badge)
             app = App.get_running_app()
             if app is not None:
                 app.bind(theme_colors=self._apply_visual)
             self._apply_visual()
+            self._apply_badge()
+
+        def _apply_badge(self, *_):
+            count = max(0, int(self.badge))
+            self.badge_label.text = ("99+" if count > 99 else str(count)) if count else ""
+            self.badge_label.opacity = 1 if count else 0
 
         def _sync_tile(self, inner, *_):
             self._tile.pos = (inner.center_x - dp(22), inner.center_y - dp(22))
@@ -962,10 +999,12 @@ if KIVY:
             name = self.display_name or ("server %d" % self.index)
             actions = [("open " + name, True,
                         lambda: app and app._select_server(self.index))]
-            if app and getattr(app, "guild_api", None):
+            is_active = bool(
+                app and self.index == getattr(app, "_active_server_idx", -1))
+            if is_active and getattr(app, "guild_api", None):
                 actions.append(("copy invite link", True,
                                 lambda: app and app._copy_invite()))
-            if app and getattr(app, "i_am_admin", False):
+            if is_active and getattr(app, "i_am_admin", False):
                 actions.append(("server settings", True,
                                 lambda: app and app._open_admin_panel()))
             actions.append(("profile config", True,
@@ -1265,29 +1304,39 @@ if KIVY:
         def build_context_menu(self):
             app = App.get_running_app()
             name = self.username or ""
-            uh = self.author_hash or ""
-            actions = [
-                ("open profile", bool(uh),
-                 lambda: app and app.open_profile(uh, name)),
-                ("mention @%s" % name, bool(name),
-                 lambda: app and app._mention(name)),
-            ]
-            if app and uh and uh != app.my_hash:
-                actions.append(("message", app.lxmf_router is not None,
+            uh = (self.author_hash or "").lower()
+            valid_user = dms.is_user_hash(uh)
+            is_self = bool(app and uh == app.my_hash)
+            actions = [("open profile", bool(
+                valid_user and app and app.guild_api),
+                lambda: app and app.open_profile(uh, name))]
+            if name and not is_self:
+                actions.append(("mention @%s" % name, True,
+                                lambda: app and app._mention(name)))
+            if app and valid_user and not is_self:
+                dm_ready = bool(
+                    getattr(app, "lxmf_router", None)
+                    and getattr(app, "lxmf_delivery", None))
+                actions.append(("direct message", dm_ready,
                                 lambda: app and app._open_dm_popup(uh, name)))
-                label = ("remove friend" if app._friends
-                         and dms.is_friend(app._friends, uh)
-                         else "add friend")
-                actions.append((label, True,
-                                lambda: app and app._toggle_friend(uh, name)))
-            if app and app.i_am_moderator and uh and uh != app.my_hash:
+                if hasattr(app, "_friends"):
+                    label = ("remove friend" if dms.is_friend(
+                        app._friends, uh) else "add friend")
+                    actions.append((label, True,
+                                    lambda: app and app._toggle_friend(uh, name)))
+            if (app and valid_user and not is_self
+                    and app.i_am_moderator and app.guild_api):
                 actions.append(("mute user", True,
-                                lambda: app and app._mod_action("mod_mute", uh, name)))
+                                lambda: app and app._mod_action(
+                                    "mod_mute", uh, name)))
                 actions.append(("ban user", True,
-                                lambda: app and app._mod_action("mod_ban", uh, name)))
-            if app and app._can_manage_roles() and uh and uh != app.my_hash:
+                                lambda: app and app._mod_action(
+                                    "mod_ban", uh, name)))
+            if (app and valid_user and not is_self and app.guild_api
+                    and app._can_manage_roles()):
                 actions.append(("roles...", True,
-                                lambda: app and app._open_roles_popup(uh, name)))
+                                lambda: app and app._open_roles_popup(
+                                    uh, name)))
             return actions
 
     class MainScreen(Screen):
@@ -1642,7 +1691,9 @@ def _fail_validation(app, text):
     app._set_status(text)
 
 
-class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
+class sHadesClientApp(IdentityNamesMixin, NotificationsMixin,
+                      DiagnosticsMixin, SettingsMixin,
+                      ChannelsMixin, SiteMixin,
                       GovernancePanelMixin, GovernanceConsoleMixin,
                       VideoPanelMixin, VoicePanelMixin, StreamMixin,
                       MenusMixin,
@@ -1664,6 +1715,8 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
     # are visible" on desktop).
     i_am_admin = BooleanProperty(False)
     my_roles = ListProperty([])
+    notification_enabled = BooleanProperty(False)
+    personal_unread_count = NumericProperty(0)
     # sitenav (d/g): persistent site nav bar state, bound by kv_md.kv.
     # visible = a site page is on screen; path = "#channel /path" crumb;
     # can_back/can_forward gate the bar's Back/Forward controls.
@@ -1722,6 +1775,7 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
+        self._init_diagnostics()
         # Theme config - KivyMD 2.0.0 Material You color system
         # Use valid palette names: "Blue", "Purple", "Red", "Green", etc.
         self.theme_cls.theme_style = "Dark"
@@ -1746,6 +1800,9 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
         # moment an identity was live).
         self.display_name = ""
         self.my_hash = None
+        self.my_user_hash = None
+        self._session_identity_hash = ""
+        self._portable_identity_hash = ""
         # Which guild we are pointed at. These are plain attributes (not
         # properties), so they MUST be initialised here: on a fresh install
         # no session has been loaded yet and any read of them before the
@@ -1880,6 +1937,8 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
         self._servers_path = os.path.join(_app_data_dir(), "servers.json")
         self._servers = self._load_servers()
         self._active_server_idx = 0 if self._servers else -1
+        self._load_identity_names()
+        self._load_notifications()
         self.lxmf_router = None
         self.lxmf_delivery = None
         self._dm_popup = None
@@ -2088,6 +2147,9 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
             self._set_status("Identity missing. Restore your recovery kit or start fresh.")
             return
         if sess and sess.get("hub_address"):
+            session_identity = (sess.get("identity_hash") or "").lower()
+            if re.fullmatch(r"[0-9a-f]{32}", session_identity):
+                self._session_identity_hash = session_identity
             self.guild_node_hash = sess.get("node_hash")
             self.node_hash = self.guild_node_hash
             self.delivery_hash = sess.get("delivery_hash")
@@ -2105,6 +2167,7 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
                     if s.get("host") == self.hub_host and s.get("port") == self.hub_port:
                         self._active_server_idx = idx
                         break
+            self._restore_known_members()
             self._open_main()
             if BOOT_DEBUG:
                 _boot_mark("session resumed: %s" % (self.hub_address,))
@@ -2146,6 +2209,9 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
             if isinstance(data.get("name"), str):
                 self._portable_name = data["name"][:24]
                 self.username = self._portable_name or self.username
+            identity_hash = (data.get("identity_hash") or "").lower()
+            if re.fullmatch(r"[0-9a-f]{32}", identity_hash):
+                self._portable_identity_hash = identity_hash
             avatar = data.get("avatar")
             if isinstance(avatar, str) and avatar.startswith(_app_data_dir()) \
                     and os.path.isfile(avatar):
@@ -2160,6 +2226,8 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
         temp = path + ".tmp"
         with open(temp, "w") as stream:
             json.dump({"name": self._portable_name,
+                       "identity_hash": (getattr(self, "my_hash", None)
+                                         or self._portable_identity_hash or ""),
                        "avatar": getattr(self, "my_avatar_small", None)}, stream)
         os.replace(temp, path)
 
@@ -3033,6 +3101,7 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
                     "node_hash": self.guild_node_hash,
                     "delivery_hash": self.delivery_hash,
                     "username": self.username,
+                    "identity_hash": (getattr(self, "my_hash", None) or ""),
                     "hub_address": self.hub_address,
                     "hub_host": self.hub_host,
                     "hub_port": self.hub_port,
@@ -3143,6 +3212,9 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
                 for key in ("node_hash", "delivery_hash"):
                     if not entry.get(key) and s.get(key):
                         entry[key] = s[key]
+                for key in ("identity_hash", "profile_node"):
+                    if s.get(key):
+                        entry[key] = s[key]
                 self._servers[i] = entry
                 self._active_server_idx = i
                 self._save_servers()
@@ -3170,7 +3242,15 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
             self.node_hash = self.guild_node_hash
             self.delivery_hash = s.get("delivery_hash")
             saved_username = s.get("username", "") or ""
-            self.username = ("" if saved_username == "user" else saved_username)
+            bound_hash = (s.get("identity_hash") or "").lower()
+            if bound_hash and bound_hash == (self.my_hash or "").lower():
+                self.username = ("" if saved_username == "user"
+                                 else saved_username)
+            elif self.my_hash:
+                self.username = default_username(self.my_hash)
+            else:
+                self.username = ""
+            self._restore_known_members()
             self._save_session()
 
     # -- message history persistence (so embeds survive close/re-open) -----
@@ -3492,7 +3572,10 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
             btn = GuildRailButton(display_name=display_name,
                                   icon_path=s.get("icon_path") or "",
                                   active=(idx == self._active_server_idx),
-                                  index=idx)
+                                  index=idx,
+                                  badge=self._guild_unread_count(
+                                      "%s:%s" % (s.get("host", ""),
+                                                 s.get("port", ""))))
             btn.bind(on_release=lambda inst, i=idx: self._select_server(i))
             grid.add_widget(btn)
 
@@ -4188,6 +4271,28 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
                 self.client_identity, RNS.Destination.OUT,
                 RNS.Destination.SINGLE, "lxmf", "delivery")
             self.my_hash = hexstr(self.client_dest.hash)
+            active_server = (
+                self._servers[self._active_server_idx]
+                if 0 <= self._active_server_idx < len(self._servers)
+                else None)
+            server_identity = (
+                (active_server or {}).get("identity_hash") or "").lower()
+            session_mismatch = (
+                self._session_identity_hash
+                and self._session_identity_hash != self.my_hash)
+            portable_mismatch = (
+                self._portable_identity_hash
+                and self._portable_identity_hash != self.my_hash)
+            if session_mismatch or portable_mismatch:
+                if server_identity == self.my_hash:
+                    self.username = active_server.get("username") or ""
+                else:
+                    self.username = default_username(self.my_hash)
+            elif server_identity == self.my_hash:
+                self.username = active_server.get("username") or self.username
+            self._portable_identity_hash = self.my_hash
+            self._portable_name = self.username or default_username(self.my_hash)
+            self._save_portable_profile()
             # Now that the lxmf.delivery hash exists, adopt the same
             # unique fallback name the guild would assign. A client that
             # has never chosen a username must not sit on the literal
@@ -4372,6 +4477,7 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
     def _fetch_messages(self, channel, since_id=None, since_ts=None,
                         before=None, limit=50, prepend=False):
         cid = self._channel_cid(channel)
+        guild_key = self._active_guild_key()
         api = self.guild_api
         if not api or self._channel_kinds.get(cid, "chat") not in ("chat", "announce"):
             return
@@ -4415,7 +4521,12 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
                 newest = msgs[-1].get("msg_id")
                 if newest:
                     try:
-                        api.receipts(cid, newest)
+                        receipt = api.receipts(cid, newest)
+                        if receipt.get("ok"):
+                            Clock.schedule_once(
+                                lambda dt, c=cid, g=guild_key:
+                                self._clear_guild_channel_unread(c, g)
+                                if is_current() else None, 0)
                     except Exception as e:
                         print("receipt send failed:", repr(e))
 
@@ -4631,6 +4742,7 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
             avatar_source = self.my_avatar_small
         else:
             key = "av:" + author
+            key = self._guild_avatar_key(key)
             path = IMAGE_CACHE.get(key)
             if path:
                 avatar_source = path
@@ -4748,12 +4860,14 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
         row = self._msg_widgets.get(msg_id)
         if not row:
             return
-        container = row.ids.get("embed_container")
+        container = (row.ids.get("reaction_container")
+                     or row.ids.get("embed_container"))
         if not container:
             return
         for w in getattr(row, "_reaction_widgets", []):
             try:
-                container.remove_widget(w)
+                if w.parent:
+                    w.parent.remove_widget(w)
             except Exception:
                 pass
         row._reaction_widgets = []
@@ -4853,7 +4967,12 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
         path = IMAGE_CACHE.get(key)
         if not path:
             return
-        author = key[3:]  # strip "av:" prefix
+        author = key.rsplit(":", 1)[-1]
+        expected = "av:" + author
+        if author != (getattr(self, "my_hash", None) or ""):
+            expected = self._guild_avatar_key(expected)
+        if key != expected:
+            return
         for row in list(self._msg_widgets.values()) + \
                 list(self._member_widgets.values()):
             if row.author_hash == author:
@@ -4885,6 +5004,7 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
         with every channel and records each one's kind (chat/site/term)."""
         if not self.guild_api:
             return
+        guild_key = self._active_guild_key()
 
         def work():
             res = self.guild_api.channels_list()
@@ -4929,6 +5049,7 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
             self._channel_unread.update(
                 {c["id"]: c.get("unread", 0) for c in chans
                  if isinstance(c, dict) and c.get("id")})
+            self._remember_guild_unreads(chans, guild_key)
             Clock.schedule_once(lambda dt: self._update_channel_badges(), 0)
             Clock.schedule_once(apply, 0)
         threading.Thread(target=work, daemon=True).start()
@@ -4966,7 +5087,26 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
             if res.get("ok"):
                 self.i_am_moderator = bool(res.get("is_moderator"))
                 self.i_am_admin = bool(res.get("is_admin"))
-                self.my_user_hash = (res.get("user_hash") or "").lower()
+                reported_hash = (res.get("user_hash") or "").lower()
+                expected_hash = (getattr(self, "my_hash", None) or "").lower()
+                if (not expected_hash
+                        or reported_hash != expected_hash):
+                    Clock.schedule_once(
+                        lambda dt: self._set_status(
+                            "Profile identity mismatch: server returned a "
+                            "different user ID."), 0)
+                    return
+                self.my_user_hash = reported_hash
+                own_name = res.get("username") or ""
+                own_profile_node = res.get("profile_node") or ""
+                server_idx = self._active_server_idx
+                api = self.guild_api
+                self._record_member(expected_hash, own_name)
+                Clock.schedule_once(
+                    lambda dt, uh=expected_hash, name=own_name,
+                    node=own_profile_node, a=api, i=server_idx:
+                    self._reconcile_own_profile(
+                        uh, name, node, api=a, server_index=i), 0)
                 self.my_roles = res.get("roles") or []
                 # the whole whoami verdict rides the boot log: the
                 # Downloads copy then answers "why is the admin item
@@ -5164,6 +5304,7 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
         client-local (dms/<hash>.json); the guild relays nothing."""
         if not peer_hash or peer_hash == self.my_hash:
             return
+        self._mark_notifications_read(peer=peer_hash)
         box = BoxLayout(orientation="vertical", spacing=4, padding=4)
         title = Label(text="dm: @%s" % (nickname or peer_hash[:8]),
                       size_hint_y=None, height=22)
@@ -5369,6 +5510,9 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
             if self._dm_popup_peer == src:
                 Clock.schedule_once(lambda dt: self._refresh_dm_popup(), 0)
             else:
+                self._record_notification(
+                    "dm", "Direct message from @%s" % nick, peer=src,
+                    actor=nick)
                 Clock.schedule_once(
                     lambda dt: self._set_status("dm from @%s: %s"
                                                 % (nick, content[:60])), 0)
@@ -5517,6 +5661,7 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
         self._seq = 0
         self._last_ts = 0.0
         cid = self._channel_cid(name)
+        self._mark_notifications_read(channel=cid)
         kind = self._channel_kind(cid)
         main.channel_mode = kind
         main.timeline_active = kind in ("chat", "announce")
@@ -5629,6 +5774,7 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
             avatar_source = self.my_avatar_small
         else:
             key = "av:" + (user_hash or "")
+            key = self._guild_avatar_key(key)
             path = IMAGE_CACHE.get(key)
             if path:
                 avatar_source = path
@@ -5709,10 +5855,6 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
                     h, uname, [0.5, 0.5, 0.5, 1]))
         except Exception as e:
             print("members ui error:", e)
-
-    def _record_member(self, author_hash, username):
-        if author_hash and username:
-            self._members[author_hash] = username
 
     # -- input -----------------------------------------------------------
     def send_message(self):
@@ -6152,6 +6294,12 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
         if not target_hash or target_hash == self.my_hash:
             self._show_own_profile()
             return
+        target_hash = (target_hash or "").lower()
+        known = self._known_identity(target_hash)
+        if (not username
+                or self._is_fallback_username(username, target_hash)):
+            username = (known.get("username")
+                        or "user-" + target_hash[:6])
 
         # target_hash is a *user* hash (the message-author key), but the guild's
         # node index is keyed by *node* hash. Presence carries the user->node
@@ -6314,8 +6462,8 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
             self._set_status("Card unavailable until the connection starts")
             return
         try:
-            from kivy.core.clipboard import Clipboard
-            Clipboard.copy(payload)
+            from client_clipboard import copy_text
+            copy_text(payload)
             self._set_status("Card payload copied — send it to a friend")
         except Exception as e:
             self._set_status("Could not copy card: %s" % repr(e))
@@ -6327,8 +6475,8 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
         payload carries no address to dial, only a keyset to derive
         from (profile_card.derive_user_hash == lxmf.delivery hash)."""
         try:
-            from kivy.core.clipboard import Clipboard
-            text = Clipboard.paste() or ""
+            from client_clipboard import paste_text
+            text = paste_text()
         except Exception as e:
             self._set_status("Clipboard unavailable: %s" % repr(e))
             return
@@ -7053,10 +7201,13 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
 
         # register() blocks on the RNS link — keep it off the main thread.
         self._set_status("registering \"%s\" ..." % new_name)
+        api = self.guild_api
+        server_index = self._active_server_idx
+        user_hash = (self.my_hash or "").lower()
 
         def work():
             try:
-                res = self.guild_api.register(new_name, "")
+                res = api.register(new_name, "")
             except Exception as e:
                 err = "save failed: %s: %s" % (type(e).__name__, e)
                 dlog("save_profile register raised: %s" % repr(e))
@@ -7070,22 +7221,31 @@ class sHadesClientApp(SettingsMixin, ChannelsMixin, SiteMixin,
                         "save failed: bad response %r" % (res,)), 0)
                 return
             if res.get("ok"):
+                registered_hash = (res.get("user_hash") or "").lower()
+                if registered_hash != user_hash:
+                    Clock.schedule_once(
+                        lambda dt: self._set_status(
+                            "save failed: server profile ID does not match "
+                            "this client"), 0)
+                    return
+
                 def apply(dt):
-                    self.username = new_name
+                    if not self._reconcile_own_profile(
+                            registered_hash, res.get("username") or new_name,
+                            res.get("profile_node") or "",
+                            api=api, server_index=server_index):
+                        self._set_status(
+                            "save failed: active profile changed before save completed")
+                        return
                     try:
                         self.profile_screen.target_username = new_name
                     except Exception:
                         pass
-                    # persist: restarts load the session file
-                    try:
-                        self._save_session()
-                    except Exception:
-                        pass
                     self._set_status("Profile saved: %s" % new_name)
+                    self._fetch_whoami()
                 # v0.31.6: a register can grant the Founder role (first
                 # member of a server) — refresh the role view so the
                 # channel-management affordances appear without a restart.
-                self._fetch_whoami()
                 Clock.schedule_once(apply, 0)
             else:
                 def fail(dt):

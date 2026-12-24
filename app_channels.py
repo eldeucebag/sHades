@@ -68,7 +68,8 @@ class ChannelsMixin:
             if isinstance(child, ChannelButton):
                 cid = self._channels.get(child.channel_name)
                 unread = 0 if cid in self._muted_channels \
-                    else self._channel_unread.get(cid, 0)
+                    else (self._channel_unread.get(cid, 0)
+                          + self._channel_notification_unread(cid))
                 child.badge = unread
 
     def _post_channel_reorder(self):

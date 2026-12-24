@@ -32,15 +32,15 @@ jobs:
           # libopus0: VoiceCodec's discovery reads the system libopus
           # via find_library on Linux; the headless runner has none by
           # default, and the voice suites construct a real codec.
-          sudo apt-get install -y -qq libcairo2-dev pkg-config libmtdev1 xvfb libopus0 portaudio19-dev
+          sudo apt-get install -y -qq libcairo2-dev pkg-config libmtdev1 xvfb libopus0 portaudio19-dev xclip xsel wl-clipboard
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
       - name: Lint
         run: |
-          python -m py_compile main.py kivy_client.py setup_sHades.py sHades.py ui_scale.py applet_bridge.py app_attachments.py app_channels.py app_menus.py app_settings.py app_site.py app_stream.py client_util.py client_widgets.py store.py guild_api.py ui_fx.py ui_geom.py ui_theme.py updater.py update_run.py offline_store.py profile_card.py dms.py micron.py invite.py recovery.py qr_tools.py mesh_ui.py
-          python -m flake8 main.py kivy_client.py setup_sHades.py sHades.py ui_scale.py applet_bridge.py app_attachments.py app_channels.py app_menus.py app_settings.py app_site.py app_stream.py client_util.py client_widgets.py store.py guild_api.py ui_fx.py ui_geom.py ui_theme.py updater.py update_run.py offline_store.py profile_card.py dms.py micron.py invite.py recovery.py qr_tools.py mesh_ui.py
+          python -m py_compile main.py kivy_client.py setup_sHades.py sHades.py ui_scale.py applet_bridge.py app_attachments.py app_channels.py client_clipboard.py app_diagnostics.py app_identity.py app_menus.py app_notifications.py app_settings.py app_site.py app_stream.py client_util.py client_widgets.py store.py guild_api.py ui_fx.py ui_geom.py ui_theme.py updater.py update_run.py offline_store.py profile_card.py dms.py micron.py invite.py recovery.py qr_tools.py mesh_ui.py
+          python -m flake8 main.py kivy_client.py setup_sHades.py sHades.py ui_scale.py applet_bridge.py app_attachments.py app_channels.py client_clipboard.py app_diagnostics.py app_identity.py app_menus.py app_notifications.py app_settings.py app_site.py app_stream.py client_util.py client_widgets.py store.py guild_api.py ui_fx.py ui_geom.py ui_theme.py updater.py update_run.py offline_store.py profile_card.py dms.py micron.py invite.py recovery.py qr_tools.py mesh_ui.py
       - name: Import smoke test (headless)
         run: xvfb-run -a python -c "import kivy_client; app = kivy_client.sHadesClientApp(); app.build(); print('client builds OK')"
       - name: Test suite
@@ -69,7 +69,7 @@ jobs:
           # portaudio19-dev: pyaudio (desktop MicSource/SpeakerSink in
           # requirements.txt) has no prebuilt wheel for this Python on
           # Linux; pip builds it and needs the portaudio headers.
-          sudo apt-get install -y -qq libcairo2-dev pkg-config libmtdev1 xvfb portaudio19-dev
+          sudo apt-get install -y -qq libcairo2-dev pkg-config libmtdev1 xvfb portaudio19-dev xclip xsel wl-clipboard
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip

@@ -394,10 +394,13 @@ class StreamMixin:
             kind = ev.get("kind")
             data = ev.get("data") or {}
             if kind == "msg":
-                if (data.get("msg") or {}).get("channel_id") == cid:
+                message = data.get("msg") or {}
+                if message.get("channel_id") == cid:
                     touched = True
-                if isinstance(data.get("msg"), dict):
-                    self._queue_cache(data["msg"])
+                if isinstance(message, dict):
+                    self._queue_cache(message)
+                    self._notify_incoming_message(
+                        message, message.get("channel_id") or cid)
             elif kind in ("edit", "del"):
                 touched = True
             elif kind == "presence":
@@ -407,6 +410,8 @@ class StreamMixin:
                         continue
                     uh = (u.get("user_hash") or "").lower()
                     if uh:
+                        username = u.get("username") or ""
+                        self._record_member(uh, username)
                         users[uh] = {"username": u.get("username") or "",
                                      "node_hash": u.get("node_hash")}
                 self._active_users = users
@@ -428,10 +433,21 @@ class StreamMixin:
             elif kind == "reaction":
                 # update the affected row's chips in place (react does not
                 # bump the channel seq, so the reconciler will not refetch)
-                def apply_rxn(dt):
-                    self._set_row_reactions(data.get("msg_id"),
-                                            self._reactions_from_counts(
-                                                data.get("msg_id"), data))
+                def apply_rxn(dt, event=data, channel=cid):
+                    msg_id = event.get("msg_id")
+                    self._set_row_reactions(
+                        msg_id, self._reactions_from_counts(msg_id, event))
+                    row = self._msg_widgets.get(msg_id)
+                    actor = (event.get("user_hash") or "").lower()
+                    my_hash = (getattr(self, "my_hash", "") or "").lower()
+                    if row and row.author_hash == my_hash and actor != my_hash:
+                        channel_name = self._channel_name(channel) or "channel"
+                        actor_name = event.get("username") or actor[:8]
+                        self._record_notification(
+                            "reaction",
+                            "@%s reacted to your message in #%s"
+                            % (actor_name, channel_name),
+                            channel=channel, actor=actor_name)
                 Clock.schedule_once(apply_rxn, 0)
             elif kind == "channel_deleted":
                 # a channel (possibly the one we are watching) was deleted

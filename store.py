@@ -2368,7 +2368,7 @@ def register_user(conn, lock, user_hash, username, profile_node, registered_at,
         conn.execute("INSERT INTO users (dest_hash, username, profile_node, registered_at) "
                      "VALUES (?, ?, ?, ?) "
                      "ON CONFLICT(dest_hash) DO UPDATE SET username=excluded.username, "
-                     "profile_node=excluded.profile_node",
+                     "profile_node=COALESCE(excluded.profile_node, users.profile_node)",
                      (user_hash, username, profile_node, registered_at))
         conn.commit()
         n = conn.execute("SELECT COUNT(*) AS n FROM users").fetchone()["n"]

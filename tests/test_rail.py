@@ -99,6 +99,8 @@ def main():
     main_screen = kc.MainScreen(name="main")
     sm.add_widget(main_screen)
     app.root = sm
+    app._notification_state["guild_unread"]["127.0.0.1:29123"] = {
+        "channel-test": 3}
     app._refresh_server_sidebar()
     grid = sm.get_screen("main").ids.server_grid
     widgets = grid.children
@@ -109,6 +111,18 @@ def main():
           and rail[0].letter_tile.text == "T",
           dict(tile=type(rail[0].letter_tile).__name__ if rail else None))
     check("active server carries the highlight", rail and rail[0].active)
+    check("server rail accumulates channel unread count",
+          rail and rail[0].badge == 3,
+          rail[0].badge if rail else None)
+    check("personal hub is pinned above the server list",
+          sm.get_screen("main").ids.personal_hub_btn.parent
+          == sm.get_screen("main").ids.server_sidebar)
+    sm.get_screen("main").ids.personal_hub_btn.dispatch("on_release")
+    check("personal hub icon opens local actions",
+          app._personal_popup is not None
+          and app._personal_popup._is_open)
+    if app._personal_popup and app._personal_popup._is_open:
+        app._personal_popup.dismiss()
     check("rail button carries the display name",
           rail and rail[0].display_name == "Test Hub",
           rail[0].display_name if rail else "?")

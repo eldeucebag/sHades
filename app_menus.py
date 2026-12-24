@@ -51,6 +51,131 @@ class MenusMixin:
         ("voice", "voice"),
     )
 
+    def _open_personal_popup(self):
+        """Open the client-local hub for profile, settings, and direct actions."""
+        box = BoxLayout(orientation="vertical", spacing=dp(6), padding=dp(10))
+        box.add_widget(Label(
+            text="your sHades", size_hint_y=None, height=dp(28),
+            color=self.theme_colors["text"], font_size=sp(16), bold=True))
+        scroll = ScrollView()
+        actions = BoxLayout(orientation="vertical", size_hint_y=None,
+                            spacing=dp(6))
+        actions.bind(minimum_height=actions.setter("height"))
+        scroll.add_widget(actions)
+        box.add_widget(scroll)
+        popup = Popup(title="personal space", content=box,
+                      size_hint=(0.78, None), height=dp(420))
+        self._personal_popup = popup
+
+        def add_action(label, callback):
+            button = _fancy_button(
+                "secondary", label, size_hint_y=None, height=scaled(42))
+            button.bind(on_release=lambda *_: (popup.dismiss(), callback()))
+            actions.add_widget(button)
+
+        add_action("profile", lambda: self.open_profile(
+            self.my_hash or "", self.username or ""))
+        add_action("local settings", self.open_config)
+        add_action("friends and direct messages",
+                   self._open_friends_popup)
+        state = "on" if self.notification_enabled else "off"
+        add_action("notifications: %s" % state,
+                   lambda: self._set_notifications_enabled(
+                       not self.notification_enabled))
+        add_action("notification inbox", self._open_notifications_popup)
+        add_action("add a server", self._open_add_server_popup)
+        add_action("debug console", self._open_debug_console)
+        add_action("copy boot log", self._copy_bootlog)
+        close = _fancy_button("primary", "close", size_hint_y=None,
+                              height=scaled(42))
+        close.bind(on_release=popup.dismiss)
+        box.add_widget(close)
+        ui_fx.popup_entrance(popup)
+
+    def _open_friends_popup(self):
+        """Choose a locally saved contact to open its direct-message thread."""
+        box = BoxLayout(orientation="vertical", spacing=dp(6), padding=dp(8))
+        scroll = ScrollView()
+        grid = GridLayout(cols=1, size_hint_y=None, spacing=dp(4),
+                          padding=dp(4))
+        grid.bind(minimum_height=grid.setter("height"))
+        scroll.add_widget(grid)
+        box.add_widget(scroll)
+        popup = Popup(title="friends and direct messages", content=box,
+                      size_hint=(0.82, 0.72))
+        if not self._friends:
+            grid.add_widget(Label(
+                text="No local contacts yet. Open a member profile and add them as a friend.",
+                size_hint_y=None, height=dp(56), color=self.theme_colors["text"],
+                font_size=sp(13), text_size=(dp(260), None)))
+        for friend in self._friends:
+            peer = friend["user_hash"]
+            nickname = friend.get("nickname") or ("user-" + peer[:6])
+            button = _fancy_button(
+                "secondary", "@%s" % nickname, size_hint_y=None,
+                height=scaled(42))
+            button.bind(on_release=lambda _btn, h=peer, n=nickname:
+                        (popup.dismiss(), self._open_dm_popup(h, n)))
+            grid.add_widget(button)
+        close = _fancy_button("primary", "close", size_hint_y=None,
+                              height=scaled(42))
+        close.bind(on_release=popup.dismiss)
+        box.add_widget(close)
+        ui_fx.popup_entrance(popup)
+
+    def _open_notifications_popup(self):
+        """Show local alerts and let users clear their unread state."""
+        box = BoxLayout(orientation="vertical", spacing=dp(6), padding=dp(8))
+        toggle_text = ("notifications on" if self.notification_enabled
+                       else "notifications off")
+        toggle = _fancy_button("secondary", toggle_text,
+                               size_hint_y=None, height=scaled(42))
+        box.add_widget(toggle)
+        scroll = ScrollView()
+        grid = GridLayout(cols=1, size_hint_y=None, spacing=dp(4),
+                          padding=dp(4))
+        grid.bind(minimum_height=grid.setter("height"))
+        scroll.add_widget(grid)
+        box.add_widget(scroll)
+        popup = Popup(title="notification inbox", content=box,
+                      size_hint=(0.86, 0.78))
+
+        def toggle_notifications(*_):
+            self._set_notifications_enabled(not self.notification_enabled)
+            toggle._fancy_label.text = (
+                "notifications on" if self.notification_enabled
+                else "notifications off")
+
+        toggle.bind(on_release=toggle_notifications)
+        with self._notification_lock:
+            items = list(reversed(self._notification_state["items"]))
+        if not items:
+            grid.add_widget(Label(
+                text="No notifications yet.", size_hint_y=None,
+                height=dp(32), color=self.theme_colors["text"],
+                font_size=sp(13)))
+        for item in items:
+            marker = "• " if not item["read"] else ""
+            label = Label(
+                text=marker + item.get("text", "Notification"),
+                size_hint_y=None, height=dp(36),
+                color=self.theme_colors["text"], font_size=sp(12),
+                halign="left", valign="middle", text_size=(dp(300), None))
+            grid.add_widget(label)
+
+        actions = BoxLayout(size_hint_y=None, height=scaled(42), spacing=dp(6))
+        clear = _fancy_button("secondary", "mark all read",
+                              size_hint_y=1)
+        clear.bind(on_release=lambda *_: (
+            self._mark_notifications_read(),
+            popup.dismiss()))
+        close = _fancy_button("primary", "close", size_hint_y=1)
+        close.bind(on_release=popup.dismiss)
+        actions.add_widget(clear)
+        actions.add_widget(close)
+        box.add_widget(actions)
+        ui_fx.popup_entrance(popup)
+
     def _open_create_channel_popup(self):
         """Add a channel (text / site / text stream / voice) -- the add half of
         tay's "the creator should be able to add/delete channels". The
@@ -740,9 +865,14 @@ class MenusMixin:
         ui_fx.popup_entrance(popup)
 
     def _copy_text(self, text):
-        from kivy.core.clipboard import Clipboard
-        Clipboard.copy(text)
+        from client_clipboard import copy_text
+        try:
+            copy_text(text)
+        except Exception as exc:
+            self._set_status("clipboard unavailable: %s" % exc)
+            return False
         self._set_status("copied to clipboard")
+        return True
 
     def _copy_invite(self):
         """shades:// share-link for the current hub (connect-screen format)."""

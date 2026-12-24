@@ -184,6 +184,46 @@ def main():
     check("E: direct single up still forwards (result truthy)",
           r is True or r is None, r)
 
+    # --- F: nested context targets share one owner -------------------------
+    class NestedParent(kc.ContextMenuMixin, BoxLayout):
+        def build_context_menu(self):
+            return [("parent actions", True, lambda: None)]
+
+    class NestedChild(kc.ContextMenuMixin, CountingMixin, Label):
+        def build_context_menu(self):
+            return [("child actions", True, lambda: None)]
+
+    parent = NestedParent(
+        pos=(0, 0), size_hint=(None, None), size=(100, 40))
+    child = NestedChild(
+        text="member", size_hint=(None, None), size=(100, 40), pos=(0, 0))
+    parent.add_widget(child)
+    t6 = Touch(50, 20)
+    parent.on_touch_down(t6)
+    check("F: outer row owns a nested long-press",
+          t6.ud.get("shades_ctx_owner") is parent)
+    check("F: nested label does not arm a competing timer",
+          getattr(child, "_ctx_clock", None) is None)
+    parent._ctx_fire(t6)
+    check("F: long-press cancels nested button press state",
+          child not in t6.ud
+          and child not in [weak() for weak in t6.grab_list])
+    parent.on_touch_up(t6)
+    post_dispatch_ups(t6)
+    check("F: long-press does not fire nested label tap",
+          getattr(child, "n_rel", 0) == 0, getattr(child, "n_rel", 0))
+
+    # --- G: movement cancels a pending long-press -------------------------
+    t7 = Touch(50, 20)
+    row.on_touch_down(t7)
+    moved = Touch(70, 20)
+    moved.ud = t7.ud
+    moved.grab_current = row
+    row.on_touch_move(moved)
+    check("G: drag cancels context long-press",
+          getattr(row, "_ctx_clock", None) is None
+          and t7.ud.get("shades_ctx_cancelled") is True)
+
     print("\nPASS: %d  FAIL: %d" % (len(PASS), len(FAIL)))
     return 1 if FAIL else 0
 

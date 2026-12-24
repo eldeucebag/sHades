@@ -24,6 +24,7 @@ import os
 import threading
 from weakref import WeakSet
 
+import dms
 from ui_scale import scaled
 
 # ---------------------------------------------------------------------------
@@ -811,18 +812,51 @@ class ContextMenuMixin:
             return True
         if "button" not in getattr(touch, "profile", []) or \
                 touch.profile == []:
-            # real touch (finger): long-press opens the menu
-            touch.ud["shades_ctx_pos"] = self.to_window(touch.x, touch.y)
-            touch.ud["shades_ctx_fired"] = False
-            touch.grab(self)
-            self._ctx_clock = Clock.schedule_once(
-                lambda dt: self._ctx_fire(touch), self.LONG_PRESS_S)
+            # Only the first (outermost) context widget owns the gesture.
+            # Nested labels also implement this mixin; letting each schedule
+            # a timer made the innermost, less relevant menu replace the row's
+            # full message/member actions.
+            if touch.ud.get("shades_ctx_owner") is None:
+                touch.ud["shades_ctx_owner"] = self
+                touch.ud["shades_ctx_pos"] = self.to_window(touch.x, touch.y)
+                touch.ud["shades_ctx_origin"] = touch.pos
+                touch.ud["shades_ctx_fired"] = False
+                touch.grab(self)
+                self._ctx_clock = Clock.schedule_once(
+                    lambda dt: self._ctx_fire(touch), self.LONG_PRESS_S)
         return super().on_touch_down(touch)
 
     def _ctx_fire(self, touch):
+        if touch.ud.get("shades_ctx_owner") is not self \
+                or touch.ud.get("shades_ctx_cancelled") \
+                or touch.ud.get("shades_ctx_fired"):
+            return
+        self._ctx_clock = None
         touch.ud["shades_ctx_fired"] = True
+        self._cancel_descendant_presses(touch)
         self._open_ctx_menu(touch.ud.get("shades_ctx_pos")
                             or self.to_window(*self.center))
+
+    def _cancel_descendant_presses(self, touch):
+        from kivy.uix.behaviors.button import ButtonBehavior
+        for widget in self.walk(restrict=True):
+            if (widget is not self and isinstance(widget, ButtonBehavior)
+                    and widget in touch.ud):
+                touch.ud.pop(widget, None)
+                touch.ungrab(widget)
+
+    def on_touch_move(self, touch):
+        if (touch.ud.get("shades_ctx_owner") is self
+                and getattr(self, "_ctx_clock", None)):
+            origin = touch.ud.get("shades_ctx_origin")
+            if origin is not None:
+                dx, dy = touch.x - origin[0], touch.y - origin[1]
+                if dx * dx + dy * dy > dp(8) * dp(8):
+                    self._ctx_clock.cancel()
+                    self._ctx_clock = None
+                    touch.ud["shades_ctx_cancelled"] = True
+                    touch.ungrab(self)
+        return super().on_touch_move(touch)
 
     def _ctx_is_button(self):
         # True when this widget is also ButtonBehavior-backed. Checked here
@@ -831,6 +865,8 @@ class ContextMenuMixin:
         return isinstance(self, ButtonBehavior)
 
     def on_touch_up(self, touch):
+        if touch.ud.get("shades_ctx_owner") is not self:
+            return super().on_touch_up(touch)
         clock = getattr(self, "_ctx_clock", None)
         if clock:
             clock.cancel()
@@ -1130,18 +1166,38 @@ class MicronRefLabel(Label):
 
 
 class ClickableLabel(ContextMenuMixin, ButtonBehavior, Label):
-    """Username label: tap opens a profile, right-click/long-press offers
-    mention + profile."""
+    """Profile label, with a user-only context menu when identity-bound."""
     target_hash = StringProperty("")
 
     def build_context_menu(self):
         app = App.get_running_app()
         name = self.text or ""
-        actions = [("open profile", True,
-                    lambda: app and app.open_profile(
-                        self.target_hash, name)),
-                   ("mention @%s" % name, True,
-                    lambda: app and app._mention(name))]
+        user_hash = (self.target_hash or "").lower()
+        if not dms.is_user_hash(user_hash):
+            if app and name:
+                return [("copy text", True,
+                         lambda: app and app._copy_text(name))]
+            return []
+        is_self = bool(app and user_hash == app.my_hash)
+        actions = [("open profile", bool(
+            app and app.guild_api),
+            lambda: app and app.open_profile(user_hash, name))]
+        if name and not is_self:
+            actions.append(("mention @%s" % name, True,
+                            lambda: app and app._mention(name)))
+        if app and not is_self:
+            dm_ready = bool(
+                getattr(app, "lxmf_router", None)
+                and getattr(app, "lxmf_delivery", None))
+            actions.append(("direct message", dm_ready,
+                            lambda: app and app._open_dm_popup(
+                                user_hash, name)))
+            if hasattr(app, "_friends"):
+                label = ("remove friend" if dms.is_friend(
+                    app._friends, user_hash) else "add friend")
+                actions.append((label, True,
+                                lambda: app and app._toggle_friend(
+                                    user_hash, name)))
         return actions
 
 
@@ -1407,11 +1463,13 @@ class ChannelButton(ContextMenuMixin, ButtonBehavior, BoxLayout):
         cid = app._channels.get(name) if app else None
         actions = [("open #" + name, True,
                     lambda: app and app._switch_channel(name))]
-        if app and app._can_create_channels():
+        if (app and getattr(app, "guild_api", None)
+                and app._can_create_channels()):
             actions.append(("create channel...", True,
                             lambda: app and app._open_create_channel_popup()))
         if cid:
-            if getattr(app, "i_am_admin", False):
+            if app and getattr(app, "i_am_admin", False) \
+                    and getattr(app, "guild_api", None):
                 actions.append(("invite to #%s..." % name, True,
                                 lambda: app and app._invite_to_channel(cid, name)))
             actions.append(("copy channel id", True,
@@ -1419,7 +1477,8 @@ class ChannelButton(ContextMenuMixin, ButtonBehavior, BoxLayout):
             muted = cid in app._muted_channels
             actions.append(("unmute channel" if muted else "mute channel", True,
                             lambda: app and app._toggle_mute_channel(name, cid)))
-            if app and app.i_am_moderator:
+            if (app and getattr(app, "guild_api", None)
+                    and app._can_create_channels()):
                 actions.append(("delete channel", True,
                                 lambda: app and app._delete_channel(name, cid)))
         return actions

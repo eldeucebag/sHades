@@ -105,6 +105,9 @@ The setup utility supports creating a new community hub or joining an existing o
 
 See the repository's setup scripts and dependency files for the current installation requirements.
 
+On Linux, install `xclip` and `xsel` (and `wl-clipboard` for Wayland) to enable
+system clipboard copy/paste when Kivy's SDL clipboard provider is unavailable.
+
 ## Project status
 
 sHades is under active development. Features and interfaces are evolving, and the project should be considered experimental rather than a finished, production-ready replacement for established messaging platforms.

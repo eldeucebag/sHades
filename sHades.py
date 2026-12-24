@@ -3302,7 +3302,12 @@ def api_register(viewer, data):
                            profile_node.lower() or None, now(),
                            FOUNDER_ROLE_NAME, PERM_ALL):
         return api_error("username taken", 409)
-    return msgpack.packb({"ok": 1})
+    row = store.user_row(db, db_lock, viewer)
+    return msgpack.packb({
+        "ok": 1, "user_hash": viewer,
+        "username": row["username"] if row else get_username(viewer),
+        "profile_node": row["profile_node"] if row else None,
+    })
 
 @api_route("/api/register_node")
 @wrap_api
@@ -7345,7 +7350,9 @@ def api_v1_whoami(viewer, data, link_id):
     is_admin = any(r["perms"] & PERMS["ADMIN"] for r in roles)
     icon = _cfg_get("guild_icon", "") or None
     banner = _cfg_get("banner", "") or None
+    user = store.user_row(db, db_lock, viewer)
     return {"ok": 1, "user_hash": viewer, "username": get_username(viewer),
+            "profile_node": user["profile_node"] if user else None,
             "is_moderator": is_moderator(viewer) or is_admin,
             "is_admin": is_admin, "roles": roles,
             "guild": {"name": _cfg_get("guild_name", "") or GUILD_NAME,

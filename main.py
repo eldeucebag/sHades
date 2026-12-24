@@ -20,6 +20,7 @@ The console self-closes after 5 minutes.
 """
 
 import os
+import faulthandler
 import sys
 import time
 import traceback
@@ -214,8 +215,19 @@ def _install_tee():
     logf.write("launch log path: %s\n" % _log_path())
     sys.stdout = _Tee(getattr(sys, "__stdout__", sys.stdout), logf)
     sys.stderr = _Tee(getattr(sys, "__stderr__", sys.stderr), logf)
+    try:
+        faulthandler.enable(file=logf, all_threads=True)
+    except Exception as e:
+        print("faulthandler unavailable:", repr(e), flush=True)
     print("TEE installed; stdout/stderr also go to the launch log",
           flush=True)
+    try:
+        from app_diagnostics import DIAGNOSTICS
+        debug_path = os.path.join(
+            os.path.dirname(_log_path()), "sHades_debug.log")
+        DIAGNOSTICS.configure(debug_path)
+    except Exception:
+        traceback.print_exc()
 
 
 def _show_on_screen(text):
@@ -377,6 +389,13 @@ def main():
         print("PYTHON: app.run() returned", flush=True)
     except Exception:
         tb = traceback.format_exc()
+        try:
+            from app_diagnostics import DIAGNOSTICS
+            DIAGNOSTICS.log_exception(
+                "Fatal application startup/runtime exception",
+                *sys.exc_info())
+        except Exception:
+            pass
         print(tb, flush=True)
         try:
             with open(_log_path(), "a", encoding="utf-8") as f:

@@ -160,6 +160,11 @@ def main():
               texts)
         check("legacy ascii alias chip still renders :name",
               any(t == ":+1 1" for t in texts), texts)
+        check("reaction chips sit below the message content",
+              row._reaction_widgets
+              and row._reaction_widgets[0].parent == row.ids.get(
+                  "reaction_container"),
+              row._reaction_widgets[0].parent if row._reaction_widgets else None)
         chip_for_thumb = [c for c in chips if c.text.startswith("👍")][0]
         chip_for_thumb.dispatch("on_press")
         pump()
