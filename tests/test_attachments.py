@@ -19,6 +19,7 @@ import sys
 import time
 import functools
 import tempfile
+import threading
 
 import base64
 
@@ -127,6 +128,24 @@ class StubApp:
         self._pending_reply = None
         self._pending_attachment = None
         self._channel_kinds = {}
+        # v0.3x: _record_member consults the known-identity name store; the
+        # stub gets an isolated in-memory store pointed at a temp file so
+        # tests never touch the real app data dir.
+        self._identity_names = {}
+        self._identity_names_lock = threading.Lock()
+        self._identity_dir = tempfile.mkdtemp(prefix="shades-identity-test-")
+        self._identity_state_path = lambda: os.path.join(
+            self._identity_dir, "identity_names.json")
+        self._identity_guild_key = functools.partial(
+            kivy_client.sHadesClientApp._identity_guild_key, self)
+        self._known_identity = functools.partial(
+            kivy_client.sHadesClientApp._known_identity, self)
+        self._remember_identity_name = functools.partial(
+            kivy_client.sHadesClientApp._remember_identity_name, self)
+        self._is_fallback_username = (
+            kivy_client.sHadesClientApp._is_fallback_username)
+        self._guild_avatar_key = functools.partial(
+            kivy_client.sHadesClientApp._guild_avatar_key, self)
         self.theme_colors = dict(kivy_client.DEFAULT_THEME_COLORS)
         self.status = []
         # real implementations, bound to this stub
