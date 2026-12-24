@@ -5759,6 +5759,7 @@ class sHadesClientApp(IdentityNamesMixin, NotificationsMixin,
         api = self.guild_api
         if api is None:
             return
+
         def work():
             try:
                 res = api.mentions(limit=50)
@@ -5767,6 +5768,7 @@ class sHadesClientApp(IdentityNamesMixin, NotificationsMixin,
                 return
             rows = res.get("mentions") or []
             unread = int(res.get("unread") or 0)
+
             def apply(dt):
                 self._mentions_rows = rows
                 self._server_mentions_unread = unread
@@ -5785,6 +5787,7 @@ class sHadesClientApp(IdentityNamesMixin, NotificationsMixin,
         api = self.guild_api
         if api is None:
             return
+
         def work():
             try:
                 api.mentions(mark_read=ids)
