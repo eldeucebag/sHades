@@ -314,33 +314,102 @@ jobs:
         # is gzipped into libpybundle.so) carries DT_NEEDED libpython3.so
         # while p4a bundles libpython3.11.so, so first import dies with
         # "dlopen failed: library libpython3.so not found" and identity
-        # restore (AESGCM/Scrypt) is unreachable. Shipping a libpython3.so
-        # alias copy does NOT work: bionic loads it as a second instance
-        # of the python runtime and the app aborts at import with no Java
-        # error. Retarget the NEEDED name inside the bundle instead
-        # (single instance, correct name), repack, zipalign, re-sign.
+        # restore (AESGCM/Scrypt) is unreachable. A libpython3.so alias
+        # copy does NOT work: bionic loads it as a second python-runtime
+        # instance and the app aborts at import with no Java error. Nor
+        # does re-tarring the tree: GNU tar's default format emits
+        # ././@LongLink records for long names, which p4a's jtar reader
+        # (AssetExtract -> TarInputStream) does not understand and
+        # desyncs on ("cannot extract" then crash). Correct surgery:
+        # patchelf the single member and write it back IN PLACE at its
+        # original tar offset (replace-needed leaves the size unchanged),
+        # so every other byte of the bundle stays identical. Then
+        # zipalign + re-sign with the debug key.
         run: |
           set -e
           sudo apt-get update -qq && sudo apt-get install -y -qq patchelf
           APK=$(ls bin/*-debug.apk | head -1)
           echo "patching $APK"
           TMP=$(mktemp -d)
-          (cd "$TMP" && unzip -q "$GITHUB_WORKSPACE/$APK" lib/arm64-v8a/libpybundle.so)
-          gunzip -c "$TMP/lib/arm64-v8a/libpybundle.so" > "$TMP/bundle.tar"
-          mkdir -p "$TMP/work" && tar xf "$TMP/bundle.tar" -C "$TMP/work"
-          # p4a's tar members are read-only; patchelf rewrites via rename
-          chmod -R u+rwX "$TMP/work"
-          RUST="$TMP/work/_python_bundle/site-packages/cryptography/hazmat/bindings/_rust.abi3.so"
-          [ -f "$RUST" ] || { echo "::error::rust binding not found in bundle"; exit 1; }
-          patchelf --replace-needed libpython3.so libpython3.11.so "$RUST"
-          readelf -d "$RUST" | grep -q "libpython3.11.so" \
-            || { echo "::error::replace-needed failed"; exit 1; }
-          if readelf -d "$RUST" | grep -q "libpython3.so]"; then
-            echo "::error::old NEEDED still present"; exit 1
-          fi
-          tar cf "$TMP/bundle.tar" -C "$TMP/work" _python_bundle
-          gzip -9 -c "$TMP/bundle.tar" > "$TMP/libpybundle.so"
-          mkdir -p "$TMP/lib/arm64-v8a" && mv "$TMP/libpybundle.so" "$TMP/lib/arm64-v8a/"
+          unzip -q "$GITHUB_WORKSPACE/$APK" lib/arm64-v8a/libpybundle.so -d "$TMP"
+          python3 - "$TMP" <<'PYEOF'
+          import gzip
+          import io
+          import os
+          import subprocess
+          import sys
+          import tarfile
+
+          tmp = sys.argv[1]
+          gz = os.path.join(tmp, 'lib', 'arm64-v8a', 'libpybundle.so')
+          tar_path = os.path.join(tmp, 'bundle.tar')
+          with gzip.open(gz, 'rb') as fin:
+              with open(tar_path, 'wb') as fout:
+                  fout.write(fin.read())
+          name = ('_python_bundle/site-packages/cryptography/hazmat/'
+                  'bindings/_rust.abi3.so')
+          with tarfile.open(tar_path) as t:
+              member = t.getmember(name)
+              work = os.path.join(tmp, 'work')
+              os.makedirs(work, exist_ok=True)
+              t.extract(name, work)
+          rust = os.path.join(work, name)
+          subprocess.run(['chmod', '-R', 'u+rwX', work], check=True)
+          subprocess.run(['patchelf', '--replace-needed', 'libpython3.so',
+                          'libpython3.11.so', rust], check=True)
+          with open(rust, 'rb') as f:
+              data = f.read()
+          # replace-needed changes the member size, so rewrite the archive
+          # copying every member verbatim (order, modes, mtimes) and
+          # substituting only the retargeted binding; ustar format keeps
+          # jtar happy (no @LongLink records).
+          out_path = tar_path + '.new'
+          with tarfile.open(tar_path) as src:
+              with tarfile.open(out_path, 'w',
+                               format=tarfile.USTAR_FORMAT) as dst:
+                  for m in src.getmembers():
+                      if m.name == name:
+                          m.size = len(data)
+                          dst.addfile(m, io.BytesIO(data))
+                      elif m.isdir():
+                          dst.addfile(m)
+                      else:
+                          dst.addfile(m, src.extractfile(m))
+          with open(out_path, 'rb') as fin:
+              with gzip.GzipFile(filename='', mode='wb', compresslevel=9,
+                                 fileobj=open(gz, 'wb')) as fout:
+                  fout.write(fin.read())
+          print('bundle rebuilt with retargeted member')
+          PYEOF
+          python3 - "$TMP" <<'PYEOF'
+          import gzip
+          import io
+          import os
+          import subprocess
+          import sys
+          import tarfile
+
+          tmp = sys.argv[1]
+          gz = os.path.join(tmp, 'lib', 'arm64-v8a', 'libpybundle.so')
+          with gzip.open(gz, 'rb') as f:
+              blob = f.read()
+          if b'@LongLink' in blob:
+              print('::error::repacked bundle contains @LongLink records')
+              sys.exit(1)
+          name = ('_python_bundle/site-packages/cryptography/hazmat/'
+                  'bindings/_rust.abi3.so')
+          with tarfile.open(fileobj=io.BytesIO(blob)) as t:
+              data = t.extractfile(name).read()
+          check = os.path.join(tmp, 'check.so')
+          with open(check, 'wb') as f:
+              f.write(data)
+          out = subprocess.run(['readelf', '-d', check],
+                               capture_output=True, text=True).stdout
+          if 'libpython3.so]' in out or 'libpython3.11.so' not in out:
+              print('::error::NEEDED not retargeted in repacked bundle')
+              sys.exit(1)
+          print('repacked bundle verified: no @LongLink, NEEDED libpython3.11.so')
+          PYEOF
           zip -d "$GITHUB_WORKSPACE/$APK" lib/arm64-v8a/libpybundle.so >/dev/null
           (cd "$TMP" && zip -q "$GITHUB_WORKSPACE/$APK" lib/arm64-v8a/libpybundle.so)
           SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
