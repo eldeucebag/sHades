@@ -958,6 +958,7 @@
                                 background_color: (0, 0, 0, 0)
                                 on_release: app._open_personal_popup()
                                 FloatLayout:
+                                    size_hint: 1, 1
                                     PfpImage:
                                         source: app.composer_pfp_path or ''
                                         fallback_letter: (app.username or '')[:1]
