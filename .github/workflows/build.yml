@@ -138,8 +138,23 @@ jobs:
     needs: lint-and-test
     runs-on: ubuntu-22.04
     timeout-minutes: 180
+    strategy:
+      # arm64-v8a is the shipping ABI (real phones; the applet/wasmtime
+      # lane is arm64-only). x86_64 exists so the emulator farm can run a
+      # NATIVE test build: arm64 APKs on x86 emulators die inside
+      # ndk_translation with SIGILL "Undefined instruction" (the
+      # translator lacks some arm64 instructions the crypto/SDL code
+      # paths execute), which is an emulator artifact, not an app bug.
+      # fail-fast: false keeps the shipping lane green if x86_64 breaks.
+      fail-fast: false
+      matrix:
+        arch: [arm64-v8a, x86_64]
     steps:
       - uses: actions/checkout@v4
+      - name: Pin ABI from matrix
+        run: |
+          sed -i "s/^android\.archs = .*/android.archs = ${{ matrix.arch }}/" buildozer.spec
+          grep "^android.archs" buildozer.spec
       - name: Set up Java 17 (required by Android Gradle plugin)
         uses: actions/setup-java@v4
         with:
@@ -307,7 +322,7 @@ jobs:
         # notice. Fail closed instead: the APK must carry the exact
         # nativeLibraryDir name the probe appends.
         run: |
-          unzip -l bin/*.apk | grep -q "lib/arm64-v8a/libopus.so" || { echo "::error::APK is missing lib/arm64-v8a/libopus.so"; exit 1; }
+          unzip -l bin/*.apk | grep -q "lib/${{ matrix.arch }}/libopus.so" || { echo "::error::APK is missing lib/${{ matrix.arch }}/libopus.so"; exit 1; }
           echo "APK carries libopus.so (nativeLibraryDir name voice_codec probes)"
       - name: Retarget cryptography binding at libpython3.11.so and re-sign
         # cryptography's _rust.abi3.so (inside the python bundle tar that
@@ -331,8 +346,9 @@ jobs:
           APK=$(ls bin/*-debug.apk | head -1)
           echo "patching $APK"
           TMP=$(mktemp -d)
-          unzip -q "$GITHUB_WORKSPACE/$APK" lib/arm64-v8a/libpybundle.so -d "$TMP"
-          python3 - "$TMP" <<'PYEOF'
+          ABI="${{ matrix.arch }}"
+          unzip -q "$GITHUB_WORKSPACE/$APK" "lib/$ABI/libpybundle.so" -d "$TMP"
+          python3 - "$TMP" "$ABI" <<'PYEOF'
           import gzip
           import io
           import os
@@ -341,7 +357,7 @@ jobs:
           import tarfile
 
           tmp = sys.argv[1]
-          gz = os.path.join(tmp, 'lib', 'arm64-v8a', 'libpybundle.so')
+          gz = os.path.join(tmp, 'lib', sys.argv[2], 'libpybundle.so')
           tar_path = os.path.join(tmp, 'bundle.tar')
           with gzip.open(gz, 'rb') as fin:
               with open(tar_path, 'wb') as fout:
@@ -381,7 +397,7 @@ jobs:
                   fout.write(fin.read())
           print('bundle rebuilt with retargeted member')
           PYEOF
-          python3 - "$TMP" <<'PYEOF'
+          python3 - "$TMP" "$ABI" <<'PYEOF'
           import gzip
           import io
           import os
@@ -390,7 +406,7 @@ jobs:
           import tarfile
 
           tmp = sys.argv[1]
-          gz = os.path.join(tmp, 'lib', 'arm64-v8a', 'libpybundle.so')
+          gz = os.path.join(tmp, 'lib', sys.argv[2], 'libpybundle.so')
           with gzip.open(gz, 'rb') as f:
               blob = f.read()
           name = ('_python_bundle/site-packages/cryptography/hazmat/'
@@ -416,8 +432,8 @@ jobs:
               sys.exit(1)
           print('repacked bundle verified: no @LongLink, NEEDED libpython3.11.so')
           PYEOF
-          zip -d "$GITHUB_WORKSPACE/$APK" lib/arm64-v8a/libpybundle.so >/dev/null
-          (cd "$TMP" && zip -q "$GITHUB_WORKSPACE/$APK" lib/arm64-v8a/libpybundle.so)
+          zip -d "$GITHUB_WORKSPACE/$APK" "lib/$ABI/libpybundle.so" >/dev/null
+          (cd "$TMP" && zip -q "$GITHUB_WORKSPACE/$APK" "lib/$ABI/libpybundle.so")
           SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
           [ -d "$SDK" ] || SDK=/usr/local/lib/android/sdk
           BT=$(ls -d "$SDK"/build-tools/* 2>/dev/null | tail -1)
@@ -437,7 +453,7 @@ jobs:
       - name: Publish APK
         uses: actions/upload-artifact@v4
         with:
-          name: sHades-client-android
+          name: sHades-client-android-${{ matrix.arch }}
           path: bin/*.apk
           retention-days: 7
 

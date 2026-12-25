@@ -45,9 +45,12 @@ set_env.RH_DEBUG = 1
 #     cryptography at runtime (verified against 1.1.3), but identity
 #     restore (recovery.py AESGCM/Scrypt) needs it on device, so it ships.
 #     The p4a recipe's _rust.abi3.so carries a DT_NEEDED on libpython3.so
-#     while p4a bundles libpython3.11.so; the CI android job adds an
-#     uncompressed lib/arm64-v8a/libpython3.so alias (copy of
-#     libpython3.11.so) and re-signs, which resolves the dlopen.
+#     while p4a bundles libpython3.11.so; the CI android job rewrites the
+#     bundle tar with that member's NEEDED retargeted (every other member
+#     copied verbatim, ustar format so p4a's jtar reader stays happy) and
+#     re-signs -- resolving the dlopen without a second python-runtime
+#     instance (an alias libpython3.so copy made bionic load two runtimes
+#     and abort at import).
 # Touchscreen: no opt-in flag exists or is needed -- the android build is
 # SDL2-based (sdl2/sdl2_image/sdl2_ttf/sdl2_mixer + libmtdev recipes, which
 # p4a ships by default), and touch input on arm64-v8a needs minapi >= 26 +
@@ -84,6 +87,9 @@ android.api = 33
 # anyway (see comment above), so 26 is the floor for both.
 android.minapi = 26
 android.ndk_api = 26
+# Shipping ABI. The CI android job pins this line per matrix lane:
+# arm64-v8a ships; x86_64 produces the native emulator test build
+# (arm64 APKs on x86 emulators SIGILL inside ndk_translation).
 android.archs = arm64-v8a
 android.accept_sdk_license = True
 p4a.branch = develop
