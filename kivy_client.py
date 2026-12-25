@@ -88,7 +88,6 @@ try:
     from kivy.uix.floatlayout import FloatLayout
     from kivy.uix.label import Label
     from kivy.uix.image import Image
-    from kivy.uix.button import Button
     from kivy.uix.scrollview import ScrollView
     from kivy.uix.gridlayout import GridLayout
     from kivy.uix.screenmanager import ScreenManager, Screen, FadeTransition
@@ -924,6 +923,15 @@ class CtxHeaderLabel(ContextMenuMixin, Label):
 
 
 if KIVY:
+    class _ReactionChip(ButtonBehavior, BoxLayout):
+        """Clickable reaction chip: emoji texture + count, no plain
+        Button. The blircles rule forbids plain Button constructors in
+        client modules, and KivyMD buttons drop non-text children, so
+        the chip is a house ButtonBehavior+BoxLayout container (the
+        GuildRailButton idiom): invisible, touchable, and a real layout
+        so its children place themselves.
+        """
+
     class GuildRailButton(ContextMenuMixin, ButtonBehavior, BoxLayout):
         """Rail disc for one server (task 6): first-letter tile until an icon
         path is ingested, active ring when selected, context menu with the
@@ -4914,31 +4922,26 @@ class sHadesClientApp(IdentityNamesMixin, NotificationsMixin,
             count = e.get("count", 0)
             tex = emoji_render.emoji_texture(e["emoji"], sp(14))
             if tex is not None:
-                # color-glyph chip: an invisible button (click target)
-                # holding the emoji texture plus the count. Kivy Buttons
-                # are not layouts, so the inner box follows the button
-                # geometry explicitly (composer-avatar idiom).
-                chip = Button(text="", background_normal="",
-                              background_color=(0, 0, 0, 0),
-                              border=(0, 0, 0, 0), size_hint_x=None,
-                              width=tex.width + dp(22))
+                # color-glyph chip: house ButtonBehavior+BoxLayout
+                # container (plain Button is banned in client modules,
+                # KivyMD buttons drop non-text children) holding the
+                # emoji texture plus the count.
+                chip = _ReactionChip(orientation="horizontal",
+                                     spacing=dp(2), size_hint_x=None,
+                                     width=tex.width + dp(22))
                 chip.emoji = e["emoji"]
-                inner = BoxLayout(orientation="horizontal", spacing=dp(2))
                 im = Image(texture=tex, size_hint=(None, None),
                            size=(tex.width, tex.height),
-                           allow_stretch=False)
+                           allow_stretch=False,
+                           pos_hint={"center_y": 0.5})
                 im.emoji = e["emoji"]
-                inner.add_widget(im)
+                chip.add_widget(im)
                 cnt = Label(text=str(count), size_hint=(None, None),
-                            width=dp(12 + 8 * (count >= 10)),
-                            color=(0.75, 0.78, 0.85, 1), font_size=sp(12))
-                inner.add_widget(cnt)
-                inner.size_hint = (None, None)
-                inner.size = (chip.width, chip.height)
-                chip.add_widget(inner)
-                chip.bind(pos=lambda inst, p: setattr(inner, "pos", p),
-                          size=lambda inst, s: setattr(inner, "size", s))
-                inner.pos = chip.pos
+                            size=(dp(12 + 8 * (count >= 10)), dp(16)),
+                            pos_hint={"center_y": 0.5},
+                            color=(0.75, 0.78, 0.85, 1),
+                            font_size=sp(12))
+                chip.add_widget(cnt)
                 chip.bind(on_press=lambda inst, m=msg_id, em=e["emoji"]:
                           self._toggle_reaction(m, em))
                 line.add_widget(chip)

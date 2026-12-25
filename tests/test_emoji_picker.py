@@ -187,7 +187,7 @@ def main():
         if font:
             thumb_chip = [w for w in walk(row)
                           if getattr(w, "emoji", None) == "👍"
-                          and type(w).__name__ == "Button"][0]
+                          and isinstance(w, kc._ReactionChip)][0]
             has_img = any(getattr(w, "texture", None) is not None
                           for w in walk(thumb_chip))
             check("unicode chip renders a color-glyph image", has_img)
