@@ -231,6 +231,14 @@ def main():
         def _record_member(h, u):
             pass
 
+        @staticmethod
+        def _guild_avatar_key(key):
+            return key
+
+        @staticmethod
+        def _refresh_avatar(*a, **k):
+            pass
+
     rend = RenderApp()
     import types
     rend._set_row_reactions = types.MethodType(

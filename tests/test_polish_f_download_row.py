@@ -14,6 +14,7 @@ import functools
 import os
 import sys
 import tempfile
+import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -130,6 +131,22 @@ class StubApp:
             kivy_client.sHadesClientApp._save_and_report, self)
         self._record_member = functools.partial(
             kivy_client.sHadesClientApp._record_member, self)
+        # _record_member consults the known-identity store; isolate it.
+        self._identity_names = {}
+        self._identity_names_lock = threading.Lock()
+        self._identity_guild_key = functools.partial(
+            kivy_client.sHadesClientApp._identity_guild_key, self)
+        self._known_identity = functools.partial(
+            kivy_client.sHadesClientApp._known_identity, self)
+        self._guild_avatar_key = functools.partial(
+            kivy_client.sHadesClientApp._guild_avatar_key, self)
+        self._is_fallback_username = (
+            kivy_client.sHadesClientApp._is_fallback_username)
+        self._remember_identity_name = functools.partial(
+            kivy_client.sHadesClientApp._remember_identity_name, self)
+        self._identity_state_path = lambda: os.path.join(
+            tempfile.mkdtemp(prefix="shades-polishf-ident-"),
+            "identity_names.json")
         self._refresh_avatar = functools.partial(
             kivy_client.sHadesClientApp._refresh_avatar, self)
         self._add_loading_placeholder = functools.partial(

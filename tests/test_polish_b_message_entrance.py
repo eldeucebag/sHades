@@ -28,6 +28,7 @@ work runs inline, and the reveal Animation is pumped by hand.
 """
 import os
 import sys
+import tempfile
 import threading
 import types
 
@@ -160,6 +161,25 @@ def make_app():
         _apply_update=lambda u: None)
     app._record_member = types.MethodType(
         kc.sHadesClientApp._record_member, app)
+    # _record_member/_render_message consult the known-identity store;
+    # give the fake an isolated in-memory store pointed at a temp file.
+    app._identity_names = {}
+    app._identity_names_lock = threading.Lock()
+    app._identity_guild_key = types.MethodType(
+        kc.sHadesClientApp._identity_guild_key, app)
+    app._known_identity = types.MethodType(
+        kc.sHadesClientApp._known_identity, app)
+    app._guild_avatar_key = types.MethodType(
+        kc.sHadesClientApp._guild_avatar_key, app)
+    app._is_fallback_username = kc.sHadesClientApp._is_fallback_username
+    app._remember_identity_name = types.MethodType(
+        kc.sHadesClientApp._remember_identity_name, app)
+    app._identity_state_path = lambda: os.path.join(
+        tempfile.mkdtemp(prefix="shades-polish-ident-"), "identity_names.json")
+    app._refresh_avatar = types.MethodType(
+        kc.sHadesClientApp._refresh_avatar, app)
+    app._active_guild_key = types.MethodType(
+        kc.sHadesClientApp._active_guild_key, app)
     app._set_row_reactions = types.MethodType(
         kc.sHadesClientApp._set_row_reactions, app)
     app._regroup_messages = kc.sHadesClientApp._regroup_messages
