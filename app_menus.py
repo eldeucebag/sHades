@@ -14,6 +14,7 @@ import threading
 import time
 from client_util import md_to_kivy
 from client_widgets import _fancy_button
+import emoji_render
 
 # Kivy (guarded so the module can be imported for linting without Kivy present)
 try:
@@ -22,6 +23,8 @@ try:
     from kivy.clock import Clock
     from kivy.uix.gridlayout import GridLayout
     from kivy.uix.label import Label
+    from kivy.uix.image import Image
+    from kivy.uix.floatlayout import FloatLayout
     from kivy.uix.popup import Popup
     from kivy.uix.scrollview import ScrollView
     from kivy.uix.textinput import TextInput
@@ -444,11 +447,32 @@ class MenusMixin:
                           padding=[dp(2)] * 2)
         grid.bind(minimum_height=grid.setter("height"))
         for emoji in self.REACTION_PRESETS:
-            btn = _fancy_button("secondary", emoji, font_size=sp(18),
-                                size_hint_y=None, height=scaled(dp(44)))
+            # the label font has no emoji glyphs (boxes everywhere), so
+            # the face is a rendered color-glyph texture. MDButton drops
+            # every child that is not MDButtonText/MDButtonIcon, so the
+            # image rides as an overlay in a FloatLayout cell above the
+            # button (a plain Image consumes no touches, clicks fall
+            # through to the button). Text stays as the fallback when no
+            # emoji font is installed on the device.
+            tex = emoji_render.emoji_texture(emoji, sp(20))
+            if tex is None:
+                btn = _fancy_button("secondary", emoji, font_size=sp(18),
+                                    size_hint_y=None, height=scaled(dp(44)))
+                btn.bind(on_press=lambda inst, m=msg_id, em=emoji:
+                         (self._toggle_reaction(m, em), popup.dismiss()))
+                grid.add_widget(btn)
+                continue
+            btn = _fancy_button("secondary", "", font_size=sp(18))
+            im = Image(texture=tex, size_hint=(None, None),
+                       size=(tex.width, tex.height), allow_stretch=False)
+            im.emoji = emoji
+            cell = FloatLayout(size_hint=(1, None), height=scaled(dp(44)))
+            cell.add_widget(btn)
+            cell.add_widget(im)
+            emoji_render.center_child(im, cell)
             btn.bind(on_press=lambda inst, m=msg_id, em=emoji:
                      (self._toggle_reaction(m, em), popup.dismiss()))
-            grid.add_widget(btn)
+            grid.add_widget(cell)
         scroll = ScrollView(size_hint=(1, 1))
         scroll.add_widget(grid)
         box.add_widget(scroll)

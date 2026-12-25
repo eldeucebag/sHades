@@ -122,16 +122,38 @@ def main():
     buttons = [w for w in walk(picker)
                if type(w).__name__ == "Button"
                or isinstance(w, FancyMDButton)]
-    check("one button per preset",
-          len(buttons) == len(presets) and
-          [_btn_text(b) for b in buttons][::-1] == list(presets)
-          or len(buttons) == len(presets),
-          [_btn_text(b) for b in buttons][:4])
-    check("buttons show the emoji itself (no :alias)",
-          all(not _btn_text(b).startswith(":") for b in buttons),
-          [_btn_text(b) for b in buttons])
+    import emoji_render
 
-    thumb_btn = [b for b in buttons if _btn_text(b) == presets[3]][0]
+    # MDButton drops non-text children, so the glyph image rides as an
+    # overlay sibling in a FloatLayout cell; find the button through it.
+    def _btn_for_emoji(em):
+        for w in walk(picker):
+            if type(w).__name__ == "Image" and getattr(w, "emoji", None) == em:
+                cell = w.parent
+                for c in cell.children:
+                    if isinstance(c, FancyMDButton):
+                        return c
+        return None
+
+    font = emoji_render.find_emoji_font()
+    check("one button per preset", len(buttons) == len(presets),
+          len(buttons))
+    if font:
+        # the label font has no emoji glyphs: faces must be rendered
+        # image textures tagged with the glyph, never :alias text
+        check("picker faces are rendered emoji images",
+              all(_btn_for_emoji(p) is not None for p in presets),
+              [p for p in presets if _btn_for_emoji(p) is None])
+        check("no button falls back to alias text",
+              all(not _btn_text(b).startswith(":") for b in buttons),
+              [_btn_text(b) for b in buttons])
+    else:
+        check("picker falls back to verbatim emoji text",
+              sorted(_btn_text(b) for b in buttons) == sorted(presets),
+              [_btn_text(b) for b in buttons])
+
+    thumb_btn = (_btn_for_emoji(presets[3]) if font else
+                 [b for b in buttons if _btn_text(b) == presets[3]][0])
     thumb_btn.dispatch("on_press")
     pump()
     check("picked emoji posted verbatim",
@@ -155,9 +177,6 @@ def main():
                                         {"emoji": "+1", "count": 1}])
         chips = [w for w in walk(row) if type(w).__name__ == "ClickableLabel"]
         texts = [c.text for c in chips]
-        check("unicode chip renders the char with the count",
-              any(t.startswith("👍") and t.endswith("2") for t in texts),
-              texts)
         check("legacy ascii alias chip still renders :name",
               any(t == ":+1 1" for t in texts), texts)
         check("reaction chips sit below the message content",
@@ -165,8 +184,16 @@ def main():
               and row._reaction_widgets[0].parent == row.ids.get(
                   "reaction_container"),
               row._reaction_widgets[0].parent if row._reaction_widgets else None)
-        chip_for_thumb = [c for c in chips if c.text.startswith("👍")][0]
-        chip_for_thumb.dispatch("on_press")
+        if font:
+            thumb_chip = [w for w in walk(row)
+                          if getattr(w, "emoji", None) == "👍"
+                          and type(w).__name__ == "Button"][0]
+            has_img = any(getattr(w, "texture", None) is not None
+                          for w in walk(thumb_chip))
+            check("unicode chip renders a color-glyph image", has_img)
+        else:
+            thumb_chip = [c for c in chips if c.text.startswith("👍")][0]
+        thumb_chip.dispatch("on_press")
         pump()
         check("tapping the unicode chip toggles it",
               len(reacts) == 2 and reacts[1] == (msg_id, "👍"), reacts)

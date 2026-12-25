@@ -38,6 +38,7 @@ import client_util
 from app_notifications import NotificationsMixin
 from app_identity import IdentityNamesMixin
 from app_diagnostics import DiagnosticsMixin
+import emoji_render
 
 # ---------------------------------------------------------------------------
 # P11 version bridge: the running build knows its own version.
@@ -87,6 +88,7 @@ try:
     from kivy.uix.floatlayout import FloatLayout
     from kivy.uix.label import Label
     from kivy.uix.image import Image
+    from kivy.uix.button import Button
     from kivy.uix.scrollview import ScrollView
     from kivy.uix.gridlayout import GridLayout
     from kivy.uix.screenmanager import ScreenManager, Screen, FadeTransition
@@ -4909,11 +4911,42 @@ class sHadesClientApp(IdentityNamesMixin, NotificationsMixin,
                           self._toggle_reaction(m, em))
                 line.add_widget(chip)
                 continue
-            chip = ClickableLabel(text="%s %d" % (e["emoji"],
-                                                  e.get("count", 0)),
+            count = e.get("count", 0)
+            tex = emoji_render.emoji_texture(e["emoji"], sp(14))
+            if tex is not None:
+                # color-glyph chip: an invisible button (click target)
+                # holding the emoji texture plus the count. Kivy Buttons
+                # are not layouts, so the inner box follows the button
+                # geometry explicitly (composer-avatar idiom).
+                chip = Button(text="", background_normal="",
+                              background_color=(0, 0, 0, 0),
+                              border=(0, 0, 0, 0), size_hint_x=None,
+                              width=tex.width + dp(22))
+                chip.emoji = e["emoji"]
+                inner = BoxLayout(orientation="horizontal", spacing=dp(2))
+                im = Image(texture=tex, size_hint=(None, None),
+                           size=(tex.width, tex.height),
+                           allow_stretch=False)
+                im.emoji = e["emoji"]
+                inner.add_widget(im)
+                cnt = Label(text=str(count), size_hint=(None, None),
+                            width=dp(12 + 8 * (count >= 10)),
+                            color=(0.75, 0.78, 0.85, 1), font_size=sp(12))
+                inner.add_widget(cnt)
+                inner.size_hint = (None, None)
+                inner.size = (chip.width, chip.height)
+                chip.add_widget(inner)
+                chip.bind(pos=lambda inst, p: setattr(inner, "pos", p),
+                          size=lambda inst, s: setattr(inner, "size", s))
+                inner.pos = chip.pos
+                chip.bind(on_press=lambda inst, m=msg_id, em=e["emoji"]:
+                          self._toggle_reaction(m, em))
+                line.add_widget(chip)
+                continue
+            chip = ClickableLabel(text="%s %d" % (e["emoji"], count),
                                   color=(0.75, 0.78, 0.85, 1), font_size=sp(13))
             chip.size_hint_x = None
-            chip.width = dp(34 + 12 * (e.get("count", 0) >= 10))
+            chip.width = dp(34 + 12 * (count >= 10))
             chip.bind(on_press=lambda inst, m=msg_id, em=e["emoji"]:
                       self._toggle_reaction(m, em))
             line.add_widget(chip)
@@ -4931,9 +4964,16 @@ class sHadesClientApp(IdentityNamesMixin, NotificationsMixin,
 
         def work():
             try:
-                self.guild_api.react(msg_id, emoji)
+                res = self.guild_api.react(msg_id, emoji)
             except Exception as e:
-                print("react failed:", repr(e))
+                res = {"ok": 0, "error": repr(e)}
+            if isinstance(res, dict) and not res.get("ok"):
+                # rejected reactions used to be silent no-ops that
+                # looked like "nothing happened"; surface the error
+                def notice(dt):
+                    self._show_notice("react: %s"
+                                      % res.get("error", "failed"))
+                Clock.schedule_once(notice, 0)
         threading.Thread(target=work, daemon=True).start()
 
     def _apply_reaction_counts(self, msg_id, reactions):
