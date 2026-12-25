@@ -18,9 +18,23 @@ digest does not.
 """
 import secrets
 
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import (
-    Ed25519PrivateKey, Ed25519PublicKey)
+try:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+        Ed25519PrivateKey, Ed25519PublicKey)
+    _CRYPTO_MISSING = None
+except ImportError as _exc:  # Android APKs omit the cryptography wheel
+    serialization = None
+    Ed25519PrivateKey = Ed25519PublicKey = None
+    _CRYPTO_MISSING = _exc
+
+
+def _require_crypto():
+    if _CRYPTO_MISSING is not None:
+        raise RuntimeError(
+            "governance keys need the cryptography wheel, absent on this "
+            "build (%r)" % (_CRYPTO_MISSING,))
+
 
 KEY_ID_BYTES = 8
 
@@ -45,6 +59,7 @@ def canonical_document_bytes(document):
 
 def generate_keypair():
     """(private_bytes, public_bytes) — raw Ed25519 keys."""
+    _require_crypto()
     priv = Ed25519PrivateKey.generate()
     priv_bytes = priv.private_bytes(
         encoding=serialization.Encoding.Raw,
@@ -58,6 +73,7 @@ def generate_keypair():
 
 def public_from_private(priv_bytes):
     """The public key of a private key (used when restoring a key)."""
+    _require_crypto()
     key = Ed25519PrivateKey.from_private_bytes(priv_bytes)
     return key.public_key().public_bytes(
         encoding=serialization.Encoding.Raw,
@@ -66,11 +82,13 @@ def public_from_private(priv_bytes):
 
 def sign(private_bytes, data):
     """The signature bytes over `data`."""
+    _require_crypto()
     return Ed25519PrivateKey.from_private_bytes(private_bytes).sign(data)
 
 
 def verify(public_bytes, data, signature):
     """True when `signature` is a valid signature of `data`."""
+    _require_crypto()
     try:
         Ed25519PublicKey.from_public_bytes(public_bytes).verify(signature, data)
         return True

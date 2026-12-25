@@ -5,12 +5,24 @@ import json
 import os
 import tempfile
 
-from cryptography.exceptions import InvalidTag
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
+try:
+    from cryptography.exceptions import InvalidTag
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
+    _CRYPTO_MISSING = None
+except ImportError as _exc:  # Android APKs omit the cryptography wheel
+    InvalidTag = AESGCM = Scrypt = None
+    _CRYPTO_MISSING = _exc
 
 FORMAT = "shades-recovery-v1"
 MAX_KIT_BYTES = 1024 * 1024
+
+
+def _require_crypto():
+    if _CRYPTO_MISSING is not None:
+        raise RuntimeError(
+            "recovery needs the cryptography wheel, absent on this build "
+            "(%r)" % (_CRYPTO_MISSING,))
 
 
 def _b64(data):
@@ -22,6 +34,7 @@ def _decode(value):
 
 
 def _key(passphrase, salt):
+    _require_crypto()
     if not isinstance(passphrase, str) or len(passphrase) < 12:
         raise ValueError("use a recovery phrase of at least 12 characters")
     return Scrypt(salt=salt, length=32, n=2 ** 15, r=8, p=1).derive(
@@ -46,6 +59,7 @@ def create_kit(identity_bytes, passphrase, profile=None):
 
 def open_kit(kit_bytes, passphrase):
     """Return (identity bytes, profile) or a safe, user-facing ValueError."""
+    _require_crypto()
     try:
         if not isinstance(kit_bytes, bytes) or len(kit_bytes) > MAX_KIT_BYTES:
             raise ValueError("kit is too large")
