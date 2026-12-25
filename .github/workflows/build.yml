@@ -309,24 +309,40 @@ jobs:
         run: |
           unzip -l bin/*.apk | grep -q "lib/arm64-v8a/libopus.so" || { echo "::error::APK is missing lib/arm64-v8a/libopus.so"; exit 1; }
           echo "APK carries libopus.so (nativeLibraryDir name voice_codec probes)"
-      - name: Add libpython3.so alias and re-sign APK
+      - name: Retarget cryptography binding at libpython3.11.so and re-sign
         # cryptography's _rust.abi3.so (inside the python bundle tar that
         # is gzipped into libpybundle.so) carries DT_NEEDED libpython3.so
         # while p4a bundles libpython3.11.so, so first import dies with
         # "dlopen failed: library libpython3.so not found" and identity
-        # restore (AESGCM/Scrypt) is unreachable. The lib name is fixed at
-        # p4a build time, so ship the unversioned name as an extra
-        # uncompressed lib entry (Android requires native libs stored
-        # uncompressed and page-aligned), then zipalign + re-sign with the
-        # debug key.
+        # restore (AESGCM/Scrypt) is unreachable. Shipping a libpython3.so
+        # alias copy does NOT work: bionic loads it as a second instance
+        # of the python runtime and the app aborts at import with no Java
+        # error. Retarget the NEEDED name inside the bundle instead
+        # (single instance, correct name), repack, zipalign, re-sign.
         run: |
           set -e
+          sudo apt-get update -qq && sudo apt-get install -y -qq patchelf
           APK=$(ls bin/*-debug.apk | head -1)
           echo "patching $APK"
           TMP=$(mktemp -d)
-          (cd "$TMP" && unzip -q "$GITHUB_WORKSPACE/$APK" 'lib/arm64-v8a/libpython3.11.so')
-          cp "$TMP/lib/arm64-v8a/libpython3.11.so" "$TMP/lib/arm64-v8a/libpython3.so"
-          (cd "$TMP" && zip -0 -q "$GITHUB_WORKSPACE/$APK" lib/arm64-v8a/libpython3.so)
+          (cd "$TMP" && unzip -q "$GITHUB_WORKSPACE/$APK" lib/arm64-v8a/libpybundle.so)
+          gunzip -c "$TMP/lib/arm64-v8a/libpybundle.so" > "$TMP/bundle.tar"
+          mkdir -p "$TMP/work" && tar xf "$TMP/bundle.tar" -C "$TMP/work"
+          # p4a's tar members are read-only; patchelf rewrites via rename
+          chmod -R u+rwX "$TMP/work"
+          RUST="$TMP/work/_python_bundle/site-packages/cryptography/hazmat/bindings/_rust.abi3.so"
+          [ -f "$RUST" ] || { echo "::error::rust binding not found in bundle"; exit 1; }
+          patchelf --replace-needed libpython3.so libpython3.11.so "$RUST"
+          readelf -d "$RUST" | grep -q "libpython3.11.so" \
+            || { echo "::error::replace-needed failed"; exit 1; }
+          if readelf -d "$RUST" | grep -q "libpython3.so]"; then
+            echo "::error::old NEEDED still present"; exit 1
+          fi
+          tar cf "$TMP/bundle.tar" -C "$TMP/work" _python_bundle
+          gzip -9 -c "$TMP/bundle.tar" > "$TMP/libpybundle.so"
+          mkdir -p "$TMP/lib/arm64-v8a" && mv "$TMP/libpybundle.so" "$TMP/lib/arm64-v8a/"
+          zip -d "$GITHUB_WORKSPACE/$APK" lib/arm64-v8a/libpybundle.so >/dev/null
+          (cd "$TMP" && zip -q "$GITHUB_WORKSPACE/$APK" lib/arm64-v8a/libpybundle.so)
           SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
           [ -d "$SDK" ] || SDK=/usr/local/lib/android/sdk
           BT=$(ls -d "$SDK"/build-tools/* 2>/dev/null | tail -1)
@@ -342,9 +358,7 @@ jobs:
           "$BT/apksigner" sign --ks "$KS" --ks-pass pass:android \
             --key-pass pass:android --ks-key-alias androiddebugkey "$APK"
           "$BT/apksigner" verify "$APK"
-          unzip -l "$APK" | grep -q "lib/arm64-v8a/libpython3.so" \
-            || { echo "::error::libpython3.so alias missing after patch"; exit 1; }
-          echo "APK carries libpython3.so alias; re-signed and verified"
+          echo "bundle retargeted to libpython3.11.so; APK re-signed and verified"
       - name: Publish APK
         uses: actions/upload-artifact@v4
         with:
