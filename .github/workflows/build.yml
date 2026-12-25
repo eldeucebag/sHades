@@ -393,12 +393,18 @@ jobs:
           gz = os.path.join(tmp, 'lib', 'arm64-v8a', 'libpybundle.so')
           with gzip.open(gz, 'rb') as f:
               blob = f.read()
-          if b'@LongLink' in blob:
-              print('::error::repacked bundle contains @LongLink records')
-              sys.exit(1)
           name = ('_python_bundle/site-packages/cryptography/hazmat/'
                   'bindings/_rust.abi3.so')
           with tarfile.open(fileobj=io.BytesIO(blob)) as t:
+              # header-level check only: member CONTENTS may legitimately
+              # contain the literal string (a false positive killed the
+              # a450e94 build); what breaks jtar is @LongLink HEADERS.
+              bad = [m.name for m in t.getmembers()
+                     if '@LongLink' in m.name]
+              if bad:
+                  print('::error::repacked bundle has @LongLink headers: '
+                        '%r' % (bad[:3],))
+                  sys.exit(1)
               data = t.extractfile(name).read()
           check = os.path.join(tmp, 'check.so')
           with open(check, 'wb') as f:
