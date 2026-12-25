@@ -938,7 +938,7 @@ if KIVY:
             self.size_hint = (None, None)
             self.size = (dp(56), dp(54))
             centered = {"center_x": 0.5, "center_y": 0.5}
-            inner = FloatLayout()
+            inner = FloatLayout(size_hint=(1, 1))
             with inner.canvas.before:
                 self._bg_color = Color()
                 self._tile = RoundedRectangle(size=(dp(44), dp(44)), radius=[dp(14)])
