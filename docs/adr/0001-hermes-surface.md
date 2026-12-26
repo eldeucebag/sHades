@@ -32,12 +32,16 @@ Two constraints shape the design:
    the existing guild site API. The hub remains a passive server;
    nothing on the hub initiates contact with the agent (Discord-bot
    direction: the bot dials out).
-3. **Extension point = gateway event hook.** The publisher lives in
-   `~/.hermes/hooks/sHades-surface/` (HOOK.yaml + handler.py +
-   surface.py). Hooks are a documented trusted-by-placement extension
-   point and avoid the plugin loader's adapter contract; a Hermes
-   plugin remains the alternative if plugin-managed lifecycle or tools
-   are ever wanted. The direction of contact is identical either way.
+3. **Extension point = systemd user service.** The publisher runs as
+   `surface-publisher.service` (agent host, `~/.config/systemd/user/`),
+   same pattern as the repo's own `hermes-bot.service`. An earlier
+   attempt used a gateway event hook; it cannot work because
+   `RNS.Reticulum()` installs SIGINT/SIGTERM handlers and is
+   main-thread-only, so a hook thread can never own an RNS instance,
+   and constructing Reticulum at gateway import would clobber the
+   gateway's own signal handlers. The shared render/publish logic lives
+   in `surface.py` and is importable by any host. The direction of
+   contact is identical either way: agent dials out.
 4. **Identity and permissions.** The publisher authenticates with the
    operator's existing guild identity and needs moderator or a
    channel-scoped `SITE_EDIT` grant on `#Hermes` only. Revocation is
@@ -65,7 +69,8 @@ Two constraints shape the design:
 - The publisher requires hub reachability from the agent host over
   Reticulum; when the hub is unreachable the bridge surfaces the error
   in its own page state and never crashes the gateway.
-- Gateway hooks load at gateway startup; enabling the surface takes a
-  gateway restart (or a manual publisher run for testing).
+- The publisher service is enabled at user login (`systemctl --user
+  enable --now surface-publisher`); it survives gateway restarts
+  entirely, since it never lives inside the gateway process.
 - If the webapp is not running, the surface reports that state honestly
   instead of failing.
