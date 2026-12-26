@@ -1,0 +1,285 @@
+#!/usr/bin/env python3
+"""Hermes surface backend (ADR 0002): hub-served dynamic micron routes
+for the local hermes agent, plus an agent-facing command queue.
+
+The hub stays the renderer and the queue host; the agent on the agent
+host polls for commands and posts turns back (agent-initiated only --
+the hub never dials in). Routes mirror the ai-harness llm contract
+(sHades.py llm.mu / llm_send.mu / llm_live.mu): one-time form tokens,
+rate gate, busy gate, 2s live partial over hub-side thread storage.
+
+Imported by sHades.py after the route machinery exists; every sHades
+symbol is touched at call time except the decorators.
+"""
+import hashlib
+import json
+import os
+import threading
+import time
+import uuid
+
+import sHades  # partially imported at module load; attrs read lazily
+
+route = sHades.route
+api_route = sHades.api_route
+wrap_json_api = sHades.wrap_json_api
+
+LOCK = threading.Lock()
+# viewer -> {"busy","draft","error","sid"}
+STATE = {}
+# global pending commands: [{"id","viewer","prompt","sid","ts"}]
+QUEUE = []
+# agent heartbeat, refreshed by /api/v1/hermes/reply|poll
+HEARTBEAT = {"webapp": False, "gateway": False, "seen": 0.0}
+
+MAX_TURNS = 40
+DRAFT_CAP = 4000
+TURN_CAP = 8000
+
+
+def _state(viewer):
+    with LOCK:
+        st = STATE.get(viewer)
+        if st is None:
+            st = STATE[viewer] = {"busy": False, "draft": "",
+                                  "error": "", "sid": ""}
+        return st
+
+
+def _hermes_dir():
+    d = os.path.join(sHades.STORAGE, "hermes")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _digest(viewer):
+    return hashlib.sha256((viewer or "").encode("utf-8")).hexdigest()[:32]
+
+
+def _thread_path(viewer):
+    return os.path.join(_hermes_dir(), _digest(viewer) + ".json")
+
+
+def _thread_load(viewer):
+    try:
+        with open(_thread_path(viewer), encoding="utf-8") as f:
+            t = json.load(f)
+        if isinstance(t, dict) and isinstance(t.get("turns"), list):
+            return t
+    except Exception:
+        pass
+    return {"turns": [], "sid": ""}
+
+
+def _thread_save(viewer, thread):
+    path = _thread_path(viewer)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(thread, f)
+    os.replace(tmp, path)
+
+
+def _agent_allowed(viewer):
+    raw = sHades._cfg_get("hermes_agent_hashes") or ""
+    allowed = {h.strip().lower() for h in raw.split(",") if h.strip()}
+    return (viewer or "").lower() in allowed
+
+
+def _esc(text):
+    return sHades.esc_micron_text(text or "")
+
+
+def _expired():
+    return (sHades.page_header() + "> Expired form\n"
+            "cReload the chat and retry (one-time token).\n").encode("utf-8")
+
+
+@route("/page/Hermes/chat.mu")
+def page_hermes_chat(path, data, request_id, link_id, remote_identity,
+                     requested_at):
+    viewer = sHades.viewer_of(remote_identity)
+    if viewer is None:
+        return sHades.PAGE_IDENTITY_REQUIRED.encode("utf-8")
+    st = _state(viewer)
+    alive = HEARTBEAT["seen"] > time.time() - 60
+    out = [sHades.page_header(), "> Hermes surface\n-\n"]
+    out.append("`F8a8agent`f " + ("up" if alive else "`F555(silent)`f")
+               + "  `F8a8webapp`f "
+               + ("LISTENING" if HEARTBEAT["webapp"]
+                  else "`F555(not running)`f") + "\n")
+    # the live subframe: thread + in-flight draft re-render every 2s,
+    # which is what makes an executed turn appear without a navigation
+    out.append("`{:/page/Hermes/live.mu`2}\n")
+    out.append("-\n")
+    token = sHades.issue_token(viewer, "hermes:" + viewer)
+    out.append("`B333`<prompt`>`b  `[Send`:/page/Hermes/send.mu"
+               "`prompt|token=" + token + "]\n")
+    ntoken = sHades.issue_token(viewer, "hermesnew:" + viewer)
+    out.append("[New chat`:/page/Hermes/new.mu`token=" + ntoken + "]")
+    out.append("\n\n`[Channels`:/page/index.mu]\n")
+    with LOCK:
+        busy = st["busy"]
+    if busy:
+        stop = sHades.issue_token(viewer, "hermesstop:" + viewer)
+        out.append("[Stop`:/page/Hermes/stop.mu`token=" + stop + "]")
+    return "".join(out).encode("utf-8")
+
+
+@route("/page/Hermes/send.mu")
+def page_hermes_send(path, data, request_id, link_id, remote_identity,
+                     requested_at):
+    viewer = sHades.viewer_of(remote_identity)
+    if viewer is None:
+        return sHades.PAGE_IDENTITY_REQUIRED.encode("utf-8")
+    prompt = (sHades.get_data(data, "prompt") or "").strip()
+    token = sHades.get_data(data, "token") or ""
+    if not sHades.check_token(viewer, "hermes:" + viewer, token):
+        return _expired()
+    if not prompt:
+        return (sHades.page_header() + "> Nothing to send\n"
+                "cType a prompt first.\n").encode("utf-8")
+    if not sHades.rate_ok(viewer, "_hermes"):
+        return (sHades.page_header() + "> Slow down\n"
+                "cRate limit: too many prompts per minute.\n"
+                ).encode("utf-8")
+    with LOCK:
+        st = _state(viewer)
+        if st["busy"]:
+            return (sHades.page_header() + "> Agent is busy\n"
+                    "cWait for the current turn, or [Stop] it first.\n"
+                    ).encode("utf-8")
+        st["busy"] = True
+        st["draft"] = ""
+        st["error"] = ""
+        thread = _thread_load(viewer)
+        thread["turns"].append({"role": "user",
+                                "content": prompt[:sHades.MAX_CONTENT_LEN],
+                                "ts": sHades.now()})
+        thread["turns"] = thread["turns"][-MAX_TURNS:]
+        _thread_save(viewer, thread)
+        QUEUE.append({"id": uuid.uuid4().hex[:12], "viewer": viewer,
+                      "prompt": prompt, "sid": thread.get("sid", ""),
+                      "ts": sHades.now()})
+    # return the full shell, not the bare partial: the shell's 2s live
+    # partial resolves the thinking state in place (llm_send receipt)
+    return page_hermes_chat(path, data, request_id, link_id,
+                            remote_identity, requested_at)
+
+
+@route("/page/Hermes/live.mu")
+def page_hermes_live(path, data, request_id, link_id, remote_identity,
+                     requested_at):
+    viewer = sHades.viewer_of(remote_identity)
+    if viewer is None:
+        return sHades.PAGE_IDENTITY_REQUIRED.encode("utf-8")
+    with LOCK:
+        thread = _thread_load(viewer)
+        st = dict(_state(viewer))
+    if not thread["turns"] and not st["draft"] and not st["busy"]:
+        return b"(no turns yet -- type a prompt below the partial)\n"
+    out = []
+    for t in thread["turns"]:
+        who = "you" if t.get("role") == "user" else "hermes"
+        out.append("`F8a8%s`f %s\n" % (who, _esc(t.get("content"))))
+    if st["draft"]:
+        out.append("`F555draft`f " + _esc(st["draft"][:DRAFT_CAP]) + "\n")
+    if st["busy"] and not st["draft"]:
+        out.append("`F555(thinking...)\n")
+    if st["error"]:
+        out.append("`F555error: %s\n" % _esc(st["error"]))
+    return "".join(out).encode("utf-8")
+
+
+@route("/page/Hermes/new.mu")
+def page_hermes_new(path, data, request_id, link_id, remote_identity,
+                    requested_at):
+    viewer = sHades.viewer_of(remote_identity)
+    if viewer is None:
+        return sHades.PAGE_IDENTITY_REQUIRED.encode("utf-8")
+    token = sHades.get_data(data, "token") or ""
+    if not sHades.check_token(viewer, "hermesnew:" + viewer, token):
+        return _expired()
+    with LOCK:
+        st = _state(viewer)
+        st["sid"] = ""
+        st["busy"] = False
+        st["draft"] = ""
+        st["error"] = ""
+        _thread_save(viewer, {"turns": [], "sid": ""})
+    return page_hermes_chat(path, data, request_id, link_id,
+                            remote_identity, requested_at)
+
+
+@route("/page/Hermes/stop.mu")
+def page_hermes_stop(path, data, request_id, link_id, remote_identity,
+                     requested_at):
+    viewer = sHades.viewer_of(remote_identity)
+    if viewer is None:
+        return sHades.PAGE_IDENTITY_REQUIRED.encode("utf-8")
+    token = sHades.get_data(data, "token") or ""
+    if not sHades.check_token(viewer, "hermesstop:" + viewer, token):
+        return _expired()
+    with LOCK:
+        st = _state(viewer)
+        st["busy"] = False
+        st["error"] = "stopped by user"
+    return page_hermes_chat(path, data, request_id, link_id,
+                            remote_identity, requested_at)
+
+
+@api_route("/api/v1/hermes/poll")
+@wrap_json_api
+def api_hermes_poll(viewer, data, link_id):
+    """Agent-facing: pop every pending command (global queue). The agent
+    executes them on its host and answers via /api/v1/hermes/reply."""
+    if not _agent_allowed(viewer):
+        return {"ok": 0, "error": "agent not allowed", "code": 403}
+    with LOCK:
+        cmds = list(QUEUE)
+        QUEUE.clear()
+        for st in STATE.values():
+            st["agent_seen"] = time.time()
+        HEARTBEAT["seen"] = time.time()
+    return {"ok": 1, "commands": cmds}
+
+
+@api_route("/api/v1/hermes/reply")
+@wrap_json_api
+def api_hermes_reply(viewer, data, link_id):
+    """Agent-facing: report draft/turn/done for one command. `viewer`
+    names the member whose thread to update (echoed from the command)."""
+    if not _agent_allowed(viewer):
+        return {"ok": 0, "error": "agent not allowed", "code": 403}
+    with LOCK:
+        # heartbeat first: liveness is reported even for malformed
+        # command payloads
+        HEARTBEAT["seen"] = time.time()
+        if data.get("webapp") is not None:
+            HEARTBEAT["webapp"] = bool(data.get("webapp"))
+        if data.get("gateway") is not None:
+            HEARTBEAT["gateway"] = bool(data.get("gateway"))
+        target = data.get("viewer")
+        if not target:
+            return {"ok": 1, "heartbeat": True}
+        st = _state(target)
+        st["agent_seen"] = time.time()
+        draft = data.get("draft")
+        if draft is not None:
+            st["draft"] = str(draft)[:DRAFT_CAP]
+        if data.get("done"):
+            thread = _thread_load(target)
+            turn = data.get("turn")
+            if turn:
+                thread["turns"].append({"role": "assistant",
+                                        "content": str(turn)[:TURN_CAP],
+                                        "ts": sHades.now()})
+            sid = data.get("sid")
+            if sid:
+                thread["sid"] = sid
+                st["sid"] = sid
+            thread["turns"] = thread["turns"][-MAX_TURNS:]
+            _thread_save(target, thread)
+            st["busy"] = False
+            st["draft"] = ""
+            st["error"] = str(data.get("error") or "")
+    return {"ok": 1}

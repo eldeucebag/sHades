@@ -2891,6 +2891,12 @@ def page_llm_send(path, data, request_id, link_id, remote_identity,
     return page_llm(path, data, request_id, link_id, remote_identity,
                     requested_at)
 
+# ADR 0002: the hermes surface backend registers its own routes at
+# import time (page routes for the micron shell, api routes for the
+# agent-initiated command queue). Imported here, after the route
+# machinery and every helper the routes touch at call time.
+import hermes_bridge  # noqa: E402,F401
+
 @route("/page/sHades/llm_new.mu")
 def page_llm_new(path, data, request_id, link_id, remote_identity,
                  requested_at):

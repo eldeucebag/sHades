@@ -741,6 +741,14 @@ class GuildAPI:
         return self._request_json("/api/v1/react",
                                   {"msg": msg_id, "emoji": emoji})
 
+    def hermes_poll(self):
+        """ADR 0002 executor lane: pop the hub's hermes command queue."""
+        return self._request_json("/api/v1/hermes/poll", {})
+
+    def hermes_reply(self, **kw):
+        """ADR 0002 executor lane: report draft/turn/done (+heartbeat)."""
+        return self._request_json("/api/v1/hermes/reply", kw)
+
     def search(self, q, channel=None, limit=None):
         data = {"q": q}
         if channel:
