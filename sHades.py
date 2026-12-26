@@ -2891,12 +2891,6 @@ def page_llm_send(path, data, request_id, link_id, remote_identity,
     return page_llm(path, data, request_id, link_id, remote_identity,
                     requested_at)
 
-# ADR 0002: the hermes surface backend registers its own routes at
-# import time (page routes for the micron shell, api routes for the
-# agent-initiated command queue). Imported here, after the route
-# machinery and every helper the routes touch at call time.
-import hermes_bridge  # noqa: E402,F401
-
 @route("/page/sHades/llm_new.mu")
 def page_llm_new(path, data, request_id, link_id, remote_identity,
                  requested_at):
@@ -8665,6 +8659,12 @@ def run(argv=None):
             _announce_now()   # re-announce frequently so clients can discover us
     except KeyboardInterrupt:
         RNS.log("Shutting down.", RNS.LOG_NOTICE)
+
+# ADR 0002: the hermes surface backend registers its own routes at
+# import time (page routes for the micron shell, api routes for the
+# agent-initiated command queue). Imported last: it needs the full
+# route/decorator machinery (wrap_json_api and friends) to exist.
+import hermes_bridge  # noqa: E402,F401
 
 if __name__ == "__main__":
     # tay's boot (0.36.25 fold-4): the flags live in sys.argv, not in
