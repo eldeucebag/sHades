@@ -486,7 +486,10 @@ def page_hermes_set(path, data, request_id, link_id, remote_identity,
            (_v[1] == "hermesprov:" + viewer) if _v else None,
            (_v[2] >= sHades.now()) if _v else None),
         sHades.RNS.LOG_NOTICE)
-    if not sHades.check_token(viewer, "hermesprov:" + viewer, token):
+    _ok = sHades.check_token(viewer, "hermesprov:" + viewer, token)
+    sHades.RNS.log("set.mu check=%r tok8=%s" % (_ok, token[:8]),
+                   sHades.RNS.LOG_NOTICE)
+    if not _ok:
         return _expired()
     provider = (sHades.get_data(data, "provider") or "").strip()
     model = (sHades.get_data(data, "model") or "").strip()
