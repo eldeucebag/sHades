@@ -364,7 +364,6 @@ def _snapshot_path():
 
 
 def _snapshot_load():
-    global SNAPSHOT
     try:
         with open(_snapshot_path(), encoding="utf-8") as f:
             snap = json.load(f)
