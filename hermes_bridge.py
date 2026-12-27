@@ -392,6 +392,18 @@ def api_hermes_reply(viewer, data, link_id):
             return {"ok": 1, "heartbeat": True}
         st = _state(target)
         st["agent_seen"] = time.time()
+        # agent-pushed browse/git state for the files + git screens
+        if data.get("ls_entries") is not None:
+            st["ls_path"] = data.get("ls_path")
+            st["ls_entries"] = data.get("ls_entries")
+            return {"ok": 1}
+        if data.get("cat_text") is not None:
+            st["cat_path"] = data.get("cat_path")
+            st["cat_text"] = str(data.get("cat_text"))[:20000]
+            return {"ok": 1}
+        if data.get("git_text") is not None:
+            st["git_text"] = str(data.get("git_text"))[:8000]
+            return {"ok": 1}
         # paged transcript reads replace the chat view window
         if data.get("transcript") is not None:
             st["transcript"] = data.get("transcript")
@@ -500,7 +512,9 @@ def page_hermes_index(path, data, request_id, link_id, remote_identity,
     out.append("[Usage`:/page/Hermes/usage.mu]  ")
     out.append("[Cron`:/page/Hermes/cron.mu]  ")
     out.append("[Delegations`:/page/Hermes/deleg.mu]  ")
-    out.append("[Skills`:/page/Hermes/skills.mu]")
+    out.append("[Skills`:/page/Hermes/skills.mu]  ")
+    out.append("[Files`:/page/Hermes/files.mu]  ")
+    out.append("[Git`:/page/Hermes/git.mu]")
     out.append("\n\n`[Channels`:/page/index.mu]\n")
     return "".join(out).encode("utf-8")
 
@@ -729,9 +743,9 @@ def page_hermes_deleg(path, data, request_id, link_id, remote_identity,
         out.append("`F555(none)`f\n")
     for d in rows:
         try:
-            when = time.strftime("%m-%d %H:%M",
-                                 time.localtime(float(d.get("dispatched")
-                                                         or 0)))
+            when = time.strftime(
+                "%m-%d %H:%M",
+                time.localtime(float(d.get("dispatched") or 0)))
         except (TypeError, ValueError):
             when = "?"
         out.append("- %s  `F555%s / %s`f\n"
@@ -822,6 +836,102 @@ def page_hermes_read(path, data, request_id, link_id, remote_identity,
                       "after": after, "ts": sHades.now()})
     return page_hermes_chat(path, {}, request_id, link_id,
                             remote_identity, requested_at)
+
+
+def _queue(viewer, rate_key, extra):
+    """Rate-gated enqueue helper for the browse/git screens."""
+    if not sHades.rate_ok(viewer, rate_key):
+        return (sHades.page_header() + "> Slow down\n").encode("utf-8")
+    with LOCK:
+        QUEUE.append(dict(extra, id=uuid.uuid4().hex[:12],
+                          viewer=viewer, ts=sHades.now()))
+    return None
+
+
+@route("/page/Hermes/files.mu")
+def page_hermes_files(path, data, request_id, link_id, remote_identity,
+                      requested_at):
+    """Directory browser over the agent home (webapp Files tab parity):
+    queues the listing, renders it through a refresh partial."""
+    viewer = sHades.viewer_of(remote_identity)
+    if viewer is None:
+        return sHades.PAGE_IDENTITY_REQUIRED.encode("utf-8")
+    target = (sHades.get_data(data, "path") or "").strip()
+    with LOCK:
+        st = dict(_state(viewer))
+    if st.get("ls_path") != target:
+        slow = _queue(viewer, "_hermes",
+                      {"kind": "ls", "path": target})
+        if slow:
+            return slow
+    out = [sHades.page_header(), "> Files (agent home)\n-\n",
+           "`F555/%s`f\n-\n" % _esc(target or ""),
+           "`{:/page/Hermes/fileslive.mu`3}\n"]
+    out.append("-\n[Index`:/page/Hermes/index.mu]  ")
+    out.append("[Git`:/page/Hermes/git.mu]")
+    return "".join(out).encode("utf-8")
+
+
+@route("/page/Hermes/fileslive.mu")
+def page_hermes_fileslive(path, data, request_id, link_id,
+                          remote_identity, requested_at):
+    viewer = sHades.viewer_of(remote_identity)
+    if viewer is None:
+        return sHades.PAGE_IDENTITY_REQUIRED.encode("utf-8")
+    with LOCK:
+        st = dict(_state(viewer))
+    if st.get("cat_path") and st.get("cat_path") == st.get("ls_path"):
+        return ("`F8a8%s`f\n%s\n" % (_esc(st["cat_path"]),
+                                     _esc(st.get("cat_text") or ""))
+                ).encode("utf-8")
+    entries = st.get("ls_entries") or []
+    if not entries:
+        return b"(fetching...)\n"
+    out = []
+    for e in entries:
+        name = e.get("name") or "?"
+        if e.get("dir"):
+            sub = (st.get("ls_path") or "") + "/" + name if st.get(
+                "ls_path") else name
+            out.append("- [**%s**`:/page/Hermes/files.mu`path=%s]\n"
+                       % (_esc(name), sub))
+        else:
+            out.append("- [%s`:/page/Hermes/files.mu`path=%s]  "
+                       "`F555%s`f\n"
+                       % (_esc(name), st.get("ls_path") or "",
+                          e.get("size")))
+    return "".join(out).encode("utf-8")
+
+
+@route("/page/Hermes/git.mu")
+def page_hermes_git(path, data, request_id, link_id, remote_identity,
+                    requested_at):
+    viewer = sHades.viewer_of(remote_identity)
+    if viewer is None:
+        return sHades.PAGE_IDENTITY_REQUIRED.encode("utf-8")
+    repo = (sHades.get_data(data, "path") or "").strip() \
+        or "/home/jeff/sHades"
+    slow = _queue(viewer, "_hermes",
+                  {"kind": "git", "path": repo})
+    if slow:
+        return slow
+    out = [sHades.page_header(), "> Git (%s)\n-\n" % _esc(repo),
+           "`{:/page/Hermes/gitlive.mu`3}\n"]
+    out.append("-\n[Index`:/page/Hermes/index.mu]")
+    return "".join(out).encode("utf-8")
+
+
+@route("/page/Hermes/gitlive.mu")
+def page_hermes_gitlive(path, data, request_id, link_id, remote_identity,
+                        requested_at):
+    viewer = sHades.viewer_of(remote_identity)
+    if viewer is None:
+        return sHades.PAGE_IDENTITY_REQUIRED.encode("utf-8")
+    with LOCK:
+        text = _state(viewer).get("git_text") or ""
+    if not text:
+        return b"(fetching...)\n"
+    return _esc(text).encode("utf-8")
 
 
 _snapshot_load()  # survive hub restarts with the last pushed snapshot
