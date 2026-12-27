@@ -137,8 +137,6 @@ def page_hermes_chat(path, data, request_id, link_id, remote_identity,
 
 def _page_hermes_chat_inner(path, data, request_id, link_id,
                             remote_identity, requested_at):
-    sHades.RNS.log("hermes chat.mu ENTER path=%s" % (path,),
-                   sHades.RNS.LOG_NOTICE)
     viewer = sHades.viewer_of(remote_identity)
     if viewer is None:
         return sHades.PAGE_IDENTITY_REQUIRED.encode("utf-8")

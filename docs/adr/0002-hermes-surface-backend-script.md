@@ -70,3 +70,34 @@ calls into an agent).
 - Latency is poll interval + turn time; drafts keep it feeling live.
 - Revocation stays the hub's identity/permission model: the executor's
   guild identity can poll/reply for its own viewer scope only.
+## Extension: the webapp surface in micron (2026-12-27)
+
+The surface grew from a single chat shell into the webapp's browseable
+shape, all still micron and all still agent-initiated:
+
+- The executor pushes an agent-owned state snapshot (sessions with
+  recent messages, providers with credential state, defaults, webapp/
+  gateway liveness) to `/api/v1/hermes/state`; the hub keeps it in RAM
+  plus `STORAGE/hermes/_state.json` so restarts keep the last view.
+- `index.mu` is the chat browser: live partial, session list with
+  provider/model and recent messages, New chat / Open chat /
+  Providers & models links.
+- `chat.mu` renders the opened session's transcript (from the snapshot)
+  above the live partial and the composer; sends resume the active
+  session.
+- `providers.mu` lists providers with credential state and a model
+  field; `set.mu` queues a config command the executor applies with
+  `hermes config set` (the hub never writes agent config), then the
+  executor re-pushes the snapshot.
+- `open.mu` switches the viewer's active session.
+
+Sessions pin the provider they were created under, so resumed sessions
+keep their old provider; the executor falls back to a fresh session
+once when a resumed turn fails on provider/billing state and hands the
+new session id back. Default model/provider live in the agent config
+(`nvidia` / `qwen/qwen4-35b-a3b` at time of writing), not in the hub.
+
+Known limits: the snapshot carries the last 12 messages per session
+(not full transcripts); settings beyond provider/model, session
+rename/delete and the webapp's device surfaces (mic, notifications)
+are not ported.
