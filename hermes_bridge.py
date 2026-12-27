@@ -400,6 +400,9 @@ def api_hermes_reply(viewer, data, link_id):
         if data.get("cat_text") is not None:
             st["cat_path"] = data.get("cat_path")
             st["cat_text"] = str(data.get("cat_text"))[:20000]
+            # move the browse cursor with the cat so the partial renders
+            # the file view instead of the stale listing
+            st["ls_path"] = data.get("cat_path")
             return {"ok": 1}
         if data.get("git_text") is not None:
             st["git_text"] = str(data.get("git_text"))[:8000]
