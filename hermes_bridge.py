@@ -97,9 +97,26 @@ def _expired():
             "cReload the chat and retry (one-time token).\n").encode("utf-8")
 
 
+sHades.RNS.log("hermes_bridge: %d page routes, %d api routes registered"
+               % (sum(1 for k in sHades.PAGE_ROUTES if "/Hermes/" in k),
+                  sum(1 for k in getattr(sHades, "API_ROUTES", {})
+                      if "hermes" in k)), sHades.RNS.LOG_NOTICE)
+
+
 @route("/page/Hermes/chat.mu")
 def page_hermes_chat(path, data, request_id, link_id, remote_identity,
                      requested_at):
+    try:
+        return _page_hermes_chat_inner(path, data, request_id, link_id,
+                                       remote_identity, requested_at)
+    except Exception as e:  # noqa: BLE001 - surface, never vanish
+        sHades.RNS.log("hermes chat.mu failed: %r" % (e,),
+                       sHades.RNS.LOG_ERROR)
+        raise
+
+
+def _page_hermes_chat_inner(path, data, request_id, link_id,
+                            remote_identity, requested_at):
     viewer = sHades.viewer_of(remote_identity)
     if viewer is None:
         return sHades.PAGE_IDENTITY_REQUIRED.encode("utf-8")
