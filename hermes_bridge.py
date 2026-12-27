@@ -458,8 +458,9 @@ def page_hermes_providers(path, data, request_id, link_id,
                    % (_esc(slug), mark,
                       "" if creds else "`F555(no credentials)`f"))
         if creds and slug != cur_p:
-            out.append("  [Use`:/page/Hermes/set.mu`provider|token="
-                       + stok + "]\n")
+            # static var: there is no form field named 'provider' here
+            out.append("  [Use`:/page/Hermes/set.mu`provider=" + slug
+                       + "|token=" + stok + "]\n")
     out.append("-\n**Model** (new sessions; resumed sessions keep\n"
                "the provider they were created under)\n")
     out.append("`<model`>`b  `[Set model`:/page/Hermes/set.mu"
