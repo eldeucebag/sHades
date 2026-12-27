@@ -14,6 +14,7 @@ symbol is touched at call time except the decorators.
 import hashlib
 import json
 import os
+import re
 import threading
 import time
 import uuid
@@ -54,6 +55,15 @@ LOCK = threading.RLock()
 SNAPSHOT = {"seen": 0.0, "webapp": False, "gateway": False,
             "default_provider": "", "default_model": "",
             "providers": [], "models": [], "sessions": []}
+# dotted config keys only; values travel as argv, never shell
+_CFG_KEY_OK=set('abcdefghijklmnopqrstuvwxyz0123456789_.-')
+
+
+def _cfg_key_ok(key):
+    if not key or '.' not in key:
+        return False
+    return all(c in _CFG_KEY_OK for c in key) and \
+        all(seg for seg in key.split('.'))
 # viewer -> {"busy","draft","error","sid"}
 STATE = {}
 # global pending commands: [{"id","viewer","prompt","sid","ts"}]
@@ -149,10 +159,28 @@ def _page_hermes_chat_inner(path, data, request_id, link_id,
                   else "`F555(not running)`f") + "\n")
     # an opened session's transcript rides above the live partial: the
     # hub cannot read agent session stores, the snapshot carries them
+    # (and paged reads replace the snapshot window once fetched)
     with LOCK:
         snap_sessions = list(SNAPSHOT.get("sessions") or [])
     sid = st.get("sid") or ""
-    if sid:
+    otok = _ops_token(viewer)
+    if sid and st.get("t_sid") == sid and st.get("transcript"):
+        msgs = st["transcript"]
+        out.append("**transcript**  `F555%d messages`f\n" % len(msgs))
+        for m in msgs:
+            who = "you" if m.get("role") == "user" else "hermes"
+            out.append("`F8a8%s`f %s\n"
+                       % (who, _esc(m.get("content", ""))[:300]))
+        if st.get("t_before"):
+            out.append("[Older`:/page/Hermes/read.mu`sid=" + sid
+                       + "|before=" + str(st["t_before"]) + "|token="
+                       + otok + "]  ")
+        if st.get("t_after"):
+            out.append("[Newer`:/page/Hermes/read.mu`sid=" + sid
+                       + "|after=" + str(st["t_after"]) + "|token="
+                       + otok + "]")
+        out.append("\n")
+    elif sid:
         for s in snap_sessions:
             if s.get("sid") == sid:
                 out.append("**%s**  `F555%s / %s`f\n"
@@ -163,6 +191,12 @@ def _page_hermes_chat_inner(path, data, request_id, link_id,
                     who = "you" if m.get("role") == "user" else "hermes"
                     out.append("`F8a8%s`f %s\n"
                                % (who, _esc(m.get("content", ""))[:300]))
+                ts = [m.get("ts") for m in (s.get("msgs") or [])
+                      if m.get("ts")]
+                if ts:
+                    out.append("[Older`:/page/Hermes/read.mu`sid=" + sid
+                               + "|before=" + str(min(ts)) + "|token="
+                               + otok + "]\n")
                 break
         else:
             out.append("`F555(session %s not in the pushed snapshot)"
@@ -355,6 +389,13 @@ def api_hermes_reply(viewer, data, link_id):
             return {"ok": 1, "heartbeat": True}
         st = _state(target)
         st["agent_seen"] = time.time()
+        # paged transcript reads replace the chat view window
+        if data.get("transcript") is not None:
+            st["transcript"] = data.get("transcript")
+            st["t_sid"] = data.get("sid")
+            st["t_before"] = data.get("before")
+            st["t_after"] = data.get("after")
+            return {"ok": 1}
         draft = data.get("draft")
         if draft is not None:
             st["draft"] = str(draft)[:DRAFT_CAP]
@@ -399,7 +440,7 @@ def _snapshot_save():
     os.replace(tmp, _snapshot_path())
 
 
-def _session_block():
+def _session_block(viewer):
     """Render the agent-pushed session browser from the snapshot."""
     with LOCK:
         sessions = list(SNAPSHOT.get("sessions") or [])
@@ -408,7 +449,8 @@ def _session_block():
         out.append("`F555(no sessions pushed yet)`f\n")
         return "".join(out)
     for s in sessions[:8]:
-        title = _esc((s.get("title") or s.get("sid") or "?")[:60])
+        sid = s.get("sid") or ""
+        title = _esc((s.get("title") or sid or "?")[:60])
         meta = _esc("%s / %s" % (s.get("provider") or "?",
                                  s.get("model") or "?"))
         out.append("- **%s**  `F555%s`f\n" % (title, meta))
@@ -416,6 +458,11 @@ def _session_block():
             who = "you" if m.get("role") == "user" else "hermes"
             out.append("  `F555%s`f %s\n"
                        % (who, _esc(m.get("content", ""))[:160]))
+        stok = _ops_token(viewer)
+        out.append("  [Open`:/page/Hermes/open.mu`sid=" + sid
+                   + "] [Rename`:/page/Hermes/rename.mu`sid=" + sid
+                   + "|token=" + stok + "] [Delete`:/page/Hermes/delete"
+                   ".mu`sid=" + sid + "|token=" + stok + "]\n")
     return "".join(out)
 
 
@@ -438,7 +485,7 @@ def page_hermes_index(path, data, request_id, link_id, remote_identity,
                   _esc(snap.get("default_model") or "?")))
     out.append("`{:/page/Hermes/live.mu`4}\n-\n")
     out.append("**Chats**\n")
-    out.append(_session_block())
+    out.append(_session_block(viewer))
     out.append("-\n")
     ntoken = sHades.issue_token(viewer, "hermesnew:" + viewer)
     ptk = sHades.issue_token(viewer, "hermesprov:" + viewer)
@@ -446,6 +493,11 @@ def page_hermes_index(path, data, request_id, link_id, remote_identity,
     out.append("[Open chat`:/page/Hermes/chat.mu]  ")
     out.append("[Providers & models`:/page/Hermes/providers.mu`token="
                + ptk + "]")
+    out.append("\n[Settings`:/page/Hermes/settings.mu]  ")
+    out.append("[Usage`:/page/Hermes/usage.mu]  ")
+    out.append("[Cron`:/page/Hermes/cron.mu]  ")
+    out.append("[Delegations`:/page/Hermes/deleg.mu]  ")
+    out.append("[Skills`:/page/Hermes/skills.mu]")
     out.append("\n\n`[Channels`:/page/index.mu]\n")
     return "".join(out).encode("utf-8")
 
@@ -531,6 +583,236 @@ def page_hermes_open(path, data, request_id, link_id, remote_identity,
         st = _state(viewer)
         st["sid"] = sid
     return page_hermes_chat(path, data, request_id, link_id,
+                            remote_identity, requested_at)
+
+
+def _ops_token(viewer):
+    return sHades.issue_token(viewer, "hermesops:" + viewer)
+
+
+def _ops_ok(viewer, data):
+    return sHades.check_token(viewer, "hermesops:" + viewer,
+                              sHades.get_data(data, "token") or "")
+
+
+@route("/page/Hermes/settings.mu")
+def page_hermes_settings(path, data, request_id, link_id, remote_identity,
+                         requested_at):
+    viewer = sHades.viewer_of(remote_identity)
+    if viewer is None:
+        return sHades.PAGE_IDENTITY_REQUIRED.encode("utf-8")
+    with LOCK:
+        snap = dict(SNAPSHOT)
+    out = [sHades.page_header(), "> Settings (config.yaml)\n-\n"]
+    for line in snap.get("settings") or []:
+        out.append("- %s\n" % _esc(line))
+    out.append("-\n**Change a key**\n")
+    stok = _ops_token(viewer)
+    out.append("`<key`>`<value`>`b  `[Save`:/page/Hermes/setcfg.mu"
+               "`key|value|token=" + stok + "]\n")
+    out.append("-\n[Index`:/page/Hermes/index.mu]")
+    return "".join(out).encode("utf-8")
+
+
+@route("/page/Hermes/setcfg.mu")
+def page_hermes_setcfg(path, data, request_id, link_id, remote_identity,
+                       requested_at):
+    viewer = sHades.viewer_of(remote_identity)
+    if viewer is None:
+        return sHades.PAGE_IDENTITY_REQUIRED.encode("utf-8")
+    if not _ops_ok(viewer, data):
+        return _expired()
+    key = (sHades.get_data(data, "key") or "").strip()
+    value = (sHades.get_data(data, "value") or "").strip()
+    if not key or not _cfg_key_ok(key):
+        return (sHades.page_header() + "> Bad key\n"
+                "cDotted lowercase keys only (agent.max_turns).\n"
+                ).encode("utf-8")
+    if not sHades.rate_ok(viewer, "_hermes"):
+        return (sHades.page_header() + "> Slow down\n").encode("utf-8")
+    with LOCK:
+        QUEUE.append({"id": uuid.uuid4().hex[:12], "viewer": viewer,
+                      "kind": "configkv", "key": key, "value": value,
+                      "sid": "", "ts": sHades.now()})
+    # render without the burned token data (see set.mu)
+    return page_hermes_settings(path, {}, request_id, link_id,
+                                remote_identity, requested_at)
+
+
+@route("/page/Hermes/usage.mu")
+def page_hermes_usage(path, data, request_id, link_id, remote_identity,
+                      requested_at):
+    viewer = sHades.viewer_of(remote_identity)
+    if viewer is None:
+        return sHades.PAGE_IDENTITY_REQUIRED.encode("utf-8")
+    with LOCK:
+        snap = dict(SNAPSHOT)
+    usage = snap.get("usage") or []
+    out = [sHades.page_header(), "> Usage\n-\n"]
+    tin = tout = 0.0
+    cost = 0.0
+    for u in usage:
+        tin += float(u.get("input") or 0)
+        tout += float(u.get("output") or 0)
+        cost += float(u.get("cost") or 0)
+        out.append("- %s  `F555in %s / out %s / $%.4f`f\n"
+                   % (_esc((u.get("title") or u.get("sid") or "?")[:48]),
+                      u.get("input"), u.get("output"),
+                      float(u.get("cost") or 0)))
+    out.append("-\ntotals (pushed window): `F8a8%s in / %s out / "
+               "$%.4f`f\n" % (int(tin), int(tout), cost))
+    out.append("-\n[Index`:/page/Hermes/index.mu]")
+    return "".join(out).encode("utf-8")
+
+
+@route("/page/Hermes/cron.mu")
+def page_hermes_cron(path, data, request_id, link_id, remote_identity,
+                     requested_at):
+    viewer = sHades.viewer_of(remote_identity)
+    if viewer is None:
+        return sHades.PAGE_IDENTITY_REQUIRED.encode("utf-8")
+    with LOCK:
+        snap = dict(SNAPSHOT)
+    jobs = snap.get("cron") or []
+    out = [sHades.page_header(), "> Cron jobs\n-\n"]
+    if not jobs:
+        out.append("`F555(no scheduled jobs)`f\n")
+    stok = _ops_token(viewer)
+    for j in jobs:
+        jid = _esc(j.get("id") or "?")
+        out.append("- %s  `F555%s`f\n"
+                   % (jid, _esc(j.get("schedule") or "")))
+        for op in ("run", "pause", "resume", "remove"):
+            out.append("  [%s`:/page/Hermes/cronop.mu`op=%s|job=%s|"
+                       "token=%s]" % (op, op, j.get("id") or "", stok))
+        out.append("\n")
+    out.append("-\n[Index`:/page/Hermes/index.mu]")
+    return "".join(out).encode("utf-8")
+
+
+@route("/page/Hermes/cronop.mu")
+def page_hermes_cronop(path, data, request_id, link_id, remote_identity,
+                       requested_at):
+    viewer = sHades.viewer_of(remote_identity)
+    if viewer is None:
+        return sHades.PAGE_IDENTITY_REQUIRED.encode("utf-8")
+    if not _ops_ok(viewer, data):
+        return _expired()
+    op = (sHades.get_data(data, "op") or "").strip()
+    job = (sHades.get_data(data, "job") or "").strip()
+    if op not in ("run", "pause", "resume", "remove") or not job:
+        return (sHades.page_header() + "> Bad cron op\n").encode("utf-8")
+    if not sHades.rate_ok(viewer, "_hermes"):
+        return (sHades.page_header() + "> Slow down\n").encode("utf-8")
+    with LOCK:
+        QUEUE.append({"id": uuid.uuid4().hex[:12], "viewer": viewer,
+                      "kind": "cron", "op": op, "job": job,
+                      "sid": "", "ts": sHades.now()})
+    return page_hermes_cron(path, {}, request_id, link_id,
+                            remote_identity, requested_at)
+
+
+@route("/page/Hermes/deleg.mu")
+def page_hermes_deleg(path, data, request_id, link_id, remote_identity,
+                      requested_at):
+    viewer = sHades.viewer_of(remote_identity)
+    if viewer is None:
+        return sHades.PAGE_IDENTITY_REQUIRED.encode("utf-8")
+    with LOCK:
+        snap = dict(SNAPSHOT)
+    rows = snap.get("delegations") or []
+    out = [sHades.page_header(), "> Delegations\n-\n"]
+    if not rows:
+        out.append("`F555(none)`f\n")
+    for d in rows:
+        out.append("- %s  `F555%s / %s`f\n"
+                   % (_esc((d.get("id") or "")[:24]),
+                      _esc(d.get("state") or ""),
+                      _esc(d.get("dispatched") or "")))
+    out.append("-\n[Index`:/page/Hermes/index.mu]")
+    return "".join(out).encode("utf-8")
+
+
+@route("/page/Hermes/skills.mu")
+def page_hermes_skills(path, data, request_id, link_id, remote_identity,
+                       requested_at):
+    viewer = sHades.viewer_of(remote_identity)
+    if viewer is None:
+        return sHades.PAGE_IDENTITY_REQUIRED.encode("utf-8")
+    with LOCK:
+        snap = dict(SNAPSHOT)
+    out = [sHades.page_header(), "> Skills\n-\n"]
+    for s in snap.get("skills") or []:
+        out.append("- %s\n" % _esc(s))
+    out.append("-\n[Index`:/page/Hermes/index.mu]")
+    return "".join(out).encode("utf-8")
+
+
+@route("/page/Hermes/rename.mu")
+def page_hermes_rename(path, data, request_id, link_id, remote_identity,
+                       requested_at):
+    viewer = sHades.viewer_of(remote_identity)
+    if viewer is None:
+        return sHades.PAGE_IDENTITY_REQUIRED.encode("utf-8")
+    sid = (sHades.get_data(data, "sid") or "").strip()
+    token = sHades.get_data(data, "token") or ""
+    title = (sHades.get_data(data, "title") or "").strip()
+    if token and title and sid and _ops_ok(viewer, data):
+        with LOCK:
+            QUEUE.append({"id": uuid.uuid4().hex[:12],
+                          "viewer": viewer, "kind": "sessop",
+                          "op": "rename", "sid": sid, "title": title,
+                          "ts": sHades.now()})
+        return page_hermes_index(path, {}, request_id, link_id,
+                                 remote_identity, requested_at)
+    stok = _ops_token(viewer)
+    out = [sHades.page_header(), "> Rename session\n-\n",
+           "`F555%s`f\n-\n" % _esc(sid[:24]),
+           "`<title`>`b  `[Do it`:/page/Hermes/rename.mu`title|sid="
+           + sid + "|token=" + stok + "]\n"]
+    return "".join(out).encode("utf-8")
+
+
+@route("/page/Hermes/delete.mu")
+def page_hermes_delete(path, data, request_id, link_id, remote_identity,
+                       requested_at):
+    viewer = sHades.viewer_of(remote_identity)
+    if viewer is None:
+        return sHades.PAGE_IDENTITY_REQUIRED.encode("utf-8")
+    if not _ops_ok(viewer, data):
+        return _expired()
+    sid = (sHades.get_data(data, "sid") or "").strip()
+    if not sid:
+        return (sHades.page_header() + "> No session\n").encode("utf-8")
+    if not sHades.rate_ok(viewer, "_hermes"):
+        return (sHades.page_header() + "> Slow down\n").encode("utf-8")
+    with LOCK:
+        QUEUE.append({"id": uuid.uuid4().hex[:12], "viewer": viewer,
+                      "kind": "sessop", "op": "delete", "sid": sid,
+                      "title": "", "ts": sHades.now()})
+    return page_hermes_index(path, {}, request_id, link_id,
+                             remote_identity, requested_at)
+
+
+@route("/page/Hermes/read.mu")
+def page_hermes_read(path, data, request_id, link_id, remote_identity,
+                     requested_at):
+    """Page a session transcript: queue a read, render on next refresh."""
+    viewer = sHades.viewer_of(remote_identity)
+    if viewer is None:
+        return sHades.PAGE_IDENTITY_REQUIRED.encode("utf-8")
+    if not _ops_ok(viewer, data):
+        return _expired()
+    sid = (sHades.get_data(data, "sid") or "").strip()
+    before = (sHades.get_data(data, "before") or "").strip()
+    after = (sHades.get_data(data, "after") or "").strip()
+    if not sid:
+        return (sHades.page_header() + "> No session\n").encode("utf-8")
+    with LOCK:
+        QUEUE.append({"id": uuid.uuid4().hex[:12], "viewer": viewer,
+                      "kind": "read", "sid": sid, "before": before,
+                      "after": after, "ts": sHades.now()})
+    return page_hermes_chat(path, {}, request_id, link_id,
                             remote_identity, requested_at)
 
 
