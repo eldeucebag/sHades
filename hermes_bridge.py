@@ -14,7 +14,6 @@ symbol is touched at call time except the decorators.
 import hashlib
 import json
 import os
-import re
 import threading
 import time
 import uuid
@@ -64,6 +63,8 @@ def _cfg_key_ok(key):
         return False
     return all(c in _CFG_KEY_OK for c in key) and \
         all(seg for seg in key.split('.'))
+
+
 # viewer -> {"busy","draft","error","sid"}
 STATE = {}
 # global pending commands: [{"id","viewer","prompt","sid","ts"}]
