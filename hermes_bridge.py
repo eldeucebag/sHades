@@ -97,12 +97,6 @@ def _expired():
             "cReload the chat and retry (one-time token).\n").encode("utf-8")
 
 
-sHades.RNS.log("hermes_bridge: %d page routes, %d api routes registered"
-               % (sum(1 for k in sHades.PAGE_ROUTES if "/Hermes/" in k),
-                  sum(1 for k in getattr(sHades, "API_ROUTES", {})
-                      if "hermes" in k)), sHades.RNS.LOG_NOTICE)
-
-
 @route("/page/Hermes/chat.mu")
 def page_hermes_chat(path, data, request_id, link_id, remote_identity,
                      requested_at):
@@ -303,3 +297,10 @@ def api_hermes_reply(viewer, data, link_id):
             st["draft"] = ""
             st["error"] = str(data.get("error") or "")
     return {"ok": 1}
+
+
+sHades.RNS.log(
+    "hermes_bridge: %d page routes, %d api routes registered"
+    % (sum(1 for k in sHades.PAGE_ROUTES if "/Hermes/" in k),
+       sum(1 for k in getattr(sHades, "API_ROUTES", {})
+           if "hermes" in k)), sHades.RNS.LOG_NOTICE)
