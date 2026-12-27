@@ -243,6 +243,22 @@ def page_hermes_stop(path, data, request_id, link_id, remote_identity,
                             remote_identity, requested_at)
 
 
+@api_route("/api/v1/hermes/diag")
+@wrap_json_api
+def api_hermes_diag(viewer, data, link_id):
+    """Runtime introspection: which request handlers does the LIVE
+    server actually hold for the Hermes routes?"""
+    if not _agent_allowed(viewer):
+        return {"ok": 0, "error": "agent not allowed", "code": 403}
+    nd = sHades.node_destination
+    paths = sorted(v[0] for v in getattr(nd, "request_handlers", {})
+                   .values()) if nd is not None else []
+    return {"ok": 1,
+            "total": len(paths),
+            "hermes": [p for p in paths if "/Hermes/" in p],
+            "page_routes": len(sHades.PAGE_ROUTES)}
+
+
 @api_route("/api/v1/hermes/poll")
 @wrap_json_api
 def api_hermes_poll(viewer, data, link_id):
