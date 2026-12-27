@@ -8544,6 +8544,10 @@ def run(argv=None):
         guild_identity, RNS.Destination.IN, RNS.Destination.SINGLE,
         "nomadnetwork", "node")
 
+    RNS.log("route-reg: PAGE_ROUTES=%d API_ROUTES=%d hermes_page=%d"
+            % (len(PAGE_ROUTES), len(API_ROUTES),
+               sum(1 for k in PAGE_ROUTES if "/Hermes/" in k)),
+            RNS.LOG_NOTICE)
     for path, fn in PAGE_ROUTES.items():
         node_destination.register_request_handler(path, response_generator=fn,
                                                   allow=RNS.Destination.ALLOW_ALL)
@@ -8560,6 +8564,8 @@ def run(argv=None):
     for path, fn in API_ROUTES.items():
         node_destination.register_request_handler(path, response_generator=fn,
                                                   allow=RNS.Destination.ALLOW_ALL)
+    RNS.log("route-reg: done, handlers=%d"
+            % len(node_destination.request_handlers), RNS.LOG_NOTICE)
 
     # voice-pub raw lane: inbound node links get a packet callback for
     # one-packet voice frames (k="voice-pub"); the request lane's
