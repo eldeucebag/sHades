@@ -478,18 +478,7 @@ def page_hermes_set(path, data, request_id, link_id, remote_identity,
     if viewer is None:
         return sHades.PAGE_IDENTITY_REQUIRED.encode("utf-8")
     token = sHades.get_data(data, "token") or ""
-    _v = sHades._tokens.get(token)
-    sHades.RNS.log(
-        "set.mu viewer=%r v0=%r v1==scope=%r fresh=%r"
-        % ((viewer or "?")[:16],
-           (_v[0] or "?")[:16] if _v else None,
-           (_v[1] == "hermesprov:" + viewer) if _v else None,
-           (_v[2] >= sHades.now()) if _v else None),
-        sHades.RNS.LOG_NOTICE)
-    _ok = sHades.check_token(viewer, "hermesprov:" + viewer, token)
-    sHades.RNS.log("set.mu check=%r tok8=%s" % (_ok, token[:8]),
-                   sHades.RNS.LOG_NOTICE)
-    if not _ok:
+    if not sHades.check_token(viewer, "hermesprov:" + viewer, token):
         return _expired()
     provider = (sHades.get_data(data, "provider") or "").strip()
     model = (sHades.get_data(data, "model") or "").strip()
@@ -503,7 +492,9 @@ def page_hermes_set(path, data, request_id, link_id, remote_identity,
         QUEUE.append({"id": uuid.uuid4().hex[:12], "viewer": viewer,
                       "kind": "config", "provider": provider,
                       "model": model, "sid": "", "ts": sHades.now()})
-    return page_hermes_providers(path, data, request_id, link_id,
+    # render the follow-up page WITHOUT the consumed data: providers.mu
+    # would otherwise re-check the one-time token set.mu just burned
+    return page_hermes_providers(path, {}, request_id, link_id,
                                  remote_identity, requested_at)
 
 
