@@ -351,7 +351,9 @@ def api_hermes_diag(viewer, data, link_id):
     return {"ok": 1,
             "total": len(paths),
             "hermes": [p for p in paths if "/Hermes/" in p],
-            "page_routes": len(sHades.PAGE_ROUTES)}
+            "page_routes": len(sHades.PAGE_ROUTES),
+            "snap_deleg": len(SNAPSHOT.get("delegations") or []),
+            "snap_sessions": len(SNAPSHOT.get("sessions") or [])}
 
 
 @api_route("/api/v1/hermes/poll")
