@@ -868,8 +868,6 @@ def page_hermes_files(path, data, request_id, link_id, remote_identity,
     if viewer is None:
         return sHades.PAGE_IDENTITY_REQUIRED.encode("utf-8")
     target = (sHades.get_data(data, "path") or "").strip()
-    with LOCK:
-        st = dict(_state(viewer))
     # always re-queue: the listing can change between visits and a
     # stale skip would serve the previous state forever
     slow = _queue(viewer, "_hermes",
