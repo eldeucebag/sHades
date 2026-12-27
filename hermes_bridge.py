@@ -24,7 +24,10 @@ route = sHades.route
 api_route = sHades.api_route
 wrap_json_api = sHades.wrap_json_api
 
-LOCK = threading.Lock()
+# RLock, not Lock: several handlers call _state()/the queue helpers
+# while already holding the lock, and a plain Lock would deadlock the
+# serving thread (holding it forever for every later request).
+LOCK = threading.RLock()
 # viewer -> {"busy","draft","error","sid"}
 STATE = {}
 # global pending commands: [{"id","viewer","prompt","sid","ts"}]
