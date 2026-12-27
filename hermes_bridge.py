@@ -49,6 +49,11 @@ wrap_json_api = sHades.wrap_json_api
 # while already holding the lock, and a plain Lock would deadlock the
 # serving thread (holding it forever for every later request).
 LOCK = threading.RLock()
+# agent-pushed state snapshot: sessions, providers, defaults (webapp
+# browser data the hub cannot read for itself - the agent owns it)
+SNAPSHOT = {"seen": 0.0, "webapp": False, "gateway": False,
+            "default_provider": "", "default_model": "",
+            "providers": [], "models": [], "sessions": []}
 # viewer -> {"busy","draft","error","sid"}
 STATE = {}
 # global pending commands: [{"id","viewer","prompt","sid","ts"}]
@@ -264,6 +269,22 @@ def page_hermes_stop(path, data, request_id, link_id, remote_identity,
                             remote_identity, requested_at)
 
 
+@api_route("/api/v1/hermes/state")
+@wrap_json_api
+def api_hermes_state(viewer, data, link_id):
+    """Agent-pushed webapp state: sessions, providers, defaults."""
+    if not _agent_allowed(viewer):
+        return {"ok": 0, "error": "agent not allowed", "code": 403}
+    snap = data.get("snapshot")
+    if not isinstance(snap, dict):
+        return {"ok": 0, "error": "missing snapshot", "code": 400}
+    with LOCK:
+        SNAPSHOT.update(snap)
+        SNAPSHOT["seen"] = time.time()
+        _snapshot_save()
+    return {"ok": 1}
+
+
 @api_route("/api/v1/hermes/diag")
 @wrap_json_api
 def api_hermes_diag(viewer, data, link_id):
@@ -337,6 +358,163 @@ def api_hermes_reply(viewer, data, link_id):
             st["error"] = str(data.get("error") or "")
     return {"ok": 1}
 
+
+def _snapshot_path():
+    return os.path.join(_hermes_dir(), "_state.json")
+
+
+def _snapshot_load():
+    global SNAPSHOT
+    try:
+        with open(_snapshot_path(), encoding="utf-8") as f:
+            snap = json.load(f)
+        if isinstance(snap, dict):
+            with LOCK:
+                SNAPSHOT.update(snap)
+    except Exception:
+        pass
+
+
+def _snapshot_save():
+    tmp = _snapshot_path() + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(SNAPSHOT, f)
+    os.replace(tmp, _snapshot_path())
+
+
+def _session_block():
+    """Render the agent-pushed session browser from the snapshot."""
+    with LOCK:
+        sessions = list(SNAPSHOT.get("sessions") or [])
+    out = []
+    if not sessions:
+        out.append("`F555(no sessions pushed yet)`f\n")
+        return "".join(out)
+    for s in sessions[:8]:
+        title = _esc((s.get("title") or s.get("sid") or "?")[:60])
+        meta = _esc("%s / %s" % (s.get("provider") or "?",
+                                 s.get("model") or "?"))
+        out.append("- **%s**  `F555%s`f\n" % (title, meta))
+        for m in (s.get("msgs") or [])[-3:]:
+            who = "you" if m.get("role") == "user" else "hermes"
+            out.append("  `F555%s`f %s\n"
+                       % (who, _esc(m.get("content", ""))[:160]))
+    return "".join(out)
+
+
+@route("/page/Hermes/index.mu")
+def page_hermes_index(path, data, request_id, link_id, remote_identity,
+                      requested_at):
+    viewer = sHades.viewer_of(remote_identity)
+    if viewer is None:
+        return sHades.PAGE_IDENTITY_REQUIRED.encode("utf-8")
+    with LOCK:
+        snap = dict(SNAPSHOT)
+    alive = snap.get("seen", 0) > time.time() - 60
+    out = [sHades.page_header(), "> Hermes surface\n-\n"]
+    out.append("`F8a8agent`f %s  `F8a8webapp`f %s\n"
+               % ("up" if alive else "`F555(silent)`f",
+                  "LISTENING" if snap.get("webapp")
+                  else "`F555(not running)`f"))
+    out.append("`F8a8default`f %s / %s\n-\n"
+               % (_esc(snap.get("default_provider") or "?"),
+                  _esc(snap.get("default_model") or "?")))
+    out.append("`{:/page/Hermes/live.mu`4}\n-\n")
+    out.append("**Chats**\n")
+    out.append(_session_block())
+    out.append("-\n")
+    ntoken = sHades.issue_token(viewer, "hermesnew:" + viewer)
+    ptk = sHades.issue_token(viewer, "hermesprov:" + viewer)
+    out.append("[New chat`:/page/Hermes/new.mu`token=" + ntoken + "]  ")
+    out.append("[Open chat`:/page/Hermes/chat.mu]  ")
+    out.append("[Providers & models`:/page/Hermes/providers.mu`token="
+               + ptk + "]")
+    out.append("\n\n`[Channels`:/page/index.mu]\n")
+    return "".join(out).encode("utf-8")
+
+
+@route("/page/Hermes/providers.mu")
+def page_hermes_providers(path, data, request_id, link_id,
+                          remote_identity, requested_at):
+    viewer = sHades.viewer_of(remote_identity)
+    if viewer is None:
+        return sHades.PAGE_IDENTITY_REQUIRED.encode("utf-8")
+    token = sHades.get_data(data, "token") or ""
+    if token and not sHades.check_token(viewer, "hermesprov:" + viewer,
+                                        token):
+        return _expired()
+    with LOCK:
+        snap = dict(SNAPSHOT)
+    out = [sHades.page_header(), "> Providers & models\n-\n"]
+    cur_p = snap.get("default_provider") or "?"
+    cur_m = snap.get("default_model") or "?"
+    out.append("default: `F8a8%s`f / `F8a8%s`f\n-\n"
+               % (_esc(cur_p), _esc(cur_m)))
+    stok = sHades.issue_token(viewer, "hermesprov:" + viewer)
+    for p in snap.get("providers") or []:
+        slug = p.get("slug") or "?"
+        creds = p.get("creds")
+        mark = " (current)" if slug == cur_p else ""
+        out.append("- `F8a8%s`f%s %s\n"
+                   % (_esc(slug), mark,
+                      "" if creds else "`F555(no credentials)`f"))
+        if creds and slug != cur_p:
+            out.append("  [Use`:/page/Hermes/set.mu`provider|token="
+                       + stok + "]\n")
+    out.append("-\n**Model** (new sessions; resumed sessions keep\n"
+               "the provider they were created under)\n")
+    out.append("`<model`>`b  `[Set model`:/page/Hermes/set.mu"
+               "`model|token=" + stok + "]\n")
+    for m in (snap.get("models") or [])[:10]:
+        out.append("- %s\n" % _esc(m))
+    out.append("-\n[Index`:/page/Hermes/index.mu]")
+    return "".join(out).encode("utf-8")
+
+
+@route("/page/Hermes/set.mu")
+def page_hermes_set(path, data, request_id, link_id, remote_identity,
+                    requested_at):
+    viewer = sHades.viewer_of(remote_identity)
+    if viewer is None:
+        return sHades.PAGE_IDENTITY_REQUIRED.encode("utf-8")
+    token = sHades.get_data(data, "token") or ""
+    if not sHades.check_token(viewer, "hermesprov:" + viewer, token):
+        return _expired()
+    provider = (sHades.get_data(data, "provider") or "").strip()
+    model = (sHades.get_data(data, "model") or "").strip()
+    if not provider and not model:
+        return (sHades.page_header() + "> Nothing to set\n"
+                "cPick a provider or type a model first.\n").encode("utf-8")
+    if not sHades.rate_ok(viewer, "_hermes"):
+        return (sHades.page_header() + "> Slow down\n"
+                "cRate limit.\n").encode("utf-8")
+    with LOCK:
+        QUEUE.append({"id": uuid.uuid4().hex[:12], "viewer": viewer,
+                      "kind": "config", "provider": provider,
+                      "model": model, "sid": "", "ts": sHades.now()})
+    return page_hermes_providers(path, data, request_id, link_id,
+                                 remote_identity, requested_at)
+
+
+@route("/page/Hermes/open.mu")
+def page_hermes_open(path, data, request_id, link_id, remote_identity,
+                     requested_at):
+    """Switch the viewer's active session to a browsed one."""
+    viewer = sHades.viewer_of(remote_identity)
+    if viewer is None:
+        return sHades.PAGE_IDENTITY_REQUIRED.encode("utf-8")
+    sid = (sHades.get_data(data, "sid") or "").strip()
+    if not sid:
+        return (sHades.page_header() + "> No session named\n"
+                "cOpen one from the chat browser.\n").encode("utf-8")
+    with LOCK:
+        st = _state(viewer)
+        st["sid"] = sid
+    return page_hermes_chat(path, data, request_id, link_id,
+                            remote_identity, requested_at)
+
+
+_snapshot_load()  # survive hub restarts with the last pushed snapshot
 
 sHades.RNS.log(
     "hermes_bridge: %d page routes, %d api routes registered"

@@ -741,6 +741,11 @@ class GuildAPI:
         return self._request_json("/api/v1/react",
                                   {"msg": msg_id, "emoji": emoji})
 
+    def hermes_state(self, snapshot):
+        """ADR 0002 executor lane: push the webapp state snapshot."""
+        return self._request_json("/api/v1/hermes/state",
+                                  {"snapshot": snapshot})
+
     def hermes_poll(self):
         """ADR 0002 executor lane: pop the hub's hermes command queue."""
         return self._request_json("/api/v1/hermes/poll", {})
