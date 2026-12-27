@@ -726,10 +726,15 @@ def page_hermes_deleg(path, data, request_id, link_id, remote_identity,
     if not rows:
         out.append("`F555(none)`f\n")
     for d in rows:
+        try:
+            when = time.strftime("%m-%d %H:%M",
+                                 time.localtime(float(d.get("dispatched")
+                                                         or 0)))
+        except (TypeError, ValueError):
+            when = "?"
         out.append("- %s  `F555%s / %s`f\n"
                    % (_esc((d.get("id") or "")[:24]),
-                      _esc(d.get("state") or ""),
-                      _esc(d.get("dispatched") or "")))
+                      _esc(d.get("state") or ""), _esc(when)))
     out.append("-\n[Index`:/page/Hermes/index.mu]")
     return "".join(out).encode("utf-8")
 
