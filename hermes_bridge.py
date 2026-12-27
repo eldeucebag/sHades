@@ -404,6 +404,9 @@ def api_hermes_reply(viewer, data, link_id):
             # the file view instead of the stale listing
             st["ls_path"] = data.get("cat_path")
             return {"ok": 1}
+        if data.get("detail") is not None:
+            st["detail"] = data.get("detail")
+            return {"ok": 1}
         if data.get("tools_entries") is not None:
             st["tools_entries"] = data.get("tools_entries")
             return {"ok": 1}
@@ -980,10 +983,11 @@ def page_hermes_toolslive(path, data, request_id, link_id,
         op = "disable" if e.get("enabled") else "enable"
         mark = "F8a8" if e.get("enabled") else "F555"
         out.append("- `F%s%s`f %s  %s  [ %s`:/page/Hermes/toolsop.mu"
-                   "`op=%s|name=%s|token=%s]\n"
+                   "`op=%s|name=%s|token=%s]  [config`:/page/Hermes/"
+                   "toolset.mu`name=%s]\n"
                    % (mark, "on " if e.get("enabled") else "off",
                       _esc(name), _esc((e.get("desc") or "")[:60]),
-                      op, op, _esc(name), stok))
+                      op, op, _esc(name), stok, _esc(name)))
     return "".join(out).encode("utf-8")
 
 
@@ -1062,6 +1066,51 @@ def page_hermes_profileop(path, data, request_id, link_id,
         return slow
     return page_hermes_profiles(path, {}, request_id, link_id,
                                 remote_identity, requested_at)
+
+
+@route("/page/Hermes/toolset.mu")
+def page_hermes_toolset(path, data, request_id, link_id, remote_identity,
+                        requested_at):
+    viewer = sHades.viewer_of(remote_identity)
+    if viewer is None:
+        return sHades.PAGE_IDENTITY_REQUIRED.encode("utf-8")
+    name = (sHades.get_data(data, "name") or "").strip()
+    if not name or not all(c in _TOOL_NAME_OK for c in name):
+        return (sHades.page_header() + "> Bad toolset\n").encode("utf-8")
+    slow = _queue(viewer, "_hermes", {"kind": "toolsdetail",
+                                      "name": name})
+    if slow:
+        return slow
+    out = [sHades.page_header(), "> Toolset %s\n-\n" % _esc(name),
+           "`{:/page/Hermes/toolsetlive.mu`3}\n"]
+    out.append("-\n[Tools`:/page/Hermes/tools.mu]")
+    return "".join(out).encode("utf-8")
+
+
+@route("/page/Hermes/toolsetlive.mu")
+def page_hermes_toolsetlive(path, data, request_id, link_id,
+                            remote_identity, requested_at):
+    viewer = sHades.viewer_of(remote_identity)
+    if viewer is None:
+        return sHades.PAGE_IDENTITY_REQUIRED.encode("utf-8")
+    with LOCK:
+        detail = _state(viewer).get("detail") or {}
+    if not detail:
+        return b"(fetching...)\n"
+    if detail.get("error"):
+        return ("`F555%s`f\n" % _esc(detail["error"])).encode("utf-8")
+    out = []
+    if not detail.get("category"):
+        out.append("`F555(no provider matrix for this toolset)"
+                   "`f\n")
+    for prov in detail.get("providers") or []:
+        out.append("- `F8a8%s`f %s\n"
+                   % (_esc(prov.get("name") or "?"),
+                      _esc(prov.get("badge") or "")))
+        for e in prov.get("env") or []:
+            mark = "F8a8set" if e.get("is_set") else "F555unset"
+            out.append("  `F%s`f %s\n" % (mark, _esc(e.get("key"))))
+    return "".join(out).encode("utf-8")
 
 
 _snapshot_load()  # survive hub restarts with the last pushed snapshot
