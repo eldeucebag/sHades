@@ -862,11 +862,12 @@ def page_hermes_files(path, data, request_id, link_id, remote_identity,
     target = (sHades.get_data(data, "path") or "").strip()
     with LOCK:
         st = dict(_state(viewer))
-    if st.get("ls_path") != target:
-        slow = _queue(viewer, "_hermes",
-                      {"kind": "ls", "path": target})
-        if slow:
-            return slow
+    # always re-queue: the listing can change between visits and a
+    # stale skip would serve the previous state forever
+    slow = _queue(viewer, "_hermes",
+                  {"kind": "ls", "path": target})
+    if slow:
+        return slow
     out = [sHades.page_header(), "> Files (agent home)\n-\n",
            "`F555/%s`f\n-\n" % _esc(target or ""),
            "`{:/page/Hermes/fileslive.mu`3}\n"]
@@ -893,16 +894,15 @@ def page_hermes_fileslive(path, data, request_id, link_id,
     out = []
     for e in entries:
         name = e.get("name") or "?"
+        sub = ((st.get("ls_path") or "") + "/" + name
+               if st.get("ls_path") else name)
         if e.get("dir"):
-            sub = (st.get("ls_path") or "") + "/" + name if st.get(
-                "ls_path") else name
             out.append("- [**%s**`:/page/Hermes/files.mu`path=%s]\n"
                        % (_esc(name), sub))
         else:
             out.append("- [%s`:/page/Hermes/files.mu`path=%s]  "
                        "`F555%s`f\n"
-                       % (_esc(name), st.get("ls_path") or "",
-                          e.get("size")))
+                       % (_esc(name), sub, e.get("size")))
     return "".join(out).encode("utf-8")
 
 
