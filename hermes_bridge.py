@@ -478,6 +478,11 @@ def page_hermes_set(path, data, request_id, link_id, remote_identity,
     if viewer is None:
         return sHades.PAGE_IDENTITY_REQUIRED.encode("utf-8")
     token = sHades.get_data(data, "token") or ""
+    sHades.RNS.log(
+        "set.mu viewer=%s tok=%s known=%s scopes=%s"
+        % ((viewer or "?")[:12], token[:8], token in sHades._tokens,
+           [v[1] for v in list(sHades._tokens.values())][-4:]),
+        sHades.RNS.LOG_NOTICE)
     if not sHades.check_token(viewer, "hermesprov:" + viewer, token):
         return _expired()
     provider = (sHades.get_data(data, "provider") or "").strip()
