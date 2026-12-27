@@ -404,6 +404,12 @@ def api_hermes_reply(viewer, data, link_id):
             # the file view instead of the stale listing
             st["ls_path"] = data.get("cat_path")
             return {"ok": 1}
+        if data.get("tools_entries") is not None:
+            st["tools_entries"] = data.get("tools_entries")
+            return {"ok": 1}
+        if data.get("profile_lines") is not None:
+            st["profile_lines"] = data.get("profile_lines")
+            return {"ok": 1}
         if data.get("git_text") is not None:
             st["git_text"] = str(data.get("git_text"))[:8000]
             return {"ok": 1}
@@ -517,7 +523,9 @@ def page_hermes_index(path, data, request_id, link_id, remote_identity,
     out.append("[Delegations`:/page/Hermes/deleg.mu]  ")
     out.append("[Skills`:/page/Hermes/skills.mu]  ")
     out.append("[Files`:/page/Hermes/files.mu]  ")
-    out.append("[Git`:/page/Hermes/git.mu]")
+    out.append("[Git`:/page/Hermes/git.mu]  ")
+    out.append("[Tools`:/page/Hermes/tools.mu]  ")
+    out.append("[Profiles`:/page/Hermes/profiles.mu]")
     out.append("\n\n`[Channels`:/page/index.mu]\n")
     return "".join(out).encode("utf-8")
 
@@ -935,6 +943,127 @@ def page_hermes_gitlive(path, data, request_id, link_id, remote_identity,
     if not text:
         return b"(fetching...)\n"
     return _esc(text).encode("utf-8")
+
+
+_TOOL_NAME_OK = set('abcdefghijklmnopqrstuvwxyz'
+                    'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_:.-')
+
+
+@route("/page/Hermes/tools.mu")
+def page_hermes_tools(path, data, request_id, link_id, remote_identity,
+                      requested_at):
+    viewer = sHades.viewer_of(remote_identity)
+    if viewer is None:
+        return sHades.PAGE_IDENTITY_REQUIRED.encode("utf-8")
+    slow = _queue(viewer, "_hermes", {"kind": "toolslist"})
+    if slow:
+        return slow
+    out = [sHades.page_header(), "> Tools & toolsets\n-\n",
+           "`{:/page/Hermes/toolslive.mu`3}\n"]
+    out.append("-\n[Index`:/page/Hermes/index.mu]  ")
+    out.append("[Profiles`:/page/Hermes/profiles.mu]")
+    return "".join(out).encode("utf-8")
+
+
+@route("/page/Hermes/toolslive.mu")
+def page_hermes_toolslive(path, data, request_id, link_id,
+                          remote_identity, requested_at):
+    viewer = sHades.viewer_of(remote_identity)
+    if viewer is None:
+        return sHades.PAGE_IDENTITY_REQUIRED.encode("utf-8")
+    with LOCK:
+        entries = _state(viewer).get("tools_entries") or []
+    if not entries:
+        return b"(fetching...)\n"
+    stok = _ops_token(viewer)
+    out = []
+    for e in entries:
+        name = e.get("name") or "?"
+        op = "disable" if e.get("enabled") else "enable"
+        mark = "F8a8" if e.get("enabled") else "F555"
+        out.append("- `F%s%s`f %s  %s  [ %s`:/page/Hermes/toolsop.mu"
+                   "`op=%s|name=%s|token=%s]\n"
+                   % (mark, "on " if e.get("enabled") else "off",
+                      _esc(name), _esc((e.get("desc") or "")[:60]),
+                      op, op, _esc(name), stok))
+    return "".join(out).encode("utf-8")
+
+
+@route("/page/Hermes/toolsop.mu")
+def page_hermes_toolsop(path, data, request_id, link_id, remote_identity,
+                        requested_at):
+    viewer = sHades.viewer_of(remote_identity)
+    if viewer is None:
+        return sHades.PAGE_IDENTITY_REQUIRED.encode("utf-8")
+    if not _ops_ok(viewer, data):
+        return _expired()
+    op = (sHades.get_data(data, "op") or "").strip()
+    name = (sHades.get_data(data, "name") or "").strip()
+    if op not in ("enable", "disable") or not name \
+            or not all(c in _TOOL_NAME_OK for c in name):
+        return (sHades.page_header() + "> Bad toolset\n").encode("utf-8")
+    slow = _queue(viewer, "_hermes", {"kind": "toolset", "op": op,
+                                      "name": name})
+    if slow:
+        return slow
+    return page_hermes_tools(path, {}, request_id, link_id,
+                             remote_identity, requested_at)
+
+
+@route("/page/Hermes/profiles.mu")
+def page_hermes_profiles(path, data, request_id, link_id, remote_identity,
+                         requested_at):
+    viewer = sHades.viewer_of(remote_identity)
+    if viewer is None:
+        return sHades.PAGE_IDENTITY_REQUIRED.encode("utf-8")
+    slow = _queue(viewer, "_hermes", {"kind": "profileslist"})
+    if slow:
+        return slow
+    out = [sHades.page_header(), "> Profiles\n-\n",
+           "`{:/page/Hermes/profileslive.mu`3}\n"]
+    out.append("-\n[Index`:/page/Hermes/index.mu]")
+    return "".join(out).encode("utf-8")
+
+
+@route("/page/Hermes/profileslive.mu")
+def page_hermes_profileslive(path, data, request_id, link_id,
+                             remote_identity, requested_at):
+    viewer = sHades.viewer_of(remote_identity)
+    if viewer is None:
+        return sHades.PAGE_IDENTITY_REQUIRED.encode("utf-8")
+    with LOCK:
+        lines = _state(viewer).get("profile_lines") or []
+    if not lines:
+        return b"(fetching...)\n"
+    stok = _ops_token(viewer)
+    out = []
+    for ln in lines:
+        name = ln.get("name") or ""
+        out.append("- %s" % _esc(ln.get("line") or ""))
+        if name and not ln.get("current"):
+            out.append("  [Use`:/page/Hermes/profileop.mu`name=" + name
+                       + "|token=" + stok + "]\n")
+        else:
+            out.append("\n")
+    return "".join(out).encode("utf-8")
+
+
+@route("/page/Hermes/profileop.mu")
+def page_hermes_profileop(path, data, request_id, link_id,
+                          remote_identity, requested_at):
+    viewer = sHades.viewer_of(remote_identity)
+    if viewer is None:
+        return sHades.PAGE_IDENTITY_REQUIRED.encode("utf-8")
+    if not _ops_ok(viewer, data):
+        return _expired()
+    name = (sHades.get_data(data, "name") or "").strip()
+    if not name or not all(c in _TOOL_NAME_OK for c in name):
+        return (sHades.page_header() + "> Bad profile\n").encode("utf-8")
+    slow = _queue(viewer, "_hermes", {"kind": "profile", "name": name})
+    if slow:
+        return slow
+    return page_hermes_profiles(path, {}, request_id, link_id,
+                                remote_identity, requested_at)
 
 
 _snapshot_load()  # survive hub restarts with the last pushed snapshot
