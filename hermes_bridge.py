@@ -149,6 +149,26 @@ def _page_hermes_chat_inner(path, data, request_id, link_id,
                + "  `F8a8webapp`f "
                + ("LISTENING" if HEARTBEAT["webapp"]
                   else "`F555(not running)`f") + "\n")
+    # an opened session's transcript rides above the live partial: the
+    # hub cannot read agent session stores, the snapshot carries them
+    with LOCK:
+        snap_sessions = list(SNAPSHOT.get("sessions") or [])
+    sid = st.get("sid") or ""
+    if sid:
+        for s in snap_sessions:
+            if s.get("sid") == sid:
+                out.append("**%s**  `F555%s / %s`f\n"
+                           % (_esc((s.get("title") or sid)[:60]),
+                              _esc(s.get("provider") or "?"),
+                              _esc(s.get("model") or "?")))
+                for m in (s.get("msgs") or []):
+                    who = "you" if m.get("role") == "user" else "hermes"
+                    out.append("`F8a8%s`f %s\n"
+                               % (who, _esc(m.get("content", ""))[:300]))
+                break
+        else:
+            out.append("`F555(session %s not in the pushed snapshot)"
+                       "`f\n" % _esc(sid[:16]))
     # the live subframe: thread + in-flight draft re-render every 2s,
     # which is what makes an executed turn appear without a navigation
     out.append("`{:/page/Hermes/live.mu`2}\n")
