@@ -18,7 +18,28 @@ import threading
 import time
 import uuid
 
-import sHades  # partially imported at module load; attrs read lazily
+import sys
+
+
+def _host_module():
+    """The live sHades module instance.
+
+    sHades.py runs as __main__ when the service starts it, so a plain
+    `import sHades` here would import a SECOND module instance and every
+    route would register into its dicts while run() iterates __main__'s
+    (the bridge's routes then never reach the node destination). Bind to
+    whichever instance actually owns the route machinery.
+    """
+    mod = sys.modules.get("sHades")
+    if mod is not None and hasattr(mod, "route"):
+        return mod
+    mod = sys.modules.get("__main__")
+    if mod is not None and hasattr(mod, "route"):
+        return mod
+    raise RuntimeError("hermes_bridge: host sHades module not found")
+
+
+sHades = _host_module()
 
 route = sHades.route
 api_route = sHades.api_route
