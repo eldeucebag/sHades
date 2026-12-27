@@ -8450,6 +8450,12 @@ def run(argv=None):
     args = parser.parse_args(argv)
 
     STORAGE = os.path.abspath(args.storage)
+    # the bridge's snapshot load needs STORAGE; its module-end attempt
+    # ran before this assignment and no-oped (see hermes_bridge)
+    try:
+        hermes_bridge._snapshot_load()
+    except Exception:
+        pass
     GUILD_NAME = args.name
     ANNOUNCE_DELAY = args.announce_delay
     DEBUG = args.debug
